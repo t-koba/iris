@@ -268,6 +268,8 @@ fn stale_preview_completion_does_not_overwrite_current_result() {
             current_version,
             key.clone(),
             Some(PreviewData::Text {
+                truncated: false,
+                counts: None,
                 content: "fresh".into(),
             }),
         ),
@@ -281,7 +283,7 @@ fn stale_preview_completion_does_not_overwrite_current_result() {
     assert!(!state.preview_failed);
     assert!(matches!(
         state.preview_data,
-        Some(PreviewData::Text { ref content }) if content == "fresh"
+        Some(PreviewData::Text { ref content, .. }) if content == "fresh"
     ));
 }
 

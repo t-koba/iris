@@ -137,6 +137,9 @@ pub enum PreviewData {
     },
     Text {
         content: String,
+        truncated: bool,
+        /// Whole-file lines and Unicode scalar values, never prefix totals.
+        counts: Option<(usize, usize)>,
     },
     Unknown {
         file_type: String,

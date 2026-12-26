@@ -198,18 +198,17 @@ fn entry_section(content: PanelColumn, entry: &ListEntry, state: &AppState) -> P
                 content = content.push(info_row(tr("properties-pages"), format!("{}", pages)));
             }
             crate::state::PreviewData::Text {
-                content: text_content,
+                counts: Some((line_count, char_count)),
+                ..
             } => {
                 content = section_break(content, tr("properties-section-text"));
-                let line_count = text_content.lines().count();
-                let char_count = text_content.chars().count();
                 content = content.push(info_row(
                     tr("properties-line-count"),
-                    format!("{}", line_count),
+                    line_count.to_string(),
                 ));
                 content = content.push(info_row(
                     tr("properties-character-count"),
-                    format!("{}", char_count),
+                    char_count.to_string(),
                 ));
             }
             _ => {}

@@ -358,6 +358,8 @@ pub fn sample_state() -> AppState {
     state.preview_loading = false;
     state.preview_failed = false;
     state.preview_data = Some(PreviewData::Text {
+        truncated: false,
+        counts: Some((3, 33)),
         content: "first line\nsecond line\nthird line".into(),
     });
 
@@ -639,7 +641,7 @@ fn preview_summary(preview: Option<&PreviewData>) -> Option<String> {
         }
         PreviewData::Video { duration_secs, .. } => format!("Video({duration_secs:?})"),
         PreviewData::Pdf { page_count, .. } => format!("Pdf({page_count:?})"),
-        PreviewData::Text { content } => format!("Text(lines={})", content.lines().count()),
+        PreviewData::Text { content, .. } => format!("Text(lines={})", content.lines().count()),
         PreviewData::Unknown { file_type, size } => format!("Unknown({file_type}, {size})"),
     })
 }

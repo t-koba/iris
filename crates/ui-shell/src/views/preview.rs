@@ -186,18 +186,16 @@ pub fn view_preview_panel(state: &AppState) -> Element<'_, Message> {
             }),
 
             PreviewData::Text {
-                content: text_content,
+                content, truncated, ..
             } => {
-                let is_truncated = text_content.len() > 2000;
-                let truncated = truncate_with_ellipsis(text_content, 2000);
                 let mut text_col =
                     column![
-                        container(text(truncated).size(10).font(iced::Font::MONOSPACE),)
+                        container(text(content.as_str()).size(10).font(iced::Font::MONOSPACE),)
                             .width(Length::Fill)
                             .padding(4)
                     ]
                     .spacing(4);
-                if is_truncated {
+                if *truncated {
                     text_col =
                         text_col.push(text(tr("preview-text-truncated")).size(9).color(muted));
                 }

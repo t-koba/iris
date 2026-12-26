@@ -4,7 +4,6 @@ use crate::state::{AppState, EntryCacheStamp, FolderStats, PreviewData, Thumbnai
 use iced::widget::image as iced_image;
 use iced::Task;
 use iris_core_domain::media::MediaFormat;
-use iris_core_domain::types::metadata::MetadataResult;
 use iris_core_domain::types::object::ObjectRef;
 use iris_core_domain::types::thumbnail::{
     ImageFormat, ThumbnailHint, ThumbnailResult, ThumbnailSource,
@@ -149,31 +148,27 @@ pub fn start_preview_load(state: &mut AppState, version: u64) -> Task<Message> {
         .get(&crate::state::ThumbnailCacheKey::from_entry(preview_entry))
         .map(|thumbnail| thumbnail.handle.clone());
 
-    let guidance = app_runtime().backend_error_guidance();
     let load = Task::perform(
         preview_load_future(
             preview_entry.object_ref.clone(),
             mode,
             cached_thumbnail,
-            move |object_ref| async move { app_runtime().stat_object(&object_ref, &guidance).await },
+            preview_entry.size,
         ),
         move |data| Message::PreviewLoaded(version, key, data),
     );
     replace_preview_task(state, load)
 }
 
-fn preview_load_future<F>(
+fn preview_load_future(
     object_ref: ObjectRef,
     mode: PreviewLoadMode,
     cached_thumbnail: Option<iced_image::Handle>,
-    stat: impl FnOnce(ObjectRef) -> F + Send,
-) -> impl Future<Output = Option<PreviewData>> + Send
-where
-    F: Future<Output = Result<MetadataResult, String>> + Send,
-{
+    size: Option<u64>,
+) -> impl Future<Output = Option<PreviewData>> + Send {
     // Resolve the fallback on the UI thread before the preview future can be polled.
     let unknown_file_type = crate::i18n::tr("preview-unknown-file-type");
-    load_preview_data(object_ref, mode, cached_thumbnail, unknown_file_type, stat)
+    load_preview_data(object_ref, mode, cached_thumbnail, unknown_file_type, size)
 }
 
 async fn load_preview_thumbnail(
@@ -277,16 +272,13 @@ async fn load_pdf_preview(
     })
 }
 
-async fn load_preview_data<F>(
+async fn load_preview_data(
     object_ref: ObjectRef,
     mode: PreviewLoadMode,
     cached_thumbnail: Option<iced_image::Handle>,
     unknown_file_type: String,
-    stat: impl FnOnce(ObjectRef) -> F,
-) -> Option<PreviewData>
-where
-    F: Future<Output = Result<MetadataResult, String>>,
-{
+    size: Option<u64>,
+) -> Option<PreviewData> {
     object_ref.ensure_operable().ok()?;
     let path = object_ref.display_path.clone();
     let ext = PathBuf::from(&path)
@@ -342,11 +334,18 @@ where
     }
 
     if is_text_extension(&ext) {
-        let bytes = app_runtime()
-            .read_object_prefix(&object_ref, 32 * 1024)
-            .await?;
-        let content = String::from_utf8_lossy(&bytes).to_string();
-        return Some(PreviewData::Text { content });
+        let count_size = size.filter(|&n| mode.wants_metadata && n <= TEXT_COUNT_BYTES);
+        let limit = if count_size.is_some() {
+            // One extra byte detects growth since the listing.
+            TEXT_COUNT_BYTES as usize + 1
+        } else if mode.wants_visual {
+            // At most four UTF-8 bytes per displayed character, plus a lookahead.
+            TEXT_PREVIEW_CHARS * 4 + 1
+        } else {
+            return None;
+        };
+        let bytes = app_runtime().read_object_prefix(&object_ref, limit).await?;
+        return Some(text_preview(&bytes, count_size));
     }
 
     if !mode.wants_visual {
@@ -354,11 +353,29 @@ where
     }
 
     let file_type = preview_file_type(&ext, &unknown_file_type);
-    let metadata = stat(object_ref).await.ok()?;
     Some(PreviewData::Unknown {
         file_type,
-        size: metadata.size.unwrap_or(0),
+        size: size.unwrap_or(0),
     })
+}
+
+const TEXT_PREVIEW_CHARS: usize = 2000;
+const TEXT_COUNT_BYTES: u64 = 32 * 1024;
+
+fn text_preview(bytes: &[u8], count_size: Option<u64>) -> PreviewData {
+    let text = String::from_utf8_lossy(bytes);
+    let counts = (count_size == Some(bytes.len() as u64)
+        && matches!(text, std::borrow::Cow::Borrowed(_)))
+    .then(|| (text.lines().count(), text.chars().count()));
+    let cut = text.char_indices().nth(TEXT_PREVIEW_CHARS);
+    PreviewData::Text {
+        truncated: cut.is_some(),
+        content: match cut {
+            Some((end, _)) => format!("{}...", &text[..end]),
+            None => text.into_owned(),
+        },
+        counts,
+    }
 }
 
 pub fn is_text_extension(ext: &str) -> bool {
@@ -432,7 +449,6 @@ fn preview_file_type(extension: &str, unknown_file_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iris_core_domain::types::metadata::MetadataLevel;
     use iris_core_domain::types::object::{BackendId, ObjectKey, StableId};
 
     #[cfg(feature = "video")]
@@ -590,6 +606,30 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn text_preview_limits_characters_but_counts_only_complete_utf8() {
+        let text = "写".repeat(TEXT_PREVIEW_CHARS);
+        assert!(matches!(
+            text_preview(text.as_bytes(), Some(text.len() as u64)),
+            PreviewData::Text {
+                truncated: false,
+                counts: Some((1, TEXT_PREVIEW_CHARS)),
+                ..
+            }
+        ));
+        let longer = format!("{text}\n文");
+        assert!(
+            matches!(text_preview(longer.as_bytes(), Some(longer.len() as u64)),
+            PreviewData::Text { truncated: true, counts: Some((2, n)), .. } if n == TEXT_PREVIEW_CHARS + 2)
+        );
+        for (bytes, size) in [(b"abc".as_slice(), 4), (b"abcd", 3), (b"\xff", 1)] {
+            assert!(matches!(
+                text_preview(bytes, Some(size)),
+                PreviewData::Text { counts: None, .. }
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn extensionless_preview_uses_the_captured_fallback_locale() {
         crate::i18n::initialize(Some("ja-JP"));
@@ -610,18 +650,7 @@ mod tests {
                 wants_metadata: false,
             },
             None,
-            |_| async {
-                Ok(MetadataResult {
-                    level: MetadataLevel::L1,
-                    is_dir: false,
-                    is_type_known: true,
-                    size: Some(42),
-                    mtime: None,
-                    ctime: None,
-                    content_type: None,
-                    etag: None,
-                })
-            },
+            Some(42),
         );
 
         crate::i18n::initialize(Some("en-US"));
