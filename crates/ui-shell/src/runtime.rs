@@ -46,7 +46,7 @@ use iris_auth::credential_manager::{
     CredentialError, CredentialManager, GoogleDriveSecret, OneDriveSecret, SharePointSecret,
 };
 use iris_auth::token::TokenSet;
-use iris_backends::localfs::adapter::LocalFsAdapter;
+use iris_backends::localfs::adapter::{LocalFsAdapter, NFS_NO_REPLACE_UNAVAILABLE};
 use iris_backends::localfs::stable_id::get_stable_id as get_local_stable_id;
 use iris_backends::localfs::StagingError;
 use iris_backends::pcloud::adapter::PCloudAdapter;
@@ -508,6 +508,7 @@ pub(crate) struct BackendErrorGuidance {
     permission: String,
     storage_full: String,
     conditional_writes_required: String,
+    nfs_no_replace: String,
     unsupported: String,
     drive_source_move_unsupported: String,
     drive_existing_target_move_unsupported: String,
@@ -534,6 +535,7 @@ impl BackendErrorGuidance {
             not_found: tr("backend-error-not-found"),
             permission: tr("backend-error-permission"),
             storage_full: tr("backend-error-storage-full"),
+            nfs_no_replace: tr("backend-error-nfs-no-replace"),
             conditional_writes_required: tr("connections-s3-conditional-writes-required"),
             unsupported: tr("backend-error-unsupported"),
             drive_source_move_unsupported: tr("backend-error-drive-source-move-unsupported"),
@@ -574,11 +576,12 @@ impl BackendErrorGuidance {
             BackendError::NotFound { .. } => &self.not_found,
             BackendError::PermissionDenied { .. } => &self.permission,
             BackendError::StorageFull => &self.storage_full,
-            BackendError::Unsupported { operation }
-                if operation == S3_CUSTOM_ENDPOINT_CONDITIONAL_WRITES_UNCONFIRMED =>
-            {
-                &self.conditional_writes_required
-            }
+            BackendError::Unsupported {
+                operation: S3_CUSTOM_ENDPOINT_CONDITIONAL_WRITES_UNCONFIRMED,
+            } => &self.conditional_writes_required,
+            BackendError::Unsupported {
+                operation: NFS_NO_REPLACE_UNAVAILABLE,
+            } => &self.nfs_no_replace,
             BackendError::Unsupported { .. } => &self.unsupported,
             BackendError::Conflict { .. } => &self.conflict,
             BackendError::Internal(inner) => match inner.downcast_ref::<StagingError>() {
@@ -646,8 +649,15 @@ async fn verify_before_move_delete<T>(
 }
 
 fn relay_transfer_error(error: BackendError, guidance: &BackendErrorGuidance) -> String {
-    if matches!(&error, BackendError::SourceListingMayBeStale { .. }) {
-        return guidance.source_listing_may_be_stale.clone();
+    if matches!(
+        error,
+        BackendError::SourceListingMayBeStale { .. }
+            | BackendError::Unsupported {
+                operation: S3_CUSTOM_ENDPOINT_CONDITIONAL_WRITES_UNCONFIRMED
+                    | NFS_NO_REPLACE_UNAVAILABLE
+            }
+    ) {
+        return guidance.format_backend(error);
     }
     // BackendError's Display prefixes Internal errors, while the job driver recognizes
     // this bare cancellation marker. Normalize only the adapter's exact representation.

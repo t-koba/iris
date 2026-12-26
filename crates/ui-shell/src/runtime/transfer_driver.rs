@@ -359,7 +359,8 @@ impl AppRuntime {
                 destination,
                 resolution,
             )
-            .await?;
+            .await
+            .map_err(|error| error.to_string())?;
             return Ok(());
         }
         let (link, dst) = (src.to_path_buf(), destination.to_path_buf());
@@ -779,7 +780,8 @@ impl AppRuntime {
                             dst,
                             &resolution,
                         )
-                        .await?;
+                        .await
+                        .map_err(|error| relay_transfer_error(error, context.guidance))?;
                     let mut result = self
                         .finish_server_side_transfer(
                             (dst, &dst_ref),
@@ -1046,7 +1048,7 @@ impl AppRuntime {
         src_display_path: &str,
         dst: &Path,
         resolution: &ConflictResolution,
-    ) -> Result<Option<ObjectRef>, String> {
+    ) -> Result<Option<ObjectRef>, BackendError> {
         // Local rename preserves the source ID. A path-based ObjectRef may not have it.
         let renamed = if src_resolved.kind == VolumeKind::Local {
             let path = Path::new(src_display_path);
@@ -1072,8 +1074,7 @@ impl AppRuntime {
                     on_conflict: resolution.clone(),
                 },
             )
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
         if self.is_virtual_display_path(src_display_path) {
             // src_ref/dst_ref carry backend-relative paths; the source is an exact key.
             if src_resolved.adapter.move_preserves_stable_ids() {

@@ -364,7 +364,8 @@ impl AppRuntime {
                         destination,
                         &resolution,
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| relay_transfer_error(error, context.guidance))?;
                 let install_receipt = renamed
                     .and_then(|object| InstallReceipt::moved(destination, &object.key.stable_id));
                 return Ok(TransferItemOutcome {

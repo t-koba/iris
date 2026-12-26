@@ -91,6 +91,8 @@ pub trait StageTransport: Send + Sync {
     ) -> std::io::Result<bool>;
 }
 
+pub const NFS_NO_REPLACE_UNAVAILABLE: &str = "atomic non-overwrite mutation on NFS share";
+
 /// Local file system adapter, also used for network mounts such as NFS.
 pub struct LocalFsAdapter {
     root: PathBuf,
@@ -355,7 +357,7 @@ impl LocalFsAdapter {
         // Until that protocol guarantee is verified, reject rather than emulate replacement.
         if self.network_mount && !matches!(resolution, ConflictResolution::Overwrite) {
             return Err(BackendError::Unsupported {
-                operation: "atomic non-overwrite mutation on NFS share",
+                operation: NFS_NO_REPLACE_UNAVAILABLE,
             });
         }
         Ok(())

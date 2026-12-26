@@ -41,10 +41,22 @@ mod credential_error_guidance_tests {
     }
 
     #[test]
-    fn transfer_guidance_distinguishes_private_folder_failure_from_recovery() {
+    fn transfer_guidance_distinguishes_provider_limits_staging_and_recovery() {
         for locale in ["en", "ja"] {
             crate::i18n::initialize(Some(locale));
             let guidance = BackendErrorGuidance::localized();
+            for (operation, key) in [
+                (NFS_NO_REPLACE_UNAVAILABLE, "backend-error-nfs-no-replace"),
+                (
+                    S3_CUSTOM_ENDPOINT_CONDITIONAL_WRITES_UNCONFIRMED,
+                    "connections-s3-conditional-writes-required",
+                ),
+            ] {
+                assert_eq!(
+                    relay_transfer_error(BackendError::Unsupported { operation }, &guidance),
+                    crate::i18n::tr(key)
+                );
+            }
             let message = |error: StagingError| {
                 relay_transfer_error(BackendError::Internal(Box::new(error)), &guidance)
             };
