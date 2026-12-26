@@ -207,13 +207,6 @@ fn copy_open_handles_after_preflight(
     Ok(copied)
 }
 
-/// Open a regular write destination without following a final link or truncating
-/// before inspecting the actual handle. Never block waiting for a FIFO reader.
-pub fn open_destination_nofollow(dst: &Path, create: bool) -> io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    open_regular(dst, options.write(true).create(create))
-}
-
 /// Open an existing file for same-handle backup and replacement.
 pub fn open_for_replacement(dst: &Path) -> io::Result<std::fs::File> {
     open_regular(dst, std::fs::OpenOptions::new().read(true).write(true))
@@ -270,7 +263,7 @@ fn open_destination_using(
     #[cfg(not(unix))]
     let _ = sample_default_permissions;
 
-    let open_existing = || open_destination_nofollow(dst, false);
+    let open_existing = || open_regular(dst, std::fs::OpenOptions::new().write(true));
     match open_existing() {
         Ok(file) => return Ok((file, None)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}

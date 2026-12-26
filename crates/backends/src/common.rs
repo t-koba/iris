@@ -3,7 +3,7 @@ use std::fs::OpenOptions;
 use std::path::Path;
 use std::pin::Pin;
 use tokio::fs;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, BufReader, BufWriter};
 
 pub fn open_file_for_read(path: &Path, sequential: bool) -> std::io::Result<fs::File> {
     let std_file = open_std_file_for_read(path, sequential)?;
@@ -18,7 +18,6 @@ pub async fn write_range_to_file(
     range: iris_core_domain::types::progress::ByteRange,
     final_size: u64,
 ) -> Result<(), BackendError> {
-    const IO_BUFFER_SIZE: usize = 1024 * 1024;
     let expected_len = range
         .length
         .unwrap_or_else(|| final_size.saturating_sub(range.offset));
@@ -43,81 +42,44 @@ pub async fn write_range_to_file(
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))?;
 
-    let mut limited_reader = BufReader::with_capacity(IO_BUFFER_SIZE, reader.take(expected_len));
-    let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
-    let copied = tokio::io::copy_buf(&mut limited_reader, &mut writer)
-        .await
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-    if copied != expected_len {
-        return Err(BackendError::Internal(Box::new(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            format!("range write copied {copied} bytes for expected {expected_len}"),
-        ))));
-    }
-
-    Ok(())
+    copy_to_stage(file, reader.take(expected_len), Some(expected_len)).await
 }
 
-pub async fn write_stream_to_file(
-    final_dst: &Path,
-    reader: Pin<Box<dyn AsyncRead + Send>>,
-    content_length: Option<u64>,
-) -> Result<(), BackendError> {
-    if let Some(parent) = final_dst.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .map_err(|e| BackendError::Internal(Box::new(e)))?;
-    }
-
-    let std_file = create_file_for_write(final_dst, content_length)
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-    write_stream_to_open_file(std_file, reader, content_length).await
-}
-
-/// The caller owns the path's lifetime; this function never recreates it on a blocking worker.
+/// Whole streams must reach EOF at the declared size. Probe one byte past
+/// it rather than draining a growing source into the private stage.
 pub(crate) async fn write_stream_to_open_file(
-    std_file: std::fs::File,
+    file: std::fs::File,
     reader: Pin<Box<dyn AsyncRead + Send>>,
-    content_length: Option<u64>,
+    length: Option<u64>,
 ) -> Result<(), BackendError> {
-    // 1 MB buffers instead of the 8 KB default speed up both reads and writes.
-    const IO_BUFFER_SIZE: usize = 1024 * 1024;
-    let file = fs::File::from_std(std_file);
-    let mut buf_reader = BufReader::with_capacity(IO_BUFFER_SIZE, reader);
-    let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
+    let limit = length.unwrap_or(u64::MAX).saturating_add(1);
+    copy_to_stage(fs::File::from_std(file), reader.take(limit), length).await
+}
 
-    let copied = tokio::io::copy_buf(&mut buf_reader, &mut writer)
+async fn copy_to_stage(
+    file: fs::File,
+    reader: impl AsyncRead + Unpin,
+    length: Option<u64>,
+) -> Result<(), BackendError> {
+    let capacity = iris_core_domain::types::read_handle::file_buffer_capacity(length);
+    let mut reader = BufReader::with_capacity(capacity, reader);
+    let mut writer = BufWriter::with_capacity(capacity, file);
+    let copied = tokio::io::copy_buf(&mut reader, &mut writer)
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-
-    // `create_file_for_write` preallocates when `content_length` is given. If the stream ends early,
-    // the zeroed tail would remain and corrupt the destination, so truncate to the bytes written.
-    if let Some(expected) = content_length {
+    if let Some(expected) = length {
         if copied != expected {
-            let inner = writer.into_inner();
-            inner
-                .set_len(copied)
-                .await
-                .map_err(|e| BackendError::Internal(Box::new(e)))?;
-            inner
-                .sync_all()
-                .await
-                .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            let kind = if copied < expected {
+                std::io::ErrorKind::UnexpectedEof
+            } else {
+                std::io::ErrorKind::InvalidData
+            };
             return Err(BackendError::Internal(Box::new(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
+                kind,
                 format!("stream write copied {copied} bytes for expected {expected}"),
             ))));
         }
     }
-
     Ok(())
 }
 
@@ -139,24 +101,6 @@ fn open_std_file_for_read(path: &Path, sequential: bool) -> Result<std::fs::File
     }
 
     options.open(path)
-}
-
-pub(crate) fn create_file_for_write(
-    path: &Path,
-    content_length: Option<u64>,
-) -> Result<std::fs::File, std::io::Error> {
-    let file = iris_platform_integration::copy::open_destination_nofollow(path, true)?;
-    file.set_len(0)?;
-    apply_platform_write_hints(&file);
-
-    // Preallocate when the size is known to avoid fragmentation.
-    if let Some(len) = content_length {
-        if len > 0 {
-            let _ = file.set_len(len);
-        }
-    }
-
-    Ok(file)
 }
 
 /// Rename without replacing any destination entry, including dangling symlinks.
@@ -320,115 +264,6 @@ mod tests {
     use super::windows::windows_path_to_wide;
     use super::*;
     use tokio::io::AsyncRead;
-
-    /// A short stream must fail without leaving preallocated zero padding behind.
-    #[tokio::test]
-    async fn write_stream_shorter_than_content_length_fails_without_trailing_zeros() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let dst = tmp.path().join("dst.bin");
-
-        let payload: Vec<u8> = (0..500u32).map(|i| (i & 0xFF) as u8).collect();
-        let actual_len = payload.len() as u64;
-        let reader: Pin<Box<dyn AsyncRead + Send>> =
-            Box::pin(std::io::Cursor::new(payload.clone()));
-
-        let error = write_stream_to_file(&dst, reader, Some(1000))
-            .await
-            .expect_err("short stream must fail");
-        let BackendError::Internal(error) = error else {
-            panic!("expected an I/O error");
-        };
-        assert_eq!(
-            error.downcast_ref::<std::io::Error>().unwrap().kind(),
-            std::io::ErrorKind::UnexpectedEof
-        );
-
-        let meta = std::fs::metadata(&dst).expect("stat dst");
-        assert_eq!(
-            meta.len(),
-            actual_len,
-            "destination must be truncated to actual bytes copied"
-        );
-
-        let readback = std::fs::read(&dst).expect("read dst");
-        assert_eq!(readback, payload, "destination content must match source");
-    }
-
-    #[tokio::test]
-    async fn write_stream_with_zero_content_length_rejects_nonempty_data() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let dst = tmp.path().join("dst.bin");
-        let reader = Box::pin(std::io::Cursor::new(b"extra"));
-
-        let error = write_stream_to_file(&dst, reader, Some(0))
-            .await
-            .expect_err("nonempty stream with zero content length must fail");
-        let BackendError::Internal(error) = error else {
-            panic!("expected an I/O error");
-        };
-        assert_eq!(
-            error.downcast_ref::<std::io::Error>().unwrap().kind(),
-            std::io::ErrorKind::UnexpectedEof
-        );
-        assert_eq!(std::fs::read(&dst).expect("read dst"), b"extra");
-    }
-
-    #[tokio::test]
-    async fn write_stream_matching_content_length_preserves_data() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let dst = tmp.path().join("dst.bin");
-
-        let payload: Vec<u8> = (0..1024u32).map(|i| (i & 0xFF) as u8).collect();
-        let len = payload.len() as u64;
-        let reader: Pin<Box<dyn AsyncRead + Send>> =
-            Box::pin(std::io::Cursor::new(payload.clone()));
-
-        write_stream_to_file(&dst, reader, Some(len))
-            .await
-            .expect("write should succeed");
-
-        let readback = std::fs::read(&dst).expect("read dst");
-        assert_eq!(readback.len(), payload.len());
-        assert_eq!(readback, payload);
-    }
-
-    #[tokio::test]
-    async fn write_stream_without_content_length_writes_full_data() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let dst = tmp.path().join("dst.bin");
-
-        let payload: Vec<u8> = (0..2048u32).map(|i| ((i * 3) & 0xFF) as u8).collect();
-        let reader: Pin<Box<dyn AsyncRead + Send>> =
-            Box::pin(std::io::Cursor::new(payload.clone()));
-
-        write_stream_to_file(&dst, reader, None)
-            .await
-            .expect("write should succeed");
-
-        let readback = std::fs::read(&dst).expect("read dst");
-        assert_eq!(readback, payload);
-    }
-
-    #[tokio::test]
-    async fn write_stream_overwrite_clears_previous_tail() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let dst = tmp.path().join("dst.bin");
-
-        std::fs::write(&dst, vec![0xAAu8; 4096]).expect("seed file");
-
-        let payload: Vec<u8> = (0..300u32).map(|_| 0x42u8).collect();
-        let len = payload.len() as u64;
-        let reader: Pin<Box<dyn AsyncRead + Send>> =
-            Box::pin(std::io::Cursor::new(payload.clone()));
-
-        write_stream_to_file(&dst, reader, Some(len))
-            .await
-            .expect("overwrite should succeed");
-
-        let readback = std::fs::read(&dst).expect("read dst");
-        assert_eq!(readback.len(), 300);
-        assert!(readback.iter().all(|&b| b == 0x42));
-    }
 
     #[tokio::test]
     async fn write_range_to_file_writes_at_offset_and_preserves_final_size() {

@@ -12,6 +12,13 @@ pub struct ReadHandle {
 
 const FILE_BUFFER_BYTES: usize = 1024 * 1024;
 
+/// Keep small file and range buffers proportional, with room to probe EOF even for empty files.
+pub fn file_buffer_capacity(length: Option<u64>) -> usize {
+    length
+        .unwrap_or(u64::MAX)
+        .clamp(1, FILE_BUFFER_BYTES as u64) as usize
+}
+
 impl ReadHandle {
     /// Batch disk I/O independently of network requests. The caller bounds
     /// ranges; never cap a whole file at its reported length (detect growth).
@@ -20,7 +27,7 @@ impl ReadHandle {
         length: u64,
         content_range: Option<ByteRange>,
     ) -> Self {
-        let capacity = length.clamp(1, FILE_BUFFER_BYTES as u64) as usize;
+        let capacity = file_buffer_capacity(Some(length));
         Self {
             stream: Box::pin(tokio::io::BufReader::with_capacity(capacity, reader)),
             content_length: Some(length),

@@ -83,7 +83,7 @@ async fn streamed_rename_returns_the_installed_destination_not_the_occupied_requ
         .write_from_reader(
             &requested,
             Box::pin(std::io::Cursor::new(b"committed")),
-            Some(9),
+            None,
             ConflictResolution::Rename,
         )
         .await
@@ -752,11 +752,22 @@ async fn streamed_write_conflicts_with_a_creator_during_read_and_cleans_failed_d
         );
         std::fs::remove_file(temp.path().join("dst.txt")).unwrap();
     }
-    let short = file_ref(&backend_id, "short.txt");
+    // A growing source can remain open indefinitely after its advertised end.
+    let (mut producer, growing) = tokio::io::duplex(1);
+    tokio::io::AsyncWriteExt::write_all(&mut producer, b"+")
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        adapter.write_from_reader(&dst, Box::pin(growing), Some(0), ConflictResolution::Rename),
+    )
+    .await
+    .expect("must reject the surplus byte without waiting for EOF");
+    assert!(result.is_err());
     assert!(adapter
         .write_from_reader(
-            &short,
-            Box::pin(std::io::Cursor::new(b"short")),
+            &dst,
+            Box::pin(&b"short"[..]),
             Some(100),
             ConflictResolution::Rename
         )
