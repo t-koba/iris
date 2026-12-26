@@ -167,7 +167,7 @@ pub fn still_from_bytes(
         return None;
     }
     let mut file = tempfile::Builder::new()
-        .suffix(format!(".{extension}"))
+        .suffix(&format!(".{extension}"))
         .tempfile()
         .ok()?;
     file.write_all(data).ok()?;
