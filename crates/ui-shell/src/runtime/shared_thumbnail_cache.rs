@@ -109,7 +109,7 @@ pub fn source_uri(source: &Path) -> Option<String> {
     Some(uri)
 }
 
-fn cache_base_dir() -> Option<PathBuf> {
+pub(super) fn cache_base_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
         if !dir.is_empty() {
             return Some(PathBuf::from(dir));
@@ -118,18 +118,6 @@ fn cache_base_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))
 }
 
-/// Shared-cache path for `source` at the requested bounding-box edge.
-///
-/// Returns `None` when the cache base directory or the canonical source URI
-/// cannot be determined.
-pub fn shared_thumbnail_path(source: &Path, max_dimension: u32) -> Option<PathBuf> {
-    shared_thumbnail_path_in(&cache_base_dir()?, source, max_dimension)
-}
-
-/// [`shared_thumbnail_path`] with an explicit base directory.
-///
-/// The indirection exists so tests can point at a temp dir instead of mutating
-/// `XDG_CACHE_HOME` (process-wide env mutation is racy under parallel tests).
 pub(crate) fn shared_thumbnail_path_in(
     base: &Path,
     source: &Path,
@@ -142,18 +130,6 @@ pub(crate) fn shared_thumbnail_path_in(
             .join(size_class_dir(max_dimension))
             .join(format!("{digest}.png")),
     )
-}
-
-/// Reads and validates the shared-cache entry for `source`.
-///
-/// Read access is established by opening the source first: missing,
-/// unreadable, or non-file sources miss without touching the cache. A hit
-/// requires the exact class directory for `max_dimension`, a well-formed PNG,
-/// `Thumb::URI` equal to the canonical source URI, `Thumb::MTime` equal to
-/// the source mtime in whole seconds, and `Thumb::Size` equal to the source
-/// size when the chunk is present.
-pub fn load_verified(source: &Path, max_dimension: u32) -> Option<Vec<u8>> {
-    load_verified_in(&cache_base_dir()?, source, max_dimension)
 }
 
 /// Natural pixel size of `source` (header only), verified against the expected revision.
@@ -184,9 +160,14 @@ fn natural_source_max(
         .map(|(width, height)| width.max(height))
 }
 
-/// [`load_verified`] with an explicit base directory (see
-/// [`shared_thumbnail_path_in`]).
+/// Reads and validates the shared-cache entry for `source`.
 ///
+/// Read access is established by opening the source first: missing,
+/// unreadable, or non-file sources miss without touching the cache. A hit
+/// requires the exact class directory for `max_dimension`, a well-formed PNG,
+/// `Thumb::URI` equal to the canonical source URI, `Thumb::MTime` equal to
+/// the source mtime in whole seconds, and `Thumb::Size` equal to the source
+/// size when the chunk is present.
 pub(crate) fn load_verified_in(base: &Path, source: &Path, max_dimension: u32) -> Option<Vec<u8>> {
     let file = iris_thumb_preview::io::open_media(source).ok()?;
     let metadata = file.metadata().ok()?;

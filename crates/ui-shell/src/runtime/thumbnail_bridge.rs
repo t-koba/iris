@@ -94,6 +94,8 @@ async fn local_preview_probe<T: Send + 'static>(
 struct TestLocalMediaProbeOverrides {
     paths: Vec<PathBuf>,
     hydration_risk: bool,
+    #[cfg(target_os = "linux")]
+    shared_base: PathBuf,
     video_started: Arc<std::sync::atomic::AtomicBool>,
     video_result: Option<u64>,
     pdf_started: Arc<std::sync::atomic::AtomicBool>,
@@ -306,16 +308,6 @@ impl AppRuntime {
             return Ok(cached);
         }
 
-        // Freedesktop shared cache (Linux, plain local files only): session,
-        // then private disk, then shared, then generate. Encrypted-cache
-        // sources stay in the session cache and never touch the shared one.
-        #[cfg(target_os = "linux")]
-        if resolved.kind == VolumeKind::Local && persistent.is_some() {
-            if let Some(shared) = Self::load_shared_thumbnail_blocking(path, hint).await {
-                return Ok(shared);
-            }
-        }
-
         // Keep synchronous local filesystem checks and decodes off async workers.
         // Hydration-risk sources are rejected before even the local existence
         // check: Windows/macOS use placeholder flags, while Linux requires a
@@ -325,12 +317,22 @@ impl AppRuntime {
             let hint = hint.clone();
             let content_type = content_type.map(str::to_owned);
             let cancel_token = cancel_token.clone();
-            let generated = tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "linux")]
+            let use_shared_cache = persistent.is_some();
+            tokio::task::spawn_blocking(move || {
                 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 if !local_source_may_be_opened(&path, local_source_may_hydrate) {
                     return Err(ThumbnailGenerationError::Unsupported(
                         "cloud-backed or non-local filesystem",
                     ));
+                }
+                // Even a shared hit opens the source to verify read access.
+                // Keep that lookup behind the same guard as generation.
+                #[cfg(target_os = "linux")]
+                if use_shared_cache {
+                    if let Some(hit) = Self::load_shared_thumbnail(&path, &hint) {
+                        return Ok(Some(hit));
+                    }
                 }
                 if !path.exists() {
                     return Ok(None);
@@ -345,13 +347,15 @@ impl AppRuntime {
                 .map_err(ThumbnailGenerationError::from_backend_error)
             })
             .await
-            .map_err(|error| ThumbnailGenerationError::Failed(error.to_string()))??;
-            Some(generated)
+            .map_err(|error| ThumbnailGenerationError::Failed(error.to_string()))??
         } else {
             None
         };
 
-        let generated = if let Some(Some(generated)) = local_generated {
+        let generated = if let Some(generated) = local_generated {
+            if matches!(generated.source, ThumbnailSource::Cached) {
+                return Ok(generated);
+            }
             generated
         } else {
             let object_ref = self
@@ -708,72 +712,6 @@ impl AppRuntime {
         ))
     }
 
-    /// Shared-cache lookup on the Tokio blocking pool.
-    ///
-    /// The synchronous lookup opens/stats the source, reads the cache file,
-    /// and inspects/decodes image bytes (regular-file I/O, PNG chunk parsing,
-    /// and image decode fallback), none of which yield to the async runtime.
-    /// Running it here instead of inline keeps thumbnail bursts from occupying
-    /// async workers serving unrelated work. `spawn_blocking` is pooled and
-    /// bounded by the runtime, so no custom thread pool is created.
-    ///
-    /// Cancellation: a `spawn_blocking` task cannot be aborted mid-run. That
-    /// matches the previous inline behavior, where cancellation was only
-    /// observed at the explicit checkpoints around this lookup (the
-    /// `cancelled()` select before it and the `is_cancelled()` check after
-    /// generation): the blocking read still runs to completion while an abort
-    /// only stops awaiting its result. A join error (panicked or otherwise
-    /// lost blocking task) maps to a cache miss, so the request falls through
-    /// to generation exactly as a miss did before.
-    /// Single `spawn_blocking` offload for shared-cache lookups (test seam).
-    ///
-    /// Production [`Self::load_shared_thumbnail_blocking`] passes the real
-    /// lookup as `op`; tests pass a gate-blocking probe through this same
-    /// function, so replacing the `spawn_blocking` below with an inline call
-    /// blocks async workers and fails the burst test. A join error maps to a
-    /// cache miss, exactly as a miss did before.
-    #[cfg(target_os = "linux")]
-    async fn load_shared_thumbnail_blocking_with(
-        op: impl FnOnce() -> Option<ThumbnailResult> + Send + 'static,
-    ) -> Option<ThumbnailResult> {
-        tokio::task::spawn_blocking(op).await.unwrap_or(None)
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn load_shared_thumbnail_blocking(
-        path: &Path,
-        hint: &ThumbnailHint,
-    ) -> Option<ThumbnailResult> {
-        let path = path.to_path_buf();
-        let hint = hint.clone();
-        Self::load_shared_thumbnail_blocking_with(move || Self::load_shared_thumbnail(&path, &hint))
-            .await
-    }
-
-    /// Shared-cache publish on the Tokio blocking pool (best effort).
-    ///
-    /// Same blocking-pool rationale as
-    /// [`Self::load_shared_thumbnail_blocking`]: the publish path re-stats
-    /// the source, decodes and re-encodes the rendition, and writes/renames
-    /// the cache file. The result (including a join error) is ignored, just
-    /// as every publish failure was ignored before; a blocking task that
-    /// outlives an abort still only writes the revision-guarded entry it
-    /// already validated against `mtime`/`size`.
-    /// Single `spawn_blocking` offload for shared-cache publishes (test seam).
-    ///
-    /// Production [`Self::store_shared_thumbnail_blocking`] passes the real
-    /// publish as `op`; tests pass a gate-blocking probe through this same
-    /// function, so replacing the `spawn_blocking` below with an inline call
-    /// blocks async workers and fails the burst test. The `Option` carries the
-    /// join result (`None` on join error); production ignores it because every
-    /// publish failure was already best-effort.
-    #[cfg(target_os = "linux")]
-    async fn store_shared_thumbnail_blocking_with<R: Send + 'static>(
-        op: impl FnOnce() -> R + Send + 'static,
-    ) -> Option<R> {
-        tokio::task::spawn_blocking(op).await.ok()
-    }
-
     #[cfg(target_os = "linux")]
     async fn store_shared_thumbnail_blocking(
         path: &Path,
@@ -784,7 +722,7 @@ impl AppRuntime {
     ) {
         let path = path.to_path_buf();
         let generated = generated.clone();
-        let _ = Self::store_shared_thumbnail_blocking_with(move || {
+        let _ = tokio::task::spawn_blocking(move || {
             super::shared_thumbnail_cache::store_generated(
                 &path,
                 max_dimension,
@@ -798,34 +736,14 @@ impl AppRuntime {
 
     #[cfg(target_os = "linux")]
     fn load_shared_thumbnail(path: &Path, hint: &ThumbnailHint) -> Option<ThumbnailResult> {
-        let bytes = super::shared_thumbnail_cache::load_verified(path, hint.max_dimension)?;
-        // Probe against the shared entry path so the format fallback sees the
-        // real `.png` extension rather than the source's.
-        let cache_path =
-            super::shared_thumbnail_cache::shared_thumbnail_path(path, hint.max_dimension)
-                .unwrap_or_else(|| path.to_path_buf());
-        thumbnail_result_from_cached_bytes(&cache_path, bytes, Some(ImageFormat::Png))
-    }
-
-    /// [`Self::load_shared_thumbnail`] with an explicit cache base directory.
-    ///
-    /// Same decode as production; the only difference is the `_in` lookup so
-    /// tests need not mutate the process-wide `XDG_CACHE_HOME`. Used through
-    /// [`Self::load_shared_thumbnail_blocking_with`] for fidelity assertions.
-    #[cfg(target_os = "linux")]
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn load_shared_thumbnail_in(
-        base: &Path,
-        source: &Path,
-        max_dimension: u32,
-    ) -> Option<ThumbnailResult> {
-        let bytes = super::shared_thumbnail_cache::load_verified_in(base, source, max_dimension)?;
-        // Probe against the shared entry path so the format fallback sees the
-        // real `.png` extension rather than the source's.
-        let cache_path =
-            super::shared_thumbnail_cache::shared_thumbnail_path_in(base, source, max_dimension)
-                .unwrap_or_else(|| source.to_path_buf());
-        thumbnail_result_from_cached_bytes(&cache_path, bytes, Some(ImageFormat::Png))
+        let base = super::shared_thumbnail_cache::cache_base_dir();
+        #[cfg(test)]
+        let base = test_local_media_probe_overrides_for(path)
+            .map(|o| o.shared_base.clone())
+            .or(base);
+        let bytes =
+            super::shared_thumbnail_cache::load_verified_in(&base?, path, hint.max_dimension)?;
+        thumbnail_result_from_cached_bytes(path, bytes, Some(ImageFormat::Png))
     }
 
     fn load_session_thumbnail(

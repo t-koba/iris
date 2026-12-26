@@ -32,6 +32,27 @@ async fn hydration_guard_skips_automatic_local_preview_reads() {
         .unwrap();
     let cancel_token = CancellationToken::new();
 
+    #[cfg(target_os = "linux")]
+    let hint = {
+        runtime.set_cache_encryption_policy(CacheEncryptionPolicy::Never);
+        let path = Path::new(&image.display_path);
+        let meta = path.metadata().unwrap();
+        let png =
+            thumbnail_result_from_cached_bytes(path, std::fs::read(path).unwrap(), None).unwrap();
+        assert!(crate::runtime::shared_thumbnail_cache::store_generated_in(
+            temp.path(),
+            path,
+            11,
+            &png,
+            meta.modified().unwrap(),
+            meta.len(),
+        ));
+        ThumbnailHint {
+            max_dimension: 11,
+            preferred_formats: vec![ImageFormat::Png],
+        }
+    };
+
     for verdict in [true, false] {
         let video_started = Arc::new(AtomicBool::new(false));
         let pdf_started = Arc::new(AtomicBool::new(false));
@@ -44,6 +65,8 @@ async fn hydration_guard_skips_automatic_local_preview_reads() {
                     PathBuf::from(&image.display_path),
                 ],
                 hydration_risk: verdict,
+                #[cfg(target_os = "linux")]
+                shared_base: temp.path().to_owned(),
                 video_started: Arc::clone(&video_started),
                 video_result: Some(42),
                 pdf_started: Arc::clone(&pdf_started),
@@ -70,6 +93,22 @@ async fn hydration_guard_skips_automatic_local_preview_reads() {
         let metadata = runtime.extract_image_metadata(&image).await;
         assert_eq!(metadata.is_some(), !verdict);
         assert_eq!(metadata.and_then(|m| m.width), (!verdict).then_some(7));
+        #[cfg(target_os = "linux")]
+        {
+            let result = runtime
+                .generate_thumbnail(&image, &hint, Some("image/png"), &cancel_token)
+                .await;
+            if verdict {
+                assert!(matches!(
+                    result,
+                    Err(ThumbnailGenerationError::Unsupported(_))
+                ));
+            } else {
+                let hit = result.unwrap();
+                assert_eq!(hit.source, ThumbnailSource::Cached);
+                assert_eq!((hit.width, hit.height), (7, 11));
+            }
+        }
         let caller = std::thread::current().id();
         let worker = local_preview_probe(Path::new(&text.display_path), |_| {
             Some(std::thread::current().id())
@@ -574,244 +613,5 @@ fn encrypted_session_key_tracks_source_changes() {
             256,
             &test_cached_object(Some(10), Some(second_mtime))
         )
-    );
-}
-
-/// Shared-cache blocking offload: the Linux lookup/publish wrappers keep
-/// synchronous cache I/O off async workers without changing cache
-/// contents or miss semantics.
-///
-/// Seam: production `load/store_shared_thumbnail_blocking` delegate to
-/// `load/store_shared_thumbnail_blocking_with`, the single
-/// `spawn_blocking` site per direction. This test calls that same
-/// `_with` path with gate-blocking probe operations (explicit-base `_in`
-/// cache calls for fidelity, synthetic sentinels for the burst), so
-/// replacing either `spawn_blocking` with an inline call blocks the
-/// `current_thread` async worker and fails fast via the bounded waits.
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "current_thread")]
-async fn shared_thumbnail_blocking_wrappers_preserve_contents_and_leave_async_workers() {
-    use crate::runtime::shared_thumbnail_cache::store_generated_in;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Condvar, Mutex};
-
-    const GATE_WAIT: Duration = Duration::from_secs(5);
-    const BOUND: Duration = Duration::from_secs(15);
-    const LOAD_BURST: usize = 4;
-    const STORE_BURST: usize = 4;
-
-    let hint = ThumbnailHint {
-        max_dimension: 128,
-        preferred_formats: vec![ImageFormat::Png],
-    };
-
-    // Missing source: the production lookup wrapper preserves the sync
-    // miss (falls through to generation) and the production publish
-    // wrapper is a side-effect-free no-op; neither touches the cache.
-    let temp = tempfile::tempdir().unwrap();
-    let missing = temp.path().join("definitely-missing-source.png");
-    assert!(AppRuntime::load_shared_thumbnail_blocking(&missing, &hint)
-        .await
-        .is_none());
-    let missing_generated = ThumbnailResult {
-        data: vec![7u8; 16],
-        format: ImageFormat::Jpeg,
-        width: 64,
-        height: 48,
-        source: ThumbnailSource::FullDecode,
-        duration_secs: None,
-        page_count: None,
-    };
-    let missing_metadata = std::fs::metadata(&missing);
-    assert!(missing_metadata.is_err());
-    AppRuntime::store_shared_thumbnail_blocking(
-        &missing,
-        hint.max_dimension,
-        &missing_generated,
-        SystemTime::now(),
-        16,
-    )
-    .await;
-
-    // Real fixture through the explicit-base seam (no env mutation): a
-    // 320x240 source with a JPEG rendition stored for class `normal`.
-    let source = temp.path().join("photo.png");
-    let rgba = image::RgbaImage::from_pixel(320, 240, image::Rgba([10, 120, 200, 255]));
-    rgba.save(&source).unwrap();
-    let base = temp.path().join("cache");
-    let metadata = std::fs::metadata(&source).unwrap();
-    let (mtime, size) = (metadata.modified().unwrap(), metadata.len());
-    let mut data = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 70)
-        .encode_image(&rgba)
-        .unwrap();
-    let generated = ThumbnailResult {
-        data,
-        format: ImageFormat::Jpeg,
-        width: 320,
-        height: 240,
-        source: ThumbnailSource::FullDecode,
-        duration_secs: None,
-        page_count: None,
-    };
-
-    // Store fidelity through the production offload path: the same
-    // `_with` function production publishes through, with the real
-    // explicit-base publish as the operation.
-    let stored = {
-        let (base, source, generated) = (base.clone(), source.clone(), generated.clone());
-        AppRuntime::store_shared_thumbnail_blocking_with(move || {
-            store_generated_in(&base, &source, hint.max_dimension, &generated, mtime, size)
-        })
-        .await
-    };
-    assert_eq!(
-        stored,
-        Some(true),
-        "wrapper offload must publish the fitted entry"
-    );
-
-    // Load fidelity through the production offload path: the same
-    // `_with` function production lookups through, with the real
-    // explicit-base lookup+decode as the operation. It must run on a
-    // blocking-pool thread and match the inline decode field-for-field.
-    let async_thread = std::thread::current().id();
-    let loaded = {
-        let (base, source) = (base.clone(), source.clone());
-        let max_dimension = hint.max_dimension;
-        AppRuntime::load_shared_thumbnail_blocking_with(move || {
-            assert_ne!(
-                std::thread::current().id(),
-                async_thread,
-                "cache I/O must run on a blocking-pool thread, not the async worker"
-            );
-            AppRuntime::load_shared_thumbnail_in(&base, &source, max_dimension)
-        })
-        .await
-    };
-    let loaded = loaded.expect("stored rendition loads back through the wrapper");
-    let inline = AppRuntime::load_shared_thumbnail_in(&base, &source, hint.max_dimension)
-        .expect("stored rendition loads back inline");
-    assert_eq!(
-        loaded.data, inline.data,
-        "wrapper load matches inline bytes"
-    );
-    assert_eq!(loaded.format, inline.format);
-    assert_eq!((loaded.width, loaded.height), (inline.width, inline.height));
-    assert_eq!(loaded.source, inline.source);
-
-    // Deterministic burst through the SAME `_with` offload production
-    // calls: gated probe operations block inside the blocking pool while
-    // an unrelated async probe must still complete. No sleeps, no
-    // `select!` race: the probe runs strictly before the gate opens, and
-    // every wait is bounded so an inline-call mutation fails fast instead
-    // of hanging CI.
-    let gate = Arc::new((Mutex::new(false), Condvar::new()));
-    let entered = Arc::new(AtomicUsize::new(0));
-    let op_threads = Arc::new(Mutex::new(Vec::new()));
-    let total = LOAD_BURST + STORE_BURST;
-    let mut load_handles = Vec::new();
-    let mut store_handles = Vec::new();
-    for _ in 0..LOAD_BURST {
-        let gate = Arc::clone(&gate);
-        let entered = Arc::clone(&entered);
-        let op_threads = Arc::clone(&op_threads);
-        let sentinel = generated.clone();
-        load_handles.push(tokio::spawn(async move {
-            AppRuntime::load_shared_thumbnail_blocking_with(move || {
-                op_threads.lock().unwrap().push(std::thread::current().id());
-                entered.fetch_add(1, Ordering::SeqCst);
-                let (lock, cvar) = &*gate;
-                let (guard, timed_out) = cvar
-                    .wait_timeout_while(lock.lock().unwrap(), GATE_WAIT, |open| !*open)
-                    .unwrap();
-                if !*guard || timed_out.timed_out() {
-                    return None;
-                }
-                Some(sentinel)
-            })
-            .await
-        }));
-    }
-    for _ in 0..STORE_BURST {
-        let gate = Arc::clone(&gate);
-        let entered = Arc::clone(&entered);
-        let op_threads = Arc::clone(&op_threads);
-        store_handles.push(tokio::spawn(async move {
-            AppRuntime::store_shared_thumbnail_blocking_with(move || {
-                op_threads.lock().unwrap().push(std::thread::current().id());
-                entered.fetch_add(1, Ordering::SeqCst);
-                let (lock, cvar) = &*gate;
-                let (guard, timed_out) = cvar
-                    .wait_timeout_while(lock.lock().unwrap(), GATE_WAIT, |open| !*open)
-                    .unwrap();
-                *guard && !timed_out.timed_out()
-            })
-            .await
-        }));
-    }
-
-    // All burst operations must reach the gate while the async worker
-    // stays free to observe them; the bound only fails a stuck pool.
-    tokio::time::timeout(BOUND, async {
-        while entered.load(Ordering::SeqCst) < total {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("burst operations must reach the blocking-pool gate");
-    assert_eq!(
-        op_threads.lock().unwrap().len(),
-        total,
-        "every burst operation must be parked in the blocking pool"
-    );
-
-    // The async worker is free: this probe completes while the entire
-    // burst is still gated. An inline-call mutation parks the single
-    // `current_thread` worker inside the first operation instead, so the
-    // gate never opens and the bounded operation waits fail the test.
-    let probe_result = tokio::time::timeout(BOUND, async {
-        tokio::task::yield_now().await;
-        42u32
-    })
-    .await
-    .expect("async workers must stay free while the burst is gated");
-    assert_eq!(probe_result, 42);
-
-    // Release the burst and verify results plus offload threads.
-    {
-        let (lock, cvar) = &*gate;
-        *lock.lock().unwrap() = true;
-        cvar.notify_all();
-    }
-    let mut seen_loads = 0usize;
-    for handle in load_handles {
-        let loaded = tokio::time::timeout(BOUND, handle)
-            .await
-            .expect("burst load joins")
-            .expect("burst task joins")
-            .expect("gated load must return the sentinel");
-        assert_eq!(
-            loaded.data, generated.data,
-            "burst load result must survive the offload"
-        );
-        seen_loads += 1;
-    }
-    let mut seen_stores = 0usize;
-    for handle in store_handles {
-        let stored = tokio::time::timeout(BOUND, handle)
-            .await
-            .expect("burst store joins")
-            .expect("burst task joins");
-        assert_eq!(stored, Some(true), "gated store must report release");
-        seen_stores += 1;
-    }
-    assert_eq!(seen_loads, LOAD_BURST);
-    assert_eq!(seen_stores, STORE_BURST);
-    let threads = op_threads.lock().unwrap();
-    assert_eq!(threads.len(), total);
-    assert!(
-        threads.iter().all(|thread| *thread != async_thread),
-        "burst cache work must run on blocking-pool threads, not the async worker"
     );
 }
