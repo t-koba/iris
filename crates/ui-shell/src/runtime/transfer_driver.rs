@@ -913,6 +913,9 @@ impl AppRuntime {
             )
             .await
         } else if mapped.is_some() || verified_move {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let from_share = src_resolved.kind == VolumeKind::Nfs
+                || mapped.as_ref().is_some_and(|route| route.upload.is_none());
             let (download, upload, modified) = match mapped {
                 Some(route) => (route.download, route.upload, Some(route.modified)),
                 None => (None, None, None),
@@ -924,7 +927,7 @@ impl AppRuntime {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 None if verification.is_some() => {
                     let guard = verification.as_ref().expect("verified move").clone();
-                    tokio::task::spawn_blocking(move || guard.read())
+                    tokio::task::spawn_blocking(move || guard.read(from_share))
                         .await
                         .map_err(|e| e.to_string())?
                         .map_err(|e| e.to_string())?

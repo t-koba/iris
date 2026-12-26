@@ -112,43 +112,48 @@ impl AppRuntime {
             return None;
         }
         let modified = meta.modified().ok()?;
-        let client = self.mapped_client(job, cancel, &mapping).await?;
+        let client = self.mapped_client(job, cancel, &mapping).await;
         let (handle, upload) = if uploading {
             (
                 None,
                 Some(Upload {
                     mapping,
-                    client,
+                    client: client?,
                     cancel: cancel.clone(),
                 }),
             )
         } else {
-            let remote = mapping.remote_path_for(path)?;
-            let bound = None;
+            // Never retry a Move by opening the ordinary SSH path. Without
+            // the alias we'd need the entire mounted payload as well. Leave
+            // download empty to use the pinned mounted reader instead.
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let bound = if let Some(guard) = verification {
-                guard
-                    .mapped_read(|name| async {
-                        let alias = mapping.remote_path_for(&path.with_file_name(name))?;
-                        client.open_mapped_read(&alias, meta.len(), modified).await
-                    })
-                    .await
-            } else {
-                bound
-            };
-            #[cfg(all(test, target_os = "linux"))]
-            if verification.is_some() && tests::STAGE_READY.try_with(|_| ()).is_ok() {
-                assert!(bound.is_some(), "unbound SSH Move download");
+            if let Some(guard) = verification {
+                let download = match client {
+                    Some(client) => {
+                        guard
+                            .mapped_read(|name| async {
+                                let alias = mapping.remote_path_for(&path.with_file_name(name))?;
+                                client.open_mapped_read(&alias, meta.len(), modified).await
+                            })
+                            .await
+                    }
+                    None => None,
+                };
+                return Some(MappedCopy {
+                    download,
+                    modified,
+                    upload: None,
+                });
             }
-            let handle = match bound {
-                Some(handle) => handle,
-                None => {
-                    client
+            let remote = mapping.remote_path_for(path)?;
+            (
+                Some(
+                    client?
                         .open_mapped_read(&remote, meta.len(), modified)
-                        .await?
-                }
-            };
-            (Some(handle), None)
+                        .await?,
+                ),
+                None,
+            )
         };
         Some(MappedCopy {
             download: handle,

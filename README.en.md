@@ -19,7 +19,8 @@ of photos, RAW images, video, and PDFs.
   points to the same files: size and modification time are checked, not content identity.
   Uploads use a checked sibling stage. If SSH setup fails, Iris uses the mount instead.
   On Linux and macOS, moving to a new name verifies the staged file before sending the original
-  to Trash. For downloads, a temporary hard link can avoid reading the file again over the mount.
+  to Trash. For moves from a share, Iris uses the mount instead of SSH if it cannot bind
+  the SSH reader to the original with a temporary hard link.
   Windows asks about each file separately when moving between NTFS and a supported mapped share drive.
   Cancel stops the selection without reversing completed moves. Unconfirmed files are not queued across restarts.
   For moves from a share, SSH requires temporary hard links. Recover local originals in Jobs;

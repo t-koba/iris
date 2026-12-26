@@ -376,9 +376,18 @@ async fn mapped_ssh_container() {
         .unwrap();
     map.remote_base_path = "/stages/wrong".into();
     runtime.set_remote_transport_mappings(vec![map.clone()]);
-    assert!(move_file(5, &remote, &download, None).await.is_err());
-    assert!(!download.exists());
-    assert_eq!(fs::read(&remote).unwrap(), payload);
+    // The alias is absent on the mapped server. Ignore the decoy entirely
+    // and move only the pinned mounted bytes, with the usual receipt.
+    let result = STAGE_READY
+        .scope(
+            Box::new(|route| assert_eq!(route, Route::Mount)),
+            move_file(5, &remote, &download, None),
+        )
+        .await
+        .unwrap();
+    assert!(result.undoable && !remote.exists());
+    assert_eq!(fs::read(&download).unwrap(), payload);
+    assert_eq!(fs::read(&decoy).unwrap(), vec![0; payload.len()]);
     runtime.complete_job(&JobId(5));
     map.remote_base_path = "/unmapped".into();
     runtime.set_remote_transport_mappings(vec![map]);

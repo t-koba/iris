@@ -132,16 +132,20 @@ impl VerifiedMove {
         self.source.metadata()
     }
 
-    pub fn read(&self) -> io::Result<ReadHandle> {
-        Ok(ReadHandle {
+    pub fn read(&self, download: bool) -> io::Result<ReadHandle> {
+        let handle = ReadHandle {
             stream: Box::pin(tokio::fs::File::from_std(self.source.reader()?)),
             content_length: Some(self.metadata().len()),
             content_range: None,
+        };
+        Ok(if download {
+            self.observe_download(handle)
+        } else {
+            handle
         })
     }
 
-    /// Only hash a stream opened by the trusted transport through the fresh
-    /// mounted name. Ordinary path opens still require full source comparison.
+    /// Bind the SSH reader to the held original via a fresh mounted name.
     pub async fn mapped_read<F: Future<Output = Option<ReadHandle>>>(
         self: &Arc<Self>,
         open: impl FnOnce(String) -> F,
@@ -157,16 +161,22 @@ impl VerifiedMove {
             .await
             .ok()?
             .ok()?;
-        let mut handle = handle?;
+        let handle = handle?;
         if handle.content_length != Some(self.metadata().len()) {
             return None;
         }
+        Some(self.observe_download(handle))
+    }
+
+    // Both the pinned mount reader and the SSH alias identify the original.
+    // Compare their bytes with an independent read of the local stage.
+    fn observe_download(&self, mut handle: ReadHandle) -> ReadHandle {
         handle.stream = Box::pin(BoundReader {
             stream: handle.stream,
             hash: Hasher::new(),
             downloaded: self.downloaded.clone(),
         });
-        Some(handle)
+        handle
     }
 
     pub(super) fn verify(
