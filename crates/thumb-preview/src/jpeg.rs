@@ -26,13 +26,14 @@ pub fn extract_jpeg_thumbnail_from_path(
             && info.width <= max_dimension
             && info.height <= max_dimension
         {
-            let bytes = crate::io::read_media(file_path).ok()?;
-            return Some(existing_jpeg_thumbnail(
-                bytes,
-                info.width,
-                info.height,
-                ThumbnailSource::OriginalEncoded,
-            ));
+            if let Ok(bytes) = crate::io::read_media(file_path) {
+                return Some(existing_jpeg_thumbnail(
+                    bytes,
+                    info.width,
+                    info.height,
+                    ThumbnailSource::OriginalEncoded,
+                ));
+            }
         }
     }
 

@@ -25,12 +25,13 @@ fn extract_image_thumbnail_inner(
 ) -> Option<ThumbnailResult> {
     if let Some(info) = probe_encoded_image_path(file_path) {
         if can_passthrough_encoded_image(&info, hint.max_dimension, &hint.preferred_formats) {
-            let bytes = crate::io::read_media(file_path).ok()?;
-            return Some(passthrough_encoded_image(
-                bytes,
-                info,
-                ThumbnailSource::OriginalEncoded,
-            ));
+            if let Ok(bytes) = crate::io::read_media(file_path) {
+                return Some(passthrough_encoded_image(
+                    bytes,
+                    info,
+                    ThumbnailSource::OriginalEncoded,
+                ));
+            }
         }
     }
 
