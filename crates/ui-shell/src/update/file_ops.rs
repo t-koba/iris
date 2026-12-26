@@ -18,7 +18,7 @@ mod dnd_ops;
 mod pending_ops;
 
 pub(super) use dnd_ops::{
-    dnd_target_directory, perform_dnd_drop, perform_external_drop, refresh_dnd_hint,
+    dnd_target_directory, finish_drop, perform_dnd_drop, perform_external_drop, refresh_dnd_hint,
 };
 pub use pending_ops::{
     apply_conflict_resolution, cancel_job_state, dismiss_job_decisions, fail_pending_job,

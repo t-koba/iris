@@ -306,6 +306,7 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         Message::Settings(message) => settings::handle(state, message),
         Message::RemoteTransport(message) => remote_transport::handle(state, message),
         Message::Tab(message) => tabs::handle(state, message),
+        Message::DropPrepared(result) => finish_drop(state, result),
         Message::DragDefault(operation) => {
             state.dnd_hint.pending = false;
             if state.dnd_hint.destination.is_some() {

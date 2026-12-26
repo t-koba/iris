@@ -202,6 +202,7 @@ pub struct AppState {
     pub dnd_state: DndState,
     pub(crate) dnd_hint: crate::input::dnd::DndHint,
     pub tab_drag_state: Option<TabDragState>,
+    pub preparing_drop: bool,
     pub pending_external_drop: Option<ExternalDrop>,
     pub pending_external_drop_token: u64,
 
@@ -346,6 +347,7 @@ impl Default for AppState {
             dnd_state: DndState::default(),
             dnd_hint: Default::default(),
             tab_drag_state: None,
+            preparing_drop: false,
             pending_external_drop: None,
             pending_external_drop_token: 0,
             window_width: 1280.0,
@@ -469,7 +471,8 @@ impl AppState {
         {
             return true;
         }
-        self.restoring_jobs
+        self.preparing_drop
+            || self.restoring_jobs
             || self.resuming_job.is_some()
             || self.replay_in_progress
             || self

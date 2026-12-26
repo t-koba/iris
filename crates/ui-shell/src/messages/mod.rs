@@ -9,7 +9,6 @@ use crate::runtime::{
     CloudSidebarLocation, ConflictMetadata, SharePointDiscovery, SharePointPage,
     SharePointPickerSession, TransferFailure,
 };
-#[cfg(windows)]
 use crate::state::PendingFileItem;
 use crate::state::{
     BatchRenameMode, CacheEncryptionPolicy, CloudProvider, NetworkProtocol, PreviewData,
@@ -29,6 +28,16 @@ use iris_platform_integration::mount::MountedVolume;
 use iris_transfer::job_manager::RestoredJob;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub struct PreparedDrop {
+    pub target: DndTarget,
+    pub directory: PathBuf,
+    pub operation: crate::input::dnd::DndOperation,
+    pub items: Vec<PendingFileItem>,
+    pub skipped: bool,
+    pub failed: bool,
+}
 
 #[derive(Debug, Clone)]
 pub enum ThumbnailTaskOutcome {
@@ -509,6 +518,7 @@ pub enum Message {
         index: crate::state::EntryIndex,
     },
     DragHover(DndTarget),
+    DropPrepared(Result<PreparedDrop, String>),
     DragDefault(Option<crate::input::dnd::DndOperation>),
     DragLeave(DndTarget),
     DragEnd,

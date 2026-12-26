@@ -81,7 +81,7 @@ fn running_transfer(state: &mut AppState, item_count: usize, max_in_flight: usiz
 }
 
 /// Collects a task's output messages so a test can dispatch the one it is exercising.
-async fn collect_task_messages(task: Task<Message>) -> Vec<Message> {
+pub(super) async fn collect_task_messages(task: Task<Message>) -> Vec<Message> {
     use iced::futures::StreamExt;
 
     let Some(mut stream) = iced_runtime::task::into_stream(task) else {

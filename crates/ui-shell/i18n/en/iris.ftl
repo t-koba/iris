@@ -442,6 +442,8 @@ dnd-ghost-items =
         [one] { $count } item
        *[other] { $count } items
     }
+dnd-target-changed-title = Drop canceled
+dnd-target-changed-body = The destination changed while Iris was checking the dropped items.
 dnd-skipped-items-title = Some items were skipped
 dnd-skipped-items-body = Moving to the same location or dropping a folder into itself is not allowed.
 dnd-failed-items-title = Some items could not be processed
