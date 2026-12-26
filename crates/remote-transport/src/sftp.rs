@@ -4,11 +4,13 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{ready, Context, Poll};
+
+use futures_util::{stream, StreamExt};
+use tokio_util::io::StreamReader;
 
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::protocol::{FileAttributes, Name, OpenFlags, StatusCode, VERSION};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::Handle as RuntimeHandle;
 mod adapter;
 mod connection;
@@ -133,8 +135,18 @@ impl SftpClient {
         {
             return None;
         }
+        let handle = Arc::new(self.open_handle(path, false).await.ok()?);
+        // Keep a channel window in flight without spawning detached readers.
+        // Each range owns its short replies; buffered emits in offset order.
+        let offsets = (0..size).step_by(connection::SSH_MAX_PACKET_BYTES);
+        let chunks = stream::iter(offsets.chain([size]))
+            .map(move |offset| {
+                let handle = Arc::clone(&handle);
+                async move { handle.transfer_chunk(offset, size).await.map(Cursor::new) }
+            })
+            .buffered(8);
         Some(iris_core_domain::types::read_handle::ReadHandle {
-            stream: Box::pin(self.open_read(path, 0, None).await.ok()?),
+            stream: Box::pin(StreamReader::new(chunks)),
             content_length: Some(size),
             content_range: None,
         })
@@ -160,13 +172,31 @@ impl SftpClient {
         length: Option<u64>,
     ) -> Result<impl AsyncRead + Unpin + Send + 'static, SftpError> {
         validate_sftp_path(path)?;
-        Ok(SftpReader {
-            handle: Some(self.open_handle(path, false).await?),
-            offset,
-            remaining: length,
-            pending: None,
-            buffer: Cursor::default(),
-        })
+        let handle = self.open_handle(path, false).await?;
+        let chunks = stream::try_unfold(
+            (handle, offset, length),
+            |(handle, offset, remaining)| async move {
+                let length = remaining
+                    .unwrap_or(u64::MAX)
+                    .min(SFTP_READ_CHUNK_BYTES as u64);
+                if length == 0 {
+                    return Ok::<_, io::Error>(None);
+                }
+                let data = handle.read(offset, length as u32).await?;
+                if data.is_empty() {
+                    return Ok(None);
+                }
+                let count = data.len() as u64;
+                let next = offset.checked_add(count).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "SFTP read offset overflow")
+                })?;
+                Ok(Some((
+                    Cursor::new(data),
+                    (handle, next, remaining.map(|n| n - count)),
+                )))
+            },
+        );
+        Ok(StreamReader::new(Box::pin(chunks)))
     }
 
     // Keep awaiting OPEN after caller cancellation so a late handle is still closed.
@@ -296,87 +326,44 @@ impl SftpDirCursor {
     }
 }
 
-struct SftpReader {
-    handle: Option<SftpReadHandle>,
-    offset: u64,
-    remaining: Option<u64>,
-    pending: Option<BoxFuture<'static, Result<Vec<u8>, SftpError>>>,
-    buffer: Cursor<Vec<u8>>,
-}
-
-impl AsyncRead for SftpReader {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
+impl SftpReadHandle {
+    async fn read(&self, offset: u64, length: u32) -> Result<Vec<u8>, SftpError> {
+        let id = self.id.as_ref().ok_or(SftpError::UnexpectedPacket)?;
+        match self.session.raw.read(id.clone(), offset, length).await {
+            Ok(data) if !data.data.is_empty() && data.data.len() <= length as usize => {
+                Ok(data.data)
+            }
+            Ok(_) => Err(SftpError::UnexpectedPacket),
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
         }
-        if this.remaining == Some(0) {
-            this.handle.take();
-        }
-        let Some(handle) = &this.handle else {
-            return Poll::Ready(Ok(()));
-        };
+    }
 
-        if this.buffer.position() as usize == this.buffer.get_ref().len() {
-            let request = this.pending.get_or_insert_with(|| {
-                let length =
-                    (SFTP_READ_CHUNK_BYTES as u64).min(this.remaining.unwrap_or(u64::MAX)) as u32;
-                let session = Arc::clone(&handle.session);
-                let Some(id) = handle.id.clone() else {
-                    return Box::pin(async {
-                        Err(SftpError::UnexpectedBehavior(
-                            "SFTP read handle is closed".to_owned(),
-                        ))
-                    });
-                };
-                let offset = this.offset;
-                Box::pin(async move {
-                    match session.raw.read(id, offset, length).await {
-                        Ok(data) if !data.data.is_empty() && data.data.len() <= length as usize => {
-                            Ok(data.data)
-                        }
-                        Ok(_) => Err(SftpError::UnexpectedPacket),
-                        Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
-                            Ok(Vec::new())
-                        }
-                        Err(error) => Err(error),
-                    }
-                })
-            });
-            let reply = ready!(request.as_mut().poll(cx));
-            this.pending = None;
-            let data = reply?;
+    async fn transfer_chunk(&self, offset: u64, size: u64) -> io::Result<Vec<u8>> {
+        let length = (size - offset).min(connection::SSH_MAX_PACKET_BYTES as u64) as usize;
+        // The last request checks EOF, including for an initially empty file.
+        let mut data = self.read(offset, length.max(1) as u32).await?;
+        if data.len() > length {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SFTP source grew",
+            ));
+        }
+        while data.len() < length {
             if data.is_empty() {
-                this.handle.take();
-                return Poll::Ready(Ok(()));
+                return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            this.buffer = Cursor::new(data);
-        }
-
-        // The caller may offer a smaller buffer after a pending poll.
-        let pos = this.buffer.position() as usize;
-        let data = &this.buffer.get_ref()[pos..];
-        let count = data.len().min(buf.remaining());
-        this.offset = this.offset.checked_add(count as u64).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "SFTP read offset overflow")
-        })?;
-        buf.put_slice(&data[..count]);
-        if count == data.len() {
-            this.buffer = Cursor::default();
-        } else {
-            this.buffer.set_position((pos + count) as u64);
-        }
-        if let Some(remaining) = &mut this.remaining {
-            *remaining -= count as u64;
-            if *remaining == 0 {
-                this.handle.take();
+            let more = self
+                .read(offset + data.len() as u64, (length - data.len()) as u32)
+                .await?;
+            if more.is_empty() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
             }
+            data.extend_from_slice(&more);
         }
-        Poll::Ready(Ok(()))
+        Ok(data)
     }
 }
 

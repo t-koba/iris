@@ -6,6 +6,8 @@ description = "Read-only SFTP browsing and direct transfers for mounted SMB/NFS 
 publish = false
 
 [dependencies]
+futures-util.workspace = true
+tokio-util.workspace = true
 iris-core-domain = { workspace = true }
 iris-platform-integration = { workspace = true }
 russh = { workspace = true }

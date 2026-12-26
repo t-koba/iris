@@ -145,6 +145,14 @@ impl russh_sftp::server::Handler for ReadServer {
         let attrs = match path.as_str() {
             "/root/link" | "/root/sparse/omitted-link" => attributes("link"),
             "/root/sparse/omitted-dir" => attributes("folder"),
+            "/root/shrunk" => FileAttributes {
+                size: Some(CONTENT.len() as u64 + 1),
+                ..attributes("a")
+            },
+            "/root/grew" => FileAttributes {
+                size: Some(CONTENT.len() as u64 - 1),
+                ..attributes("a")
+            },
             "/root/a" | "/root/sparse/omitted-file" => attributes("a"),
             "/root/sparse/probed-link-dir" | "/root/sparse/ambiguous" => FileAttributes::empty(),
             "/root/sparse/denied" => return Err(StatusCode::PermissionDenied.into()),
@@ -238,8 +246,10 @@ impl russh_sftp::server::Handler for ReadServer {
         _: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         assert!(
-            matches!(filename.strip_prefix("/root/"), Some("a" | UTF8_NAME))
-                || filename == "/root/mixed/ok"
+            matches!(
+                filename.strip_prefix("/root/"),
+                Some("a" | "shrunk" | "grew" | UTF8_NAME)
+            ) || filename == "/root/mixed/ok"
                 || filename == "/root/omitted"
                 || filename == "/root/sparse/denied"
                 || filename == "/root/sparse/ambiguous"
@@ -589,4 +599,11 @@ async fn mapped_download_matches_the_mounted_file_before_reading() {
     let mut bytes = Vec::new();
     handle.stream.read_to_end(&mut bytes).await.unwrap();
     assert_eq!(bytes, CONTENT);
+    for (path, reported) in [("/root/shrunk", size + 1), ("/root/grew", size - 1)] {
+        let mut changed = client
+            .open_mapped_read(path, reported, modified)
+            .await
+            .unwrap();
+        assert!(changed.stream.read_to_end(&mut Vec::new()).await.is_err());
+    }
 }
