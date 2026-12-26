@@ -40,8 +40,6 @@ pub struct ThumbnailData {
 #[derive(Debug, Clone)]
 pub struct PendingItemResult {
     pub bytes_completed: u64,
-    /// Usually 1; an rsync batch reports every file it transferred.
-    pub files_completed: u64,
     /// False when the destination was left untouched by a user Skip.
     pub applied: bool,
     /// The authoritative installed path for an applied item, including when it equals the
@@ -432,9 +430,6 @@ pub enum Message {
 
     Dialog(DialogMessage),
     Conflict(ConflictMessage),
-
-    /// (job_id, item_count, dispatch_generation, result)
-    RsyncBatchCompleted(JobId, usize, u64, Result<PendingItemResult, String>),
 
     Job(JobMessage),
 

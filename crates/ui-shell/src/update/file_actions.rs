@@ -331,9 +331,6 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             record_undo_op(state, UndoOpKind::TrashDelete, trashed_items);
             return update(state, Message::Refresh);
         }
-        m @ Message::RsyncBatchCompleted(..) => {
-            return handle_rsync_batch_completed(state, m);
-        }
         m @ Message::DriveTransferReceiptsCompleted(..) => {
             return handle_drive_transfer_receipts_completed(state, m);
         }
@@ -506,54 +503,6 @@ fn handle_perform_delete(state: &mut AppState, message: Message) -> Task<Message
     }
     state.active_pane_mut().clear_selection();
     update(state, Message::Refresh)
-}
-
-fn handle_rsync_batch_completed(state: &mut AppState, message: Message) -> Task<Message> {
-    let Message::RsyncBatchCompleted(job_id, item_count, dispatch_generation, result) = message
-    else {
-        return Task::none();
-    };
-    // A batch task dispatched before cancellation must not update the resumed job.
-    if app_runtime().cancel_generation(&job_id) != dispatch_generation {
-        return Task::none();
-    }
-    match result {
-        Ok(item_result) if item_result.files_completed > 0 => {
-            // rsync transferred everything.
-            if let Some(job) = state.jobs.iter_mut().find(|j| j.id == job_id) {
-                job.progress.files_completed += item_result.files_completed;
-                job.progress.bytes_completed += item_result.bytes_completed;
-                update_job_speed(job);
-            }
-            if let Some(pending) = &mut state.pending_operation {
-                if pending.job_id == job_id {
-                    pending.in_flight = pending.in_flight.saturating_sub(1);
-                    // An aggregate completion cannot prove individual installations.
-                    if let Some(first) = pending.current_index.checked_sub(item_count) {
-                        if let Some(batch) = pending.items.get_mut(first..pending.current_index) {
-                            for item in batch {
-                                item.installed_path = Some(item.destination_path.clone());
-                                item.undoable = false;
-                            }
-                        }
-                        pending.copy_undo_unavailable |= !pending.is_move;
-                    }
-                }
-            }
-            process_pending_operation(state)
-        }
-        _ => {
-            // rsync unavailable or failed: rewind current_index and fall back to the normal path.
-            if let Some(pending) = &mut state.pending_operation {
-                if pending.job_id == job_id {
-                    pending.current_index -= item_count;
-                    pending.in_flight = pending.in_flight.saturating_sub(1);
-                    pending.rsync_failed = true; // do not retry rsync
-                }
-            }
-            process_pending_operation(state)
-        }
-    }
 }
 
 fn handle_drive_transfer_receipts_completed(

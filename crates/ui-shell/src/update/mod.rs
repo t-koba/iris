@@ -386,7 +386,6 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         | Message::RecordUndoOp { .. }
         | Message::UndoCompleted { .. }
         | Message::RedoCompleted { .. }
-        | Message::RsyncBatchCompleted(..)
         | Message::DriveTransferReceiptsCompleted(..)
         | Message::PendingItemCompleted(..)
         | Message::ConflictCheckCompleted(..)

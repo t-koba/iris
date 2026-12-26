@@ -105,50 +105,6 @@ async fn directory_copy_to_sibling_succeeds() {
 }
 
 #[tokio::test]
-async fn directory_source_batch_declines_before_validation_without_writes() {
-    let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("source");
-    let sibling = temp.path().join("sibling");
-    std::fs::create_dir(&source).unwrap();
-    let items = [sibling.clone(), source.join("copy")].map(|destination| {
-        PendingFileItem::new(
-            local_ref(&source),
-            destination.to_string_lossy().into_owned(),
-        )
-    });
-    // The recursive destination would fail validation, but an aggregate batch cannot
-    // own directory creation: it must be declined before validation or any transfer.
-    let outcome = app_runtime()
-        .try_rsync_batch(&items, false, &ConflictResolution::Overwrite)
-        .await
-        .expect("directory batch declined");
-    assert!(outcome.is_none());
-    assert!(!sibling.exists());
-    assert_eq!(std::fs::read_dir(&source).unwrap().count(), 0);
-}
-
-#[tokio::test]
-async fn file_source_batch_still_reaches_preflight_validation() {
-    let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("photo.jpg");
-    std::fs::write(&source, b"jpeg").unwrap();
-    let mut source_ref = local_ref(&source);
-    source_ref.local_path_is_lossy = true;
-    let destination = temp.path().join("out").join("photo.jpg");
-    let items = vec![PendingFileItem::new(
-        source_ref,
-        destination.to_string_lossy().into_owned(),
-    )];
-
-    let error = runtime_with_rsync_mapping(destination.parent().expect("destination parent"))
-        .try_rsync_batch(&items, false, &ConflictResolution::Overwrite)
-        .await
-        .expect_err("regular files keep the batch fast path");
-    assert!(error.contains("losslessly"), "{error}");
-    assert!(!destination.parent().unwrap().exists());
-}
-
-#[tokio::test]
 async fn remote_directory_destination_uses_backend_and_path_components() {
     let runtime = app_runtime();
     // Use the runtime's virtual root spelling instead of requiring a live remote adapter.

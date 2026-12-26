@@ -376,7 +376,7 @@ pub struct AppRuntime {
     thumbnail_cache_writes: AtomicU64,
     known_remote_paths: Mutex<KnownRemotePaths>,
     negative_path_cache: Mutex<NegativePathCache>,
-    /// User-configured remote transfer mappings (SMB/NFS mount -> SSH/rsync).
+    /// User-configured remote transfer mappings (SMB/NFS mount -> SFTP).
     remote_transport_mappings: Mutex<Vec<crate::remote_transport::RemoteTransportMapping>>,
     temporary_dir: Mutex<Option<tempfile::TempDir>>,
     /// Windows-only one-time retained Move proposals keyed by prompt/job identity.
@@ -753,17 +753,6 @@ pub(crate) fn local_backend_for_path(path: &Path) -> (BackendId, PathBuf) {
     };
     let root_path = PathBuf::from(&disk);
     (BackendId(format!("local:{}", disk)), root_path)
-}
-
-async fn sum_transferred_bytes(items: &[PendingFileItem]) -> u64 {
-    let mut total = 0u64;
-    for item in items {
-        let src = Path::new(&item.source.display_path);
-        if let Ok(meta) = tokio::fs::metadata(src).await {
-            total += meta.len();
-        }
-    }
-    total
 }
 
 fn persisted_task_id(job_id: &JobId, task_index: usize) -> TaskId {

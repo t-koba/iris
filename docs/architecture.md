@@ -44,7 +44,7 @@ graph TD
 | `catalog` | 一覧とサムネイルのキャッシュ索引（SQLite）と、セッション限りの暗号化キャッシュ |
 | `thumb-preview` | サムネイルとプレビューの生成、EXIF などのメタデータ抽出 |
 | `search` | フィルタと再帰検索。ファイル一覧のセグメント、Bloom フィルタによる本文の候補絞り込み、あいまい一致 |
-| `remote-transport` | 読み取り専用の `SftpAdapter`、マウント済みの SMB/NFS 共有と SSH ホストの対応表、SFTP / rsync による直接転送 |
+| `remote-transport` | 読み取り専用の `SftpAdapter`、マウント済みの SMB/NFS 共有と SSH ホストの対応表、SFTP によるコピー元の読み取り |
 | `subscription-manager` | フォルダの変更・ボリュームの抜き差し・クラウド接続の変化を監視して UI に知らせる |
 | `path-service` | パスの正規化、表示用パス、URL の解析 |
 | `auth` | pCloud のアクセストークン、Google Drive / OneDrive のリフレッシュ トークン、WebDAV の資格情報を OS の資格情報ストアに保存する |

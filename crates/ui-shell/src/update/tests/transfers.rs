@@ -47,7 +47,6 @@ fn job_persistence_failure_does_not_start_the_pending_transfer() {
 fn item_done() -> Result<crate::messages::PendingItemResult, TransferFailure> {
     Ok(crate::messages::PendingItemResult {
         bytes_completed: 10,
-        files_completed: 1,
         applied: true,
         installed_path: None,
         undoable: true,
@@ -85,7 +84,6 @@ async fn complete_remote_copy(
             0,
             Ok(crate::messages::PendingItemResult {
                 bytes_completed: 5,
-                files_completed: 1,
                 applied: true,
                 installed_path: Some("/__iris_remote__/s3:test/copied.txt".into()),
                 undoable,
@@ -146,7 +144,6 @@ async fn copy_redo_records_the_new_revision_guard() {
             0,
             Ok(crate::messages::PendingItemResult {
                 bytes_completed: 5,
-                files_completed: 1,
                 applied: true,
                 installed_path: Some("/__iris_remote__/s3:test/copied.txt".into()),
                 undoable: true,
@@ -200,7 +197,6 @@ async fn drive_overwrite_receipt_does_not_report_copy_undo_unavailable() {
                 0,
                 Ok(crate::messages::PendingItemResult {
                     bytes_completed: 5,
-                    files_completed: 1,
                     applied: true,
                     installed_path: Some(destination.into()),
                     undoable: false,
@@ -697,7 +693,6 @@ async fn exact_drive_completions_journal_verified_paths_and_parents() {
                 generation,
                 Ok(crate::messages::PendingItemResult {
                     bytes_completed: 0,
-                    files_completed: 1,
                     applied: true,
                     installed_path: Some(receipt.after.object.display_path.clone()),
                     undoable: true,
@@ -738,215 +733,6 @@ async fn exact_drive_completions_journal_verified_paths_and_parents() {
             PathBuf::from(&receipt.after.object.display_path)
         );
     }
-}
-
-/// A batch cannot represent recursive directory transfer outcomes, so a fresh copy
-/// of directories must fall back to the per-item path.
-#[tokio::test]
-async fn fresh_directory_batch_falls_back_to_per_item_transfers() {
-    static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_610_000);
-    let mut state = AppState::default();
-    let job_id = JobId(NEXT_TEST_JOB.fetch_add(1, Ordering::Relaxed));
-    push_test_job(&mut state, job_id.clone(), JobState::Running, Some(2));
-
-    let temp = tempfile::tempdir().expect("temp directory");
-    let source_dir = temp.path().join("album");
-    let destination_dir = temp.path().join("out");
-    std::fs::create_dir(&source_dir).expect("source directory");
-    std::fs::create_dir(&destination_dir).expect("destination directory");
-    let source = local_entry(&source_dir.to_string_lossy(), true).object_ref;
-    let items = (0..2)
-        .map(|index| PendingFileItem {
-            replay_source: None,
-            source: source.clone(),
-            destination_path: destination_dir
-                .join(format!("copy-{index}"))
-                .to_string_lossy()
-                .into_owned(),
-            installed_path: None,
-            undoable: true,
-        })
-        .collect();
-    // No undo action: this is a fresh copy, not an Undo/Redo replay.
-    let mut pending = PendingFileOperation::new(job_id.clone(), items, false, None, 2);
-    pending.persisted = true;
-    pending.remember_resolution = Some(ConflictResolution::Overwrite);
-    state.pending_operation = Some(pending);
-
-    let task = process_pending_operation(&mut state);
-    let messages = collect_task_messages(task).await;
-    let [Message::RsyncBatchCompleted(batch_job, 2, generation, Ok(result))] = messages.as_slice()
-    else {
-        panic!("expected one declined batch completion: {messages:?}");
-    };
-    assert_eq!(batch_job, &job_id);
-    assert_eq!(
-        *generation,
-        app_runtime().cancel_generation(&job_id),
-        "the batch captures the dispatch generation"
-    );
-    assert_eq!(result.files_completed, 0, "no aggregate batch ownership");
-    assert_eq!(std::fs::read_dir(&destination_dir).unwrap().count(), 0);
-
-    // The sentinel completion rewinds the batch and starts each directory as its own
-    // item, where installation and creation are checked separately.
-    let task = update(&mut state, messages.into_iter().next().unwrap());
-    let pending = state.pending_operation.as_ref().expect("pending operation");
-    assert!(pending.rsync_failed);
-    assert_eq!((pending.in_flight, pending.current_index), (2, 2));
-    drop(task);
-}
-
-/// A batch task dispatched before cancellation must not update the resumed job, just as a
-/// single-item transfer with an older cancel generation is ignored.
-#[tokio::test]
-async fn stale_rsync_batch_completion_does_not_credit_a_resumed_job() {
-    static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_620_000);
-    let mut state = AppState::default();
-    let job_id = JobId(NEXT_TEST_JOB.fetch_add(1, Ordering::Relaxed));
-    push_test_job(&mut state, job_id.clone(), JobState::Running, Some(2));
-
-    let temp = tempfile::tempdir().expect("temp directory");
-    let source_dir = temp.path().join("src");
-    let destination_dir = temp.path().join("dst");
-    std::fs::create_dir_all(&source_dir).unwrap();
-    std::fs::create_dir_all(&destination_dir).unwrap();
-    let items = ["first.txt", "second.txt"]
-        .into_iter()
-        .map(|name| {
-            let source = source_dir.join(name);
-            std::fs::write(&source, name.as_bytes()).unwrap();
-            PendingFileItem::new(
-                local_entry(source.to_str().unwrap(), false).object_ref,
-                destination_dir.join(name).to_str().unwrap().to_owned(),
-            )
-        })
-        .collect();
-    let mut pending = PendingFileOperation::new(job_id.clone(), items, false, None, 2);
-    pending.persisted = true;
-    pending.remember_resolution = Some(ConflictResolution::Overwrite);
-    state.pending_operation = Some(pending);
-
-    let runtime = app_runtime();
-    runtime.track_running_job_for_test(job_id.clone(), 2);
-    let dispatch_generation = runtime.cancel_generation(&job_id);
-    let task = process_pending_operation(&mut state);
-    let messages = collect_task_messages(task).await;
-    let [Message::RsyncBatchCompleted(batch_job, 2, captured_generation, Ok(_))] =
-        messages.as_slice()
-    else {
-        panic!("expected one batch completion: {messages:?}");
-    };
-    assert_eq!(batch_job, &job_id);
-    assert_eq!(*captured_generation, dispatch_generation);
-    assert_eq!(state.pending_operation.as_ref().unwrap().current_index, 2);
-
-    runtime.cancel_job(&job_id);
-    runtime.resume_job(&job_id);
-    assert_ne!(runtime.cancel_generation(&job_id), dispatch_generation);
-
-    let task = update(&mut state, messages.into_iter().next().unwrap());
-    assert_eq!(task.units(), 0, "a stale batch completion starts no work");
-    assert_eq!(state.jobs[0].progress.files_completed, 0);
-    assert_eq!(state.jobs[0].progress.bytes_completed, 0);
-    let pending = state.pending_operation.as_ref().expect("pending operation");
-    assert_eq!(pending.current_index, 2, "the batch was not rewound");
-    assert_eq!(
-        pending.in_flight, 1,
-        "the resumed dispatch still owns the batch"
-    );
-}
-
-/// An overwrite batch has no per-destination restore receipts, so it cannot be undone safely.
-#[tokio::test]
-async fn local_rsync_copy_overwrite_batch_is_not_journaled() {
-    static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_600_000);
-    let mut state = AppState::default();
-    push_test_job(
-        &mut state,
-        JobId(NEXT_TEST_JOB.fetch_add(1, Ordering::Relaxed)),
-        JobState::Running,
-        Some(2),
-    );
-    let job_id = state.jobs[0].id.clone();
-
-    let temp = tempfile::tempdir().expect("temp directory");
-    let source_dir = temp.path().join("src");
-    let destination_dir = temp.path().join("dst");
-    std::fs::create_dir_all(&source_dir).unwrap();
-    std::fs::create_dir_all(&destination_dir).unwrap();
-    let sources: Vec<_> = ["first.txt", "second.txt"]
-        .into_iter()
-        .map(|name| {
-            let source = source_dir.join(name);
-            std::fs::write(&source, name.as_bytes()).unwrap();
-            source
-        })
-        .collect();
-    let destinations: Vec<_> = sources
-        .iter()
-        .map(|source| destination_dir.join(source.file_name().unwrap()))
-        .collect();
-    for destination in &destinations {
-        std::fs::write(destination, b"previous destination contents").unwrap();
-    }
-    for (source, destination) in sources.iter().zip(&destinations) {
-        std::fs::copy(source, destination).unwrap();
-    }
-
-    let items = sources
-        .iter()
-        .zip(&destinations)
-        .map(|(source, destination)| {
-            PendingFileItem::new(
-                local_entry(source.to_str().unwrap(), false).object_ref,
-                destination.to_str().unwrap().to_owned(),
-            )
-        })
-        .collect();
-    let mut pending = PendingFileOperation::new(
-        job_id.clone(),
-        items,
-        false,
-        Some(PendingUndoAction::RecordTransfer),
-        4,
-    );
-    pending.persisted = true;
-    pending.remember_resolution = Some(ConflictResolution::Overwrite);
-    // Dispatch of a two-item batch advances past every item and holds its one task.
-    pending.current_index = 2;
-    pending.in_flight = 1;
-    state.pending_operation = Some(pending);
-
-    // The aggregate completion has no per-item path and is not itself undoable; the
-    // handler must recover ownership from the batch's pending state.
-    let dispatch_generation = app_runtime().cancel_generation(&job_id);
-    let task = update(
-        &mut state,
-        Message::RsyncBatchCompleted(
-            job_id,
-            2,
-            dispatch_generation,
-            Ok(crate::messages::PendingItemResult {
-                bytes_completed: 22,
-                files_completed: 2,
-                applied: true,
-                installed_path: None,
-                undoable: false,
-                exact_move: None,
-                install_receipt: None,
-                drive_overwrite_undo_recorded: false,
-            }),
-        ),
-    );
-    drain_completion_tasks(task, &mut state).await;
-
-    assert!(state.pending_operation.is_none(), "the job completed");
-    assert!(state.undo_journal.peek_undo().is_none());
-    assert_eq!(
-        state.notifications.last().unwrap().message,
-        tr("file-operation-completed-copy-undo-unavailable-body")
-    );
 }
 
 #[tokio::test]
@@ -1411,10 +1197,6 @@ fn restored_operation_does_not_restart_installed_or_skipped_items() {
         let pending = state.pending_operation.as_mut().expect("pending operation");
         pending.items[0].installed_path = Some("/dst/0 (1)".to_string());
         pending.mark_skipped(2);
-        assert!(
-            !pending.remaining_are_runnable(),
-            "a restored completion and a skip remain in the tail"
-        );
         assert_eq!(pending.next_index(), Some(1));
     }
 

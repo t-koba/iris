@@ -258,7 +258,7 @@ impl ResolvedBackend {
 }
 
 impl AppRuntime {
-    /// Preflight real directories before starting a transfer (including external batch tools).
+    /// Preflight real directories before starting a transfer.
     /// Return the remote source kind for reuse; local symlinks are handled at execution.
     pub(super) async fn ensure_safe_transfer_destination(
         &self,
@@ -373,14 +373,6 @@ impl AppRuntime {
     #[cfg(test)]
     fn admit_transfer(&self, job_id: &JobId) -> Result<TransferAdmission<'_>, String> {
         self.admit_transfer_for(job_id, self.job_manager.cancel_generation(job_id))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_active_transfer(&self, job_id: &JobId) -> bool {
-        self.active_transfers
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .contains_key(&job_id.0)
     }
 
     pub(crate) fn admit_transfer_for(

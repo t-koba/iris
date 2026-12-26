@@ -218,80 +218,6 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
         .map(|job| job.progress.bytes_completed)
         .unwrap_or(0);
 
-    // rsync fast path for all remaining files: only for a fresh start (nothing in flight or to
-    // retry), when both ends are local-mount paths, rsync is available, and the policy is not
-    // Rename (rsync cannot rename). Aggregate success cannot prove per-item installations
-    // for Undo or Redo.
-    let remaining = pending.items.len() - pending.current_index;
-    if remaining >= 2
-        && pending.remaining_are_runnable()
-        && pending.in_flight == 0
-        && pending.retry.is_empty()
-        && !matches!(resolution, ConflictResolution::Rename)
-        && pending.undo_action.is_none()
-        && !pending.rsync_failed
-    {
-        let items = pending.items[pending.current_index..].to_vec();
-        let job_id = pending.job_id.clone();
-        let batch_job_id = job_id.clone();
-        let is_move = pending.is_move;
-        let item_count = items.len();
-        let dispatch_generation = app_runtime().cancel_generation(&job_id);
-        // Advance current_index past every file; the single rsync task is the one in flight.
-        if let Some(pending) = &mut state.pending_operation {
-            pending.current_index = pending.items.len();
-            pending.in_flight = 1;
-        }
-        return Task::perform(
-            async move {
-                let runtime = app_runtime();
-                match runtime
-                    .try_rsync_batch_admitted(
-                        &batch_job_id,
-                        dispatch_generation,
-                        &items,
-                        is_move,
-                        &resolution,
-                    )
-                    .await
-                {
-                    Ok(Some(total_bytes)) => Ok(PendingItemResult {
-                        bytes_completed: total_bytes,
-                        files_completed: item_count as u64,
-                        applied: true,
-                        installed_path: None,
-                        // The aggregate carries no path. On success the handler fills each
-                        // batch item's installed path from the proven branch state, where
-                        // neither Rename nor Skip can change the requested destination.
-                        undoable: false,
-                        exact_move: None,
-                        install_receipt: None,
-                        drive_overwrite_undo_recorded: false,
-                    }),
-                    // Sentinel meaning "fall back to the normal path".
-                    _ => Ok(PendingItemResult {
-                        bytes_completed: 0,
-                        files_completed: 0,
-                        applied: true,
-                        installed_path: None,
-                        undoable: false,
-                        exact_move: None,
-                        install_receipt: None,
-                        drive_overwrite_undo_recorded: false,
-                    }),
-                }
-            },
-            move |result| {
-                Message::RsyncBatchCompleted(
-                    job_id.clone(),
-                    item_count,
-                    dispatch_generation,
-                    result,
-                )
-            },
-        );
-    }
-
     // Keep up to `max_in_flight` transfers running: each completion starts the next file, so a
     // slow file does not hold back the others.
     let Some(pending) = &mut state.pending_operation else {
@@ -671,7 +597,6 @@ fn dispatch_pending_item(
                 };
             let result = result.map(|outcome| PendingItemResult {
                 bytes_completed: outcome.bytes_completed,
-                files_completed: 1,
                 applied: outcome.applied,
                 installed_path: outcome.installed_path,
                 undoable: outcome.undoable,

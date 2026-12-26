@@ -63,7 +63,6 @@ fn running_transfer(state: &mut AppState, item_count: usize, max_in_flight: usiz
         .collect();
     let mut pending = PendingFileOperation::new(job_id.clone(), items, false, None, max_in_flight);
     pending.persisted = true;
-    pending.rsync_failed = true;
     pending.remember_resolution = Some(ConflictResolution::Overwrite);
     state.pending_operation = Some(pending);
     state.jobs.push(JobDisplayInfo {
@@ -99,8 +98,7 @@ async fn collect_task_messages(task: Task<Message>) -> Vec<Message> {
     messages
 }
 
-/// Drives one single-item copy up to its completion message. No rsync batch shortcut is
-/// involved: there is only one item. The caller decides whether to dispatch the completion.
+/// Drives a copy up to its completion message without applying it.
 async fn start_one_item_copy(
     state: &mut AppState,
     source: &std::path::Path,

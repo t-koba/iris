@@ -28,7 +28,6 @@ fn replay_transfer_with_second_item(
             0,
             Ok(crate::messages::PendingItemResult {
                 bytes_completed: 10,
-                files_completed: 1,
                 applied: true,
                 installed_path: Some("/dst/0 (2)".to_string()),
                 undoable: true,
@@ -46,7 +45,6 @@ fn replay_transfer_with_second_item(
             0,
             Ok(crate::messages::PendingItemResult {
                 bytes_completed: 10,
-                files_completed: u64::from(second_applied),
                 applied: second_applied,
                 installed_path: second_applied.then(|| "/dst/1 (2)".to_string()),
                 undoable: second_undoable,
@@ -80,7 +78,6 @@ fn replay_transfer_with_installed_path(
             0,
             Ok(crate::messages::PendingItemResult {
                 bytes_completed: 10,
-                files_completed: 1,
                 applied: true,
                 installed_path: Some(installed_path.to_string()),
                 undoable: true,
@@ -897,7 +894,6 @@ fn aborting_partly_applied_undo_replay_journals_only_confirmed_install() {
             0,
             Ok(crate::messages::PendingItemResult {
                 bytes_completed: 10,
-                files_completed: 1,
                 applied: true,
                 installed_path: Some("/dst/0".into()),
                 undoable: true,
@@ -940,7 +936,6 @@ fn aborting_partly_applied_redo_replay_journals_only_confirmed_install() {
             0,
             Ok(crate::messages::PendingItemResult {
                 bytes_completed: 10,
-                files_completed: 1,
                 applied: true,
                 installed_path: Some("/dst/0".into()),
                 undoable: true,

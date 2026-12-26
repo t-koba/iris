@@ -654,23 +654,3 @@ async fn assert_rejected_without_writes(source: &Path, destination: &Path) {
         }
     }
 }
-
-fn runtime_with_rsync_mapping(root: &Path) -> Arc<AppRuntime> {
-    let runtime = AppRuntime::initialize();
-    runtime.set_remote_transport_mappings(vec![crate::remote_transport::RemoteTransportMapping {
-        id: "test-rsync".into(),
-        local_mount_path: root.to_string_lossy().into_owned(),
-        host: "nas.local".into(),
-        ssh_port: 22,
-        ssh_username: "admin".into(),
-        remote_base_path: "/volume1/data".into(),
-        transport: crate::remote_transport::RemoteTransportKind::RsyncSsh,
-        auth: crate::remote_transport::SshAuthKind::Agent,
-        ssh_identity_file: String::new(),
-        ssh_password: String::new(),
-        enabled: true,
-        auto_detected: false,
-        notes: String::new(),
-    }]);
-    runtime
-}

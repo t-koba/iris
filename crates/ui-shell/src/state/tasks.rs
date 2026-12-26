@@ -233,7 +233,6 @@ pub struct PendingFileOperation {
     /// checks are tracked separately because they never write to a destination.
     pub in_flight: usize,
     pub conflict_check_pending: bool,
-    pub rsync_failed: bool,
     pub undo_action: Option<PendingUndoAction>,
     /// Items that failed and wait for Retry, Skip or Abort; nothing new starts meanwhile.
     pub failed: Vec<usize>,
@@ -279,7 +278,6 @@ impl PendingFileOperation {
             job_id,
             in_flight: 0,
             conflict_check_pending: false,
-            rsync_failed: false,
             undo_action,
             failed: Vec::new(),
             retry: Vec::new(),
@@ -338,13 +336,6 @@ impl PendingFileOperation {
             }
         }
         None
-    }
-
-    /// Whether every item from the resume point still needs a transfer. The rsync
-    /// batch path maps its result by position over that range, so it may only run
-    /// when the range holds no restored completion or skip.
-    pub fn remaining_are_runnable(&self) -> bool {
-        (self.current_index..self.items.len()).all(|index| self.is_runnable(index))
     }
 
     /// Every runnable item has been started at least once and none waits for a retry.
