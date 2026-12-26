@@ -210,24 +210,25 @@ async fn load_video_preview(
     mode: PreviewLoadMode,
     cached_thumbnail: Option<iced_image::Handle>,
 ) -> Option<PreviewData> {
-    let (thumbnail, mut duration_secs, probe_duration) = match (mode.wants_visual, cached_thumbnail)
-    {
-        (false, _) => (None, None, mode.wants_metadata),
-        (true, Some(handle)) => (Some(handle), None, true),
-        (true, None) => match load_preview_thumbnail(runtime, object, MediaFormat::Video).await {
-            Some(result) => (
-                Some(iced_image::Handle::from_bytes(result.data)),
-                result.duration_secs,
-                matches!(
-                    result.source,
-                    ThumbnailSource::DirectApi | ThumbnailSource::Cached
+    let (thumbnail, mut duration_secs, can_probe_duration) =
+        match (mode.wants_visual, cached_thumbnail) {
+            (false, _) => (None, None, true),
+            (true, Some(handle)) => (Some(handle), None, true),
+            (true, None) => match load_preview_thumbnail(runtime, object, MediaFormat::Video).await
+            {
+                Some(result) => (
+                    Some(iced_image::Handle::from_bytes(result.data)),
+                    result.duration_secs,
+                    matches!(
+                        result.source,
+                        ThumbnailSource::DirectApi | ThumbnailSource::Cached
+                    ),
                 ),
-            ),
-            None => (None, None, mode.wants_metadata),
-        },
-    };
+                None => (None, None, true),
+            },
+        };
     // A newly decoded video has already been probed, even if its duration is unknown.
-    if probe_duration && duration_secs.is_none() {
+    if mode.wants_metadata && can_probe_duration && duration_secs.is_none() {
         let token = CancellationToken::new();
         let _cancel_on_drop = token.clone().drop_guard();
         duration_secs = runtime.extract_video_duration(object, &token).await;
@@ -436,7 +437,7 @@ mod tests {
 
     #[cfg(feature = "video")]
     #[tokio::test]
-    async fn generated_video_preview_and_properties_include_duration() {
+    async fn video_duration_is_kept_from_decoding_but_only_probed_for_properties() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("generated-preview.mp4");
         std::fs::write(
@@ -464,6 +465,20 @@ mod tests {
                 duration_secs: Some(2)
             })
         ));
+
+        let cached = iced_image::Handle::from_rgba(1, 1, vec![1, 2, 3, 255]);
+        for (wants_metadata, expected) in [(false, None), (true, Some(2))] {
+            let mode = PreviewLoadMode {
+                wants_visual: true,
+                wants_metadata,
+            };
+            let preview = load_video_preview(runtime, &object, mode, Some(cached.clone())).await;
+            assert!(matches!(
+                preview,
+                Some(PreviewData::Video { thumbnail: Some(handle), duration_secs })
+                    if handle == cached && duration_secs == expected
+            ));
+        }
 
         let properties = load_video_preview(
             runtime,
@@ -520,31 +535,6 @@ mod tests {
                 thumbnail: None,
                 duration_secs: Some(2)
             })
-        ));
-    }
-
-    #[cfg(feature = "video")]
-    #[tokio::test]
-    async fn cached_video_handle_is_reused_and_missing_duration_is_probed() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("sample.mp4");
-        std::fs::write(
-            &path,
-            include_bytes!("../../../thumb-preview/tests/fixtures/red-blue-32x16.mp4"),
-        )
-        .unwrap();
-        let runtime = app_runtime();
-        let object = runtime.object_ref_for_drop_path(&path).unwrap();
-        let cached = iced_image::Handle::from_rgba(1, 1, vec![1, 2, 3, 255]);
-        let mode = PreviewLoadMode {
-            wants_visual: true,
-            wants_metadata: false,
-        };
-        let preview = load_video_preview(runtime, &object, mode, Some(cached.clone())).await;
-        assert!(matches!(
-            preview,
-            Some(PreviewData::Video { thumbnail: Some(handle), duration_secs: Some(2) })
-                if handle == cached
         ));
     }
 

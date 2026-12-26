@@ -2,7 +2,7 @@
 
 Iris is a cross-platform file manager for local disks, network shares (SMB/NFS), read-only SFTP, S3, pCloud, Google Drive, OneDrive and HTTPS WebDAV. Use two panes and tabs to compare folders, or drag files onto a folder to copy or move them.
 
-Preview photos, embedded RAW images, videos and PDFs even without a working thumbnail cache. Changing the selection cancels the previous preview request. Iris reads photo dimensions and EXIF from the same open file. Automatic previews skip named pipes and files flagged as online-only. On Linux, Iris can reuse and save desktop thumbnails for local files when the cache policy allows unencrypted storage.
+Preview photos, embedded RAW images, videos and PDFs even without a working thumbnail cache. Changing the selection cancels the previous preview request. With a cached thumbnail, Iris only reopens a video to check its duration when Properties is visible. Iris reads photo dimensions and EXIF from the same open file. Automatic previews skip named pipes and files flagged as online-only. On Linux, Iris can reuse and save desktop thumbnails for local files when the cache policy allows unencrypted storage.
 
 Search subfolders by name, file details, GPS area or PDF text. Results appear as Iris scans, without a saved index or a change of keyboard focus. PDF search finds parts of words but doesn’t perform OCR and may miss text.
 
@@ -37,7 +37,7 @@ Release-package startup checks passed on Ubuntu 24.04 LTS (x86_64), macOS 26.7.3
 
 Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読み取り専用の SFTP、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV を扱えるファイルマネージャーです。2 ペインとタブでフォルダーを見比べたり、ファイルをフォルダーにドラッグしてコピーや移動をしたりできます。
 
-サムネイルキャッシュが使えなくても、写真、RAW の埋め込み画像、動画、PDF を表示できます。選択を変えると前のプレビュー要求をキャンセルします。写真の寸法と EXIF は同じファイルを開いたまま読み取ります。名前付きパイプやオンライン専用と判定したファイルは自動プレビューの対象外です。Linux では、暗号化せずに保存できる設定のとき、ローカルファイルのサムネイルをデスクトップと共有できます。
+サムネイルキャッシュが使えなくても、写真、RAW の埋め込み画像、動画、PDF を表示できます。選択を変えると前のプレビュー要求をキャンセルします。動画のサムネイルがあれば、再生時間を調べるために動画を開き直すのはプロパティ表示時だけです。写真の寸法と EXIF は同じファイルを開いたまま読み取ります。名前付きパイプやオンライン専用と判定したファイルは自動プレビューの対象外です。Linux では、暗号化せずに保存できる設定のとき、ローカルファイルのサムネイルをデスクトップと共有できます。
 
 名前、ファイル情報、GPS の範囲、PDF 本文でサブフォルダーも検索できます。索引は保存せず、キーボードのフォーカスを保ちながら結果を順次表示します。PDF 本文は単語の一部でも検索できますが、OCR は行わず、抽出できない文字もあります。
 
