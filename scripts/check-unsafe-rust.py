@@ -30,6 +30,10 @@ ALLOWED_FILES = frozenset(
         # Linux sync_file_range: borrowed descriptor and scalar arguments only;
         # initiates writeback, never replaces the mandatory final sync.
         "crates/platform-integration/src/copy.rs",
+        # Native enumeration: Windows GetLogicalDrives (no pointers) and
+        # GetDriveTypeW (live terminated drive root); Darwin getfsstat count,
+        # zeroed integer records, byte-bounded fill and field-local c_char
+        # byte view. No borrowed pointer escapes a call or its record.
         "crates/platform-integration/src/mount.rs",
         "crates/thumb-preview/src/image_generic.rs",
         "crates/thumb-preview/src/pdf.rs",
@@ -46,7 +50,7 @@ ALLOWED_FILES = frozenset(
 # decoder owns its COM apartment reference (decode_with_wic), which needs one
 # unsafe call to CoInitializeEx and one to CoUninitialize in its guard's Drop.
 # One sync_file_range call on Linux (copy.rs).
-MAX_UNSAFE_TOKENS = 136
+MAX_UNSAFE_TOKENS = 142
 UNSAFE_TOKEN = re.compile(r"(?<!r#)\bunsafe\b")
 UNSAFE_CODE_ALLOW = re.compile(
     r"#\s*!?\s*\[\s*(?:cfg_attr\s*\([^]]*?\b)?"

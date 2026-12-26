@@ -655,8 +655,11 @@ fn list_mounted_volumes_macos() -> Result<Vec<MountedVolume>, PlatformError> {
         else {
             continue;
         };
+        let Some(name) = root.file_name() else {
+            continue;
+        };
         volumes.push(MountedVolume {
-            name: root.file_name().unwrap().to_string_lossy().into_owned(),
+            name: name.to_string_lossy().into_owned(),
             mount_path: root.to_owned(),
             ejectable: true,
             kind: macos_volume_kind(entry),
@@ -717,6 +720,11 @@ fn macos_field(field: &[libc::c_char]) -> Option<&std::ffi::OsStr> {
     // SAFETY: c_char and u8 have the same size and alignment. Stay inside the field.
     let bytes = unsafe { std::slice::from_raw_parts(field.as_ptr().cast::<u8>(), field.len()) };
     let value = std::ffi::CStr::from_bytes_until_nul(bytes).ok()?;
+    // A terminator in the last slot cannot distinguish a full name from
+    // one truncated by the kernel. Neither is proof of a mount identity.
+    if value.to_bytes_with_nul().len() == field.len() {
+        return None;
+    }
     Some(std::ffi::OsStr::from_bytes(value.to_bytes()))
 }
 
