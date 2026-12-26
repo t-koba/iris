@@ -336,8 +336,14 @@ async fn transfer_undo_rejects_replacement_before_batch_completion() {
     assert_eq!(fs::read(unrelated).unwrap(), b"keep");
     op.items.remove(0);
     assert!(validate_undo_op(&op, UndoValidationTarget::Destination).is_ok());
+    // Moving B elsewhere and undoing that move changes Unix ctime, not B's identity.
+    let third = dir.path().join("third");
+    fs::rename(&second, &third).unwrap();
+    fs::rename(&third, &second).unwrap();
+    assert!(validate_undo_op(&moved, UndoValidationTarget::Destination).is_ok());
     // A later item changes after successful preflight, while Undo is in progress.
     fs::write(&second, b"after-change").unwrap();
+    assert!(validate_undo_op(&moved, UndoValidationTarget::Destination).is_err());
     let runtime = app_runtime();
     let error = runtime
         .delete_copy_revision(

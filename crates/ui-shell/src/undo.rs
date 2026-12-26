@@ -20,6 +20,32 @@ pub(crate) enum InstallReceipt {
 }
 
 impl InstallReceipt {
+    // Undoing a later rename restores the file but not its Unix ctime. Compare
+    // rename-stable evidence for Move only; Copy deletion needs the full snapshot.
+    pub(crate) fn validate_move(&self, path: &std::path::Path) -> Result<(), String> {
+        match self.move_key() {
+            Some(expected)
+                if Self::snapshot(path).as_ref().and_then(Self::move_key) == Some(expected) =>
+            {
+                Ok(())
+            }
+            _ => Err(format!("{} changed since the operation", path.display())),
+        }
+    }
+
+    fn move_key(&self) -> Option<(&StableId, std::fs::FileType, u64, SystemTime)> {
+        match self {
+            Self::Local {
+                id,
+                kind,
+                size,
+                modified,
+                ..
+            } => Some((id, *kind, *size, *modified)),
+            Self::Remote(_) => None,
+        }
+    }
+
     pub(crate) fn validate_local(&self, path: &std::path::Path) -> Result<(), String> {
         match self {
             Self::Local { .. } if Self::snapshot(path).as_ref() == Some(self) => Ok(()),

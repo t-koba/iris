@@ -146,7 +146,7 @@ fn validate_undo_op(op: &UndoableOp, target: UndoValidationTarget) -> Result<(),
         if op.kind == UndoOpKind::Move {
             match &item.install_receipt {
                 Some(receipt @ InstallReceipt::Local { .. }) if !is_remote_undo_path(path) => {
-                    receipt.validate_local(path)?
+                    receipt.validate_move(path)?
                 }
                 None if is_remote_undo_path(path) => (),
                 _ => return Err(format!("{} lacks a matching move receipt", path.display())),
