@@ -324,7 +324,7 @@ pub fn extract_raw_metadata(file_path: &Path) -> Option<RawMetadata> {
     }
     .unwrap_or_default();
 
-    let exif = std::fs::File::open(file_path)
+    let exif = crate::io::open_media(file_path)
         .map(|file| crate::metadata::extract_filtered_exif_metadata(file, true))
         .unwrap_or_default();
     structured.width = structured.width.or(exif.width);

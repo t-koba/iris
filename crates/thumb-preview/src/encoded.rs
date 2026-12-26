@@ -24,7 +24,7 @@ pub fn probe_encoded_image_bytes(data: &[u8]) -> Option<EncodedImageInfo> {
 }
 
 pub fn probe_encoded_image_path(path: &Path) -> Option<EncodedImageInfo> {
-    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let reader = crate::io::image_reader(path)?.with_guessed_format().ok()?;
     let format = reader.format().and_then(domain_thumbnail_format)?;
     let (width, height) = reader.into_dimensions().ok()?;
     Some(EncodedImageInfo {

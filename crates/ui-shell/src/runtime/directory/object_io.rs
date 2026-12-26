@@ -500,7 +500,8 @@ impl AppRuntime {
             return tokio::task::spawn_blocking({
                 let path = path.to_path_buf();
                 move || {
-                    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+                    let mut file = iris_thumb_preview::io::open_media(&path)
+                        .map_err(|error| error.to_string())?;
                     let mut buf = vec![0u8; max_len];
                     let read = file.read(&mut buf).map_err(|error| error.to_string())?;
                     buf.truncate(read);

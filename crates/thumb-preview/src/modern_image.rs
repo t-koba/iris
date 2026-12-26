@@ -22,7 +22,7 @@ enum ModernFormat {
 }
 
 pub(crate) fn decode_path(path: &Path) -> Option<DynamicImage> {
-    let data = std::fs::read(path).ok()?;
+    let data = crate::io::read_media(path).ok()?;
     decode_bytes(&data)
 }
 

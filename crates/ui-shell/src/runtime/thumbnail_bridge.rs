@@ -673,13 +673,14 @@ impl AppRuntime {
             return Ok(None);
         }
 
-        let bytes = std::fs::read(&thumbnail_entry.cache_file_path).map_err(|error| {
-            format!(
-                "failed to read cached thumbnail {}: {}",
-                thumbnail_entry.cache_file_path.display(),
-                error
-            )
-        })?;
+        let bytes = iris_thumb_preview::io::read_media(Path::new(&thumbnail_entry.cache_file_path))
+            .map_err(|error| {
+                format!(
+                    "failed to read cached thumbnail {}: {}",
+                    thumbnail_entry.cache_file_path.display(),
+                    error
+                )
+            })?;
         Ok(thumbnail_result_from_cached_bytes(
             &thumbnail_entry.cache_file_path,
             bytes,

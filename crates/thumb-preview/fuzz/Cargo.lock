@@ -412,6 +412,7 @@ dependencies = [
  "jpegxr",
  "jxl-oxide",
  "kamadak-exif",
+ "libc",
  "moxcms",
  "openjpeg2-pure-rs",
  "tempfile",

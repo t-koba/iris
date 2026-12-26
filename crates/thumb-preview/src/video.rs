@@ -87,10 +87,11 @@ pub fn extract_video_thumbnail(file_path: &Path, max_dimension: u32) -> Option<T
 
 #[cfg(feature = "video")]
 fn open_path(file_path: &Path) -> Option<Input> {
-    if !ensure_ffmpeg_init() {
-        return None;
-    }
-    ffmpeg_next::format::input(file_path).ok()
+    open_reader(
+        crate::io::open_media(file_path).ok()?,
+        file_path,
+        CancellationToken::new(),
+    )
 }
 
 #[cfg(feature = "video")]
@@ -112,7 +113,7 @@ pub fn extract_video_duration(file_path: &Path, cancel_token: &CancellationToken
         return None;
     }
     extract_video_duration_from_reader(
-        std::fs::File::open(file_path).ok()?,
+        crate::io::open_media(file_path).ok()?,
         file_path,
         cancel_token.clone(),
     )

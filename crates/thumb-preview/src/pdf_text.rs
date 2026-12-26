@@ -24,7 +24,7 @@ pub fn extract_pdf_text(file_path: &Path, limits: PdfTextLimits) -> PdfText {
     if !is_pdf_path(file_path) {
         return PdfText::default();
     }
-    match std::fs::File::open(file_path) {
+    match crate::io::open_media(file_path) {
         Ok(file) => extract_pdf_text_from_reader(file, limits),
         Err(_) => PdfText {
             truncated: true,

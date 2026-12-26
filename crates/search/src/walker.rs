@@ -96,7 +96,11 @@ fn record_from_metadata(path: &Path, metadata: &fs::Metadata) -> SegmentRecord {
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| path_string.clone());
-    let kind = IndexedKind::for_path(path, metadata.is_dir());
+    let kind = if metadata.is_file() || metadata.is_dir() {
+        IndexedKind::for_path(path, metadata.is_dir())
+    } else {
+        IndexedKind::Other
+    };
     SegmentRecord {
         native_locator: path
             .to_str()

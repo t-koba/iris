@@ -96,6 +96,9 @@ mod platform {
 
     impl PdfDoc {
         fn open(file_path: &Path) -> Option<Self> {
+            if !file_path.is_file() {
+                return None;
+            }
             let path_str = file_path.to_str()?;
             let path_bytes = path_str.as_bytes();
             unsafe {
@@ -386,7 +389,9 @@ mod platform {
     }
 
     pub fn render_first_page(file_path: &Path, max_dimension: u32) -> Option<ThumbnailResult> {
-        let document = pdfium()?.load_pdf_from_file(file_path, None).ok()?;
+        let document = pdfium()?
+            .load_pdf_from_reader(crate::io::open_media(file_path).ok()?, None)
+            .ok()?;
         render_document_first_page(&document, file_path, max_dimension)
     }
 
@@ -458,7 +463,9 @@ mod platform {
     }
 
     pub fn page_count(file_path: &Path) -> Option<u32> {
-        let document = pdfium()?.load_pdf_from_file(file_path, None).ok()?;
+        let document = pdfium()?
+            .load_pdf_from_reader(crate::io::open_media(file_path).ok()?, None)
+            .ok()?;
         document_page_count(&document)
     }
 

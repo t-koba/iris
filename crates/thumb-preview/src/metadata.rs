@@ -52,14 +52,14 @@ pub fn extract_image_metadata_from_path(file_path: &Path) -> ImageMetadata {
     }
 
     let mut metadata = ImageMetadata::default();
-    if let Ok(file) = std::fs::File::open(file_path) {
+    if let Ok(file) = crate::io::open_media(file_path) {
         if let Some((width, height)) = probe_image_dimensions(file) {
             metadata.width = Some(width);
             metadata.height = Some(height);
         }
     }
 
-    if let Ok(file) = std::fs::File::open(file_path) {
+    if let Ok(file) = crate::io::open_media(file_path) {
         metadata.apply_exif(extract_filtered_exif_metadata(file, false));
     }
 

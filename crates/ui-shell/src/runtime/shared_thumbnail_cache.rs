@@ -156,35 +156,9 @@ pub fn load_verified(source: &Path, max_dimension: u32) -> Option<Vec<u8>> {
     load_verified_in(&cache_base_dir()?, source, max_dimension)
 }
 
-/// Opens `source` for reading without ever blocking on a FIFO.
-///
-/// A plain `File::open` on a FIFO with no writer blocks until a writer
-/// appears, so a FIFO selected for thumbnailing (or swapped in for a regular
-/// file after any stat check) would stall a thumbnail worker forever. On Unix
-/// the source is opened with `O_NONBLOCK`, which makes a writer-less FIFO
-/// open return immediately; the caller then misses on the handle `is_file`
-/// check below. Revision metadata still comes from the open handle, so there
-/// is no check-then-open race.
-#[cfg(unix)]
-fn open_source_nonblocking(source: &Path) -> Option<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(source)
-        .ok()
-}
-
-/// Non-Unix fallback: plain open plus the same handle `is_file` check.
-#[cfg(not(unix))]
-fn open_source_nonblocking(source: &Path) -> Option<std::fs::File> {
-    std::fs::File::open(source).ok()
-}
-
 /// Natural pixel size of `source` (header only), verified against the expected revision.
 ///
-/// Opens via [`open_source_nonblocking`] so a writerless FIFO swapped in for
+/// Opens via [`iris_thumb_preview::io::open_media`] so a writerless FIFO swapped in for
 /// the source after the entry stat never blocks the publisher; such sources
 /// miss via the handle `is_file`/revision check below. The open handle's
 /// metadata must still describe the revision that was decoded
@@ -197,11 +171,8 @@ fn natural_source_max(
     expected_mtime: SystemTime,
     expected_size: u64,
 ) -> Option<u32> {
-    let file = open_source_nonblocking(source)?;
+    let file = iris_thumb_preview::io::open_media(source).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
     if metadata.modified().ok() != Some(expected_mtime) || metadata.len() != expected_size {
         return None;
     }
@@ -217,15 +188,14 @@ fn natural_source_max(
 /// [`shared_thumbnail_path_in`]).
 ///
 pub(crate) fn load_verified_in(base: &Path, source: &Path, max_dimension: u32) -> Option<Vec<u8>> {
-    let file = open_source_nonblocking(source)?;
+    let file = iris_thumb_preview::io::open_media(source).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
     let mtime_secs = source_mtime_secs(&metadata)?;
     let size = metadata.len();
     let expected_uri = source_uri(source)?;
-    let bytes = std::fs::read(shared_thumbnail_path_in(base, source, max_dimension)?).ok()?;
+    let bytes =
+        iris_thumb_preview::io::read_media(&shared_thumbnail_path_in(base, source, max_dimension)?)
+            .ok()?;
     // An entry smaller than the request must not satisfy it: another
     // application (or an earlier small Iris request) may have stored an
     // undersized rendition in this class directory.
@@ -390,7 +360,7 @@ pub(crate) fn store_generated_in(
     // private). Unreadable source dimensions publish only when fitted. The
     // natural-size probe is lazy and nonblocking: it is skipped entirely when
     // the rendition already fills the class, and otherwise opens via
-    // `open_source_nonblocking` so a FIFO swapped in after the entry stat
+    // `iris_thumb_preview::io::open_media` so a FIFO swapped in after the entry stat
     // misses instead of blocking the publisher forever.
     if fitted_max < bound {
         let source_max = natural_source_max(source, expected_mtime, expected_size);
@@ -401,7 +371,7 @@ pub(crate) fn store_generated_in(
     // Never downgrade a *valid* existing entry: a larger entry that is
     // invalid for the current source revision (stale URI/mtime/size, or
     // corrupt) is replaceable and must not block refresh forever.
-    if let Ok(existing) = std::fs::read(&cache_path) {
+    if let Ok(existing) = iris_thumb_preview::io::read_media(&cache_path) {
         if let Some((ew, eh)) = png_dimensions(&existing) {
             if ew.max(eh) > fitted_max
                 && existing_entry_valid(&existing, &uri, mtime_secs, metadata.len())

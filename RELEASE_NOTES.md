@@ -2,7 +2,7 @@
 
 Iris is a cross-platform file manager for local disks, network shares (SMB/NFS), read-only SFTP, S3, pCloud, Google Drive, OneDrive and HTTPS WebDAV. Use two panes and tabs to compare folders, or drag files onto a folder to copy or move them.
 
-View photos, embedded RAW previews, videos and PDFs. Search subfolders by name, file details, GPS area or PDF text. Results appear as folders are scanned, without saving a search index. Refresh reruns the search; clearing it restores the folder listing. Keyboard focus stays on your chosen file. A click before a refresh and one after it won’t open a different file. PDF searches scan each document once and find short substrings inside words. They do not perform OCR and may miss text. **Native screen-reader support is not available yet.**
+View photos, embedded RAW previews, videos and PDFs. Named pipes are not treated as media files. Search subfolders by name, file details, GPS area or PDF text. Results appear as folders are scanned, without saving a search index. Refresh reruns the search; clearing it restores the folder listing. Keyboard focus stays on your chosen file. A click before a refresh and one after it won’t open a different file. PDF searches scan each document once and find short substrings inside words. They do not perform OCR and may miss text. **Native screen-reader support is not available yet.**
 
 ## Downloads
 
@@ -32,7 +32,7 @@ Release-package startup checks passed on Ubuntu 24.04 LTS (x86_64), macOS 26.7.3
 
 Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読み取り専用の SFTP、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV を扱えるファイルマネージャーです。2 ペインとタブでフォルダーを見比べたり、ファイルをフォルダーにドラッグしてコピーや移動をしたりできます。
 
-写真、RAW に埋め込まれたプレビュー画像、動画、PDF を表示できます。名前、ファイル情報、GPS の範囲、PDF 本文でサブフォルダーも検索できます。検索用の索引は保存せず、フォルダーを調べながら結果を表示します。更新すると再検索し、検索を解除すると元のフォルダーの一覧に戻ります。結果が増えても選んだファイルにフォーカスが残り、一覧の更新前後のクリックはダブルクリックになりません。PDF 本文は検索ごとに一度だけ読み取り、単語の一部や一文字でも検索できます。OCR を行わず、一部の文字を抽出できない場合があります。**ネイティブのスクリーンリーダー対応はまだありません。**
+写真、RAW に埋め込まれたプレビュー画像、動画、PDF を表示できます。名前付きパイプをメディアファイルとして扱いません。名前、ファイル情報、GPS の範囲、PDF 本文でサブフォルダーも検索できます。検索用の索引は保存せず、フォルダーを調べながら結果を表示します。更新すると再検索し、検索を解除すると元のフォルダーの一覧に戻ります。結果が増えても選んだファイルにフォーカスが残り、一覧の更新前後のクリックはダブルクリックになりません。PDF 本文は検索ごとに一度だけ読み取り、単語の一部や一文字でも検索できます。OCR を行わず、一部の文字を抽出できない場合があります。**ネイティブのスクリーンリーダー対応はまだありません。**
 
 ### ダウンロード
 

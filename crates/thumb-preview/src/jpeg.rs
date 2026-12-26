@@ -1,7 +1,6 @@
 use crate::encoded::probe_encoded_image_path;
 use iris_core_domain::types::thumbnail::{ImageFormat, ThumbnailResult, ThumbnailSource};
 use jpeg_decoder::{Decoder as JpegFastDecoder, PixelFormat};
-use std::fs::File;
 use std::io::BufReader;
 use std::io::Cursor;
 use std::io::Read;
@@ -27,7 +26,7 @@ pub fn extract_jpeg_thumbnail_from_path(
             && info.width <= max_dimension
             && info.height <= max_dimension
         {
-            let bytes = std::fs::read(file_path).ok()?;
+            let bytes = crate::io::read_media(file_path).ok()?;
             return Some(existing_jpeg_thumbnail(
                 bytes,
                 info.width,
@@ -218,7 +217,7 @@ fn decode_and_resize_from_path_fast_jpeg(
     max_dimension: u32,
 ) -> Option<ThumbnailResult> {
     decode_and_resize_fast(
-        BufReader::new(File::open(file_path).ok()?),
+        BufReader::new(crate::io::open_media(file_path).ok()?),
         max_dimension,
         None,
     )
@@ -388,7 +387,7 @@ fn encode_thumbnail_jpeg_fast(img: &image::DynamicImage) -> Option<Vec<u8>> {
 }
 
 fn read_head(path: &Path, max_len: usize) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
+    let mut file = crate::io::open_media(path).ok()?;
     let mut buf = vec![0u8; max_len];
     let n = file.read(&mut buf).ok()?;
     buf.truncate(n);

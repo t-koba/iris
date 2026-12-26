@@ -513,6 +513,7 @@ dependencies = [
  "jpegxr",
  "jxl-oxide",
  "kamadak-exif",
+ "libc",
  "openjpeg2-pure-rs",
  "pdfium-render",
  "tempfile",

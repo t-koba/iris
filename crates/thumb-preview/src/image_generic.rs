@@ -25,7 +25,7 @@ fn extract_image_thumbnail_inner(
 ) -> Option<ThumbnailResult> {
     if let Some(info) = probe_encoded_image_path(file_path) {
         if can_passthrough_encoded_image(&info, hint.max_dimension, &hint.preferred_formats) {
-            let bytes = std::fs::read(file_path).ok()?;
+            let bytes = crate::io::read_media(file_path).ok()?;
             return Some(passthrough_encoded_image(
                 bytes,
                 info,
@@ -56,6 +56,9 @@ fn extract_image_thumbnail_inner(
     }
 
     // Variants the codecs cannot handle fall back to the OS API.
+    if !file_path.is_file() {
+        return None;
+    }
     native_decode(file_path, hint.max_dimension)
 }
 
@@ -217,14 +220,11 @@ fn transform_rgb_profile_to_srgb(rgb: &mut image::RgbImage, source: &moxcms::Col
 /// The header probe runs first because some decoders size their output buffer
 /// from the declaration without consulting `Limits`.
 fn decode_generic_image_path(file_path: &Path) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
-    let (width, height) = image::ImageReader::open(file_path)
-        .ok()?
-        .into_dimensions()
-        .ok()?;
+    let (width, height) = crate::io::image_reader(file_path)?.into_dimensions().ok()?;
     if !crate::modern_image::preview_dimensions_supported(width, height) {
         return None;
     }
-    let mut reader = image::ImageReader::open(file_path).ok()?;
+    let mut reader = crate::io::image_reader(file_path)?;
     let mut limits = generic_image_limits();
     reader.limits(limits.clone());
     decode_applied_orientation(reader, &mut limits)

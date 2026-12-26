@@ -38,6 +38,9 @@ tracing = { workspace = true }
 chrono = { workspace = true }
 flate2 = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 pdfium-render = { workspace = true, optional = true }
 

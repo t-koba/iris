@@ -329,17 +329,28 @@ fn fifo_source_misses_without_blocking_on_open() {
     // deadline turns the regression into a prompt failure instead; a
     // blocked helper thread dies with the test process at exit.
     let (tx, rx) = std::sync::mpsc::channel();
-    let thread_base = base.clone();
-    let thread_fifo = fifo.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(load_verified_in(&thread_base, &thread_fifo, 200));
+        assert!(load_verified_in(&base, &fifo, 200).is_none());
+        assert!(natural_source_max(
+            &fifo,
+            fifo_metadata.modified().unwrap(),
+            fifo_metadata.len()
+        )
+        .is_none());
+        assert!(iris_thumb_preview::jpeg::extract_jpeg_thumbnail_from_path(&fifo, 200).is_none());
+        let pdf = fifo.with_extension("pdf");
+        std::fs::rename(&fifo, &pdf).unwrap();
+        assert!(
+            iris_thumb_preview::pdf_text::extract_pdf_text(
+                &pdf,
+                crate::config::PdfTextSearchSettings::default().limits()
+            )
+            .truncated
+        );
+        let _ = tx.send(());
     });
-    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(result) => assert!(result.is_none()),
-        Err(_) => {
-            panic!("load_verified_in blocked on a writerless FIFO (blocking open regression)")
-        }
-    }
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("media read blocked or failed on a writerless FIFO");
 }
 
 #[test]
@@ -650,39 +661,6 @@ fn naturally_small_source_is_published_at_its_own_size() {
     let decoded = image::load_from_memory(&stored).unwrap();
     assert_eq!((decoded.width(), decoded.height()), (100, 100));
     load_verified_in(&base, &source, 100).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn natural_source_max_misses_writerless_fifo_without_blocking() {
-    let temp = tempfile::tempdir().unwrap();
-    let fifo = temp.path().join("pipe.png");
-    let status = std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let metadata = std::fs::metadata(&fifo).unwrap();
-    assert!(!metadata.is_file());
-    let expected_mtime = metadata.modified().unwrap();
-    let expected_size = metadata.len();
-
-    // Bound this regression the same way as
-    // `fifo_source_misses_without_blocking_on_open`: a blocking open on a
-    // writerless FIFO never returns, which would hang the whole test
-    // process. Running the probe on a helper thread with a
-    // `recv_timeout` deadline turns the regression into a prompt failure
-    // instead; a blocked helper thread dies with the test process at exit.
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(natural_source_max(&fifo, expected_mtime, expected_size));
-    });
-    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-        Ok(result) => assert!(result.is_none()),
-        Err(_) => {
-            panic!("natural_source_max blocked on a writerless FIFO (blocking open regression)")
-        }
-    }
 }
 
 #[test]

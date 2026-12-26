@@ -31,7 +31,7 @@ pub struct SourceFile {
 
 impl SourceFile {
     pub fn open(path: &Path) -> Option<Self> {
-        let file = File::open(path).ok()?;
+        let file = crate::io::open_media(path).ok()?;
         let len = file.metadata().ok()?.len();
         Some(Self {
             file: Mutex::new(file),
