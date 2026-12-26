@@ -492,6 +492,33 @@ impl SftpHandle {
             .buffered(window)
     }
 
+    // Like transfer_chunks, but no READ is issued for a range whose WRITE
+    // has not been acknowledged yet. `acked` is the contiguous acknowledged
+    // prefix of the payload on the writing channel; ranges are supplied in
+    // offset order so the consumer verifies while later writes are in flight.
+    fn gated_transfer_chunks(
+        self: Arc<Self>,
+        size: u64,
+        acked: tokio::sync::watch::Receiver<u64>,
+    ) -> impl stream::Stream<Item = io::Result<Cursor<Vec<u8>>>> + Unpin {
+        let window = transfer_window(self.session.read_size);
+        let offsets = (0..size).step_by(self.session.read_size);
+        stream::iter(offsets.chain([size]))
+            .map(move |offset| {
+                let handle = Arc::clone(&self);
+                let mut gate = acked.clone();
+                async move {
+                    let end = (offset + handle.session.read_size as u64).min(size);
+                    if gate.wait_for(|prefix| *prefix >= end).await.is_err() && *gate.borrow() < end
+                    {
+                        return Err(io::Error::other("upload acknowledgement closed"));
+                    }
+                    handle.transfer_chunk(offset, size).await.map(Cursor::new)
+                }
+            })
+            .buffered(window)
+    }
+
     async fn transfer_chunk(&self, offset: u64, size: u64) -> io::Result<Vec<u8>> {
         let length = (size - offset).min(self.session.read_size as u64) as usize;
         // The last request checks EOF, including for an initially empty file.

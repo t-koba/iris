@@ -38,7 +38,8 @@ impl ReadHandle {
 
 /// Ordered readback through a handle bound to the same private stage as the writer
 /// before the first payload byte. Never reopen the stage by name for verification.
-/// Supply the stream only after every write is acknowledged.
+/// The stream yields ranges in offset order and may supply a range while later
+/// writes are still in flight, but never a range whose write is unacknowledged.
 #[async_trait::async_trait]
 pub trait StageReadback: Send {
     async fn verify(

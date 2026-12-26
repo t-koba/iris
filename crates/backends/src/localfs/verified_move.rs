@@ -39,21 +39,25 @@ impl iris_core_domain::types::read_handle::StageReadback for Readback {
         stream: &mut (dyn tokio::io::AsyncBufRead + Send + Unpin),
     ) -> io::Result<()> {
         self.before = None;
-        let file = stage.try_clone().await?.into_std().await;
         let guard = self.guard.clone();
-        let (before, original) = tokio::task::spawn_blocking(move || {
-            let size = super::staged_write::fresh_stage_size(&file)?;
-            let meta = file.metadata()?;
-            Ok::<_, io::Error>(((size == meta.len()).then_some(meta), guard.source.reader()?))
-        })
-        .await??;
+        let original = tokio::task::spawn_blocking(move || guard.source.reader()).await??;
         tokio::select! {
             _ = self.guard.cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
             result = iris_core_domain::types::read_handle::compare_readback(
                 tokio::fs::File::from_std(original), self.guard.metadata().len(), stream,
             ) => result?,
         }
-        self.before = before;
+        // The stream may have been supplied while later writes were still in
+        // flight. Only now, at its EOF, is every range acknowledged, so the
+        // stage revision beside the verified bytes is the completed stage.
+        let expected = self.guard.metadata().len();
+        let file = stage.try_clone().await?.into_std().await;
+        self.before = tokio::task::spawn_blocking(move || {
+            let size = super::staged_write::fresh_stage_size(&file)?;
+            let meta = file.metadata()?;
+            Ok::<_, io::Error>((size == meta.len() && meta.len() == expected).then_some(meta))
+        })
+        .await??;
         Ok(())
     }
 }
