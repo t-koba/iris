@@ -89,7 +89,7 @@ IRIS_PERF_SKIP_SMB=1 IRIS_PERF_SFTP_SECURITY_SMOKE=1 IRIS_PERF_BYTES=1048576 \
   IRIS_PERF_SMALL_FILES=1 IRIS_PERF_SMALL_BYTES=1024 ./scripts/perf-transfer-containers.sh
 ```
 
-Linux で `IRIS_PERF_SKIP_SMB=1 IRIS_PERF_APP_COPY=1` を設定すると、実際の転送処理で SSH 経由のコピー・移動、取り消し、競合とキャンセルを確認します。サーバーと共有するのはバインドマウントであり、NFS の属性キャッシュなどは再現しません。
+Linux で `IRIS_PERF_SKIP_SMB=1 IRIS_PERF_APP_COPY=1` を設定すると、実際の転送処理で SSH 経由のコピー・移動、競合とキャンセルを確認します。移動とその取り消しはマッピングを無効にしても同じ操作を行い、同じサイズと更新日時の別ファイルに置き換わった場合は取り消せないことも確認します。サーバーと共有するのはバインドマウントであり、NFS の属性キャッシュなどは再現しません。
 
 `IRIS_PERF_SFTP_BASELINE` に dev (`c4058727`) の信頼できる `sftp_perf_transfer` リリース実行ファイルの絶対パスを指定すると、同じコンテナで転送速度を比較します。各方向に接続時間を含め、実行順を交互に変えた 4 組の比率の中央値を表示します。MoveUpload / MoveDownload は移動時の SSH 読み戻し（アップロードのみ）、SHA-256 照合、一時ファイルの削除を含み、dev の同方向の通常転送と比較します。アプリのゴミ箱処理や Undo 記録は含みません。
 

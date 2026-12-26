@@ -264,34 +264,58 @@ async fn mapped_ssh_container() {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&source, fs::Permissions::from_mode(0o750)).unwrap();
     let moved = mount.join("moved");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    SSH_READY
-        .scope(Box::new(move |upload| tx.send(upload).unwrap()), async {
-            let result = move_file(3, &source, &moved, None).await.unwrap();
-            assert!(result.undoable && !source.exists() && rx.try_recv().unwrap());
-            assert_eq!(fs::read(&moved).unwrap(), payload);
-            assert_eq!(
-                fs::metadata(&moved).unwrap().permissions().mode() & 0o7111,
-                0o110
-            );
-            assert_eq!(fs::read_dir(&mount).unwrap().count(), 2);
-            let Some(crate::undo::InstallReceipt::Local {
-                source: receipt, ..
-            }) = result.install_receipt
-            else {
-                panic!("no move receipt")
-            };
-            runtime.complete_job(&JobId(3));
-            let reversed = move_file(4, &moved, &source, Some(receipt)).await.unwrap();
-            assert!(reversed.undoable && !moved.exists() && !rx.try_recv().unwrap());
-            assert_eq!(fs::read(&source).unwrap(), payload);
-            assert_eq!(
-                fs::metadata(&source).unwrap().permissions().mode() & 0o7111,
-                0o110
-            );
-            runtime.complete_job(&JobId(4));
-        })
-        .await;
+    for (job, ssh) in [(30, true), (40, false)] {
+        if !ssh {
+            runtime.set_remote_transport_mappings(Vec::new());
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        SSH_READY
+            .scope(Box::new(move |upload| tx.send(upload).unwrap()), async {
+                let result = move_file(job, &source, &moved, None).await.unwrap();
+                assert!(result.undoable && !source.exists());
+                assert_eq!(rx.try_recv().ok(), ssh.then_some(true));
+                assert_eq!(fs::read(&moved).unwrap(), payload);
+                assert_eq!(
+                    fs::metadata(&moved).unwrap().permissions().mode() & 0o7111,
+                    0o110
+                );
+                assert_eq!(fs::read_dir(&mount).unwrap().count(), 2);
+                let Some(crate::undo::InstallReceipt::Local {
+                    source: receipt, ..
+                }) = result.install_receipt
+                else {
+                    panic!("no move receipt")
+                };
+                runtime.complete_job(&JobId(job));
+                // A replacement with the same size and mtime is not ours to undo.
+                let original = mount.join("held");
+                fs::rename(&moved, &original).unwrap();
+                fs::copy(&original, &moved).unwrap();
+                fs::File::open(&moved)
+                    .unwrap()
+                    .set_modified(original.metadata().unwrap().modified().unwrap())
+                    .unwrap();
+                assert!(move_file(job + 1, &moved, &source, Some(receipt.clone()))
+                    .await
+                    .is_err());
+                runtime.complete_job(&JobId(job + 1));
+                assert!(!source.exists());
+                assert_eq!(fs::read(&moved).unwrap(), payload);
+                fs::rename(&original, &moved).unwrap();
+                let reversed = move_file(job + 2, &moved, &source, Some(receipt))
+                    .await
+                    .unwrap();
+                assert!(reversed.undoable && !moved.exists());
+                assert_eq!(rx.try_recv().ok(), ssh.then_some(false));
+                assert_eq!(fs::read(&source).unwrap(), payload);
+                assert_eq!(
+                    fs::metadata(&source).unwrap().permissions().mode() & 0o7111,
+                    0o110
+                );
+                runtime.complete_job(&JobId(job + 2));
+            })
+            .await;
+    }
     // Equal size and second-resolution mtime are not evidence for removing a source.
     let wrong = mount.join("wrong");
     fs::create_dir(&wrong).unwrap();
