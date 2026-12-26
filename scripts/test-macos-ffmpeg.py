@@ -4,9 +4,7 @@ import importlib.util
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
-import subprocess
 import tempfile
-import textwrap
 import socket
 import threading
 import sys
@@ -952,7 +950,7 @@ Load command 2
 
         tooling = step('Install required candidate build tools')
         contracts = step('Check candidate contracts')
-        baseline = step('Audit report-only Homebrew baseline')
+        baseline = step('Install optional Homebrew preview baseline')
         product = step('Audit pinned production package')
         candidate = step('Validate pinned candidate')
         # No other step or job can tolerate failure, including the pinned checks.
@@ -961,28 +959,21 @@ Load command 2
         gate = "        if: ${{ !cancelled() && steps.candidate_contracts.outcome == 'success' }}"
         for pinned in (product, candidate):
             self.assertIn(gate, pinned.splitlines())
-        self.assertIn('IRIS_MACOS_REPORT_ONLY=1 IRIS_MACOS_FFMPEG_BASELINE=1', baseline)
         self.assertIn('brew install pkg-config gnupg nasm cmake', tooling)
         self.assertNotIn('brew install ffmpeg', tooling)
         self.assertIn('brew install ffmpeg', baseline)
         self.assertIn('id: candidate_contracts', contracts)
-        self.assertIn('id: homebrew_baseline', baseline)
-        self.assertLess(workflow.index('      - name: Check candidate contracts'),
-                        workflow.index('      - name: Audit report-only Homebrew baseline'))
-        self.assertIn('exit_code=%s', baseline)
-        self.assertIn('unavailable', baseline)
+        self.assertLess(workflow.index(product), workflow.index(baseline))
+        self.assertLess(workflow.index(baseline), workflow.index(candidate))
         self.assertIn('./scripts/package-macos-app.sh', product)
         self.assertIn('python3 scripts/macos-ffmpeg.py check dist/macos/Iris.app', product)
         self.assertIn('python3 scripts/release-audit.py macos --output audit/macos-product.json', product)
-        self.assertIn('python3 scripts/release-audit.py macos --output audit/macos.json', baseline)
         self.assertIn('macos-ffmpeg.py validate audit/macos-candidate.json', candidate)
-        for output in ('status', 'stage', 'exit_code'):
-            self.assertIn(f'steps.homebrew_baseline.outputs.{output}', candidate)
         self.assertNotIn('actions/cache', workflow)
         self.assertNotIn('GH_TOKEN', workflow)
         self.assertEqual(workflow.count('actions/upload-artifact@'), 1)
         upload = step('Retain JSON evidence only')
-        for report in ('macos', 'macos-product', 'macos-candidate'):
+        for report in ('macos-product', 'macos-candidate'):
             self.assertIn(f'            audit/{report}.json', upload.splitlines())
         self.assertIn("trap 'rm -rf dist/macos target/package-macos' EXIT", workflow)
         self.assertIn("trap 'rm -rf dist/macos target/macos-runtime-validation' EXIT", workflow)
@@ -996,48 +987,6 @@ Load command 2
         self.assertIn('shutil.rmtree(app.parent', source)
         self.assertIn('not a release artifact', source)
         self.assertIn('not legal approval', source)
-        self.assertIn('report_only_homebrew_package=report_only_homebrew_package()', source)
-
-    def test_report_only_baseline_failures_write_bounded_evidence(self):
-        workflow = (ROOT / '.github/workflows/macos-runtime-validation.yml').read_text()
-        baseline = workflow.split('\n      - name: Audit report-only Homebrew baseline\n', 1)[1]
-        run = baseline.split('        run: |\n', 1)[1].split('\n      - name:', 1)[0]
-        script = textwrap.dedent(run)
-        cases = (('provisioning', 23, 0, 0, 'Homebrew FFmpeg provisioning failed'),
-                 ('package', 0, 17, 0, 'Homebrew baseline app packaging failed'),
-                 ('audit', 0, 0, 19, 'Homebrew baseline audit failed'))
-        for stage, brew_code, package_code, audit_code, summary in cases:
-            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                commands = root / 'bin'
-                commands.mkdir()
-
-                def executable(path, body):
-                    path.write_text('#!/bin/sh\n' + body + '\n', encoding='utf-8')
-                    path.chmod(0o755)
-
-                executable(commands / 'brew', f'exit {brew_code}')
-                if stage == 'audit':
-                    executable(commands / 'python3', f'exit {audit_code}')
-                (root / 'scripts').mkdir()
-                executable(root / 'scripts/package-macos-app.sh', f'exit {package_code}')
-                output = root / 'github-output'
-                environment = dict(m.os.environ, PATH=str(commands) + m.os.pathsep + m.os.environ.get('PATH', ''),
-                                   GITHUB_OUTPUT=str(output))
-                try:
-                    result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script], cwd=root,
-                                            env=environment, capture_output=True, text=True, timeout=10)
-                except FileNotFoundError:
-                    self.skipTest('bash is required to exercise the GitHub workflow step')
-                self.assertEqual(result.returncode, 1)
-                fields = dict(line.split('=', 1) for line in output.read_text().splitlines())
-                expected_exit = {'provisioning': brew_code, 'package': package_code, 'audit': audit_code}[stage]
-                self.assertEqual(fields, dict(status='failure', stage=stage, exit_code=str(expected_exit)))
-                report = json.loads((root / 'audit/macos.json').read_text())
-                self.assertEqual(report['status'], 'unavailable')
-                self.assertEqual(report['outcome'], dict(status='failure', stage=stage,
-                                                         exit_code=int(fields['exit_code']), summary=summary))
-                self.assertNotIn(str(root), json.dumps(report))
 
 
 class ProductRuntime(unittest.TestCase):
@@ -1056,7 +1005,6 @@ class ProductRuntime(unittest.TestCase):
                     'NSDownloadsFolderUsageDescription', 'NSLocalNetworkUsageDescription',
                     'NSNetworkVolumesUsageDescription', 'NSRemovableVolumesUsageDescription'):
             self.assertRegex(shell, rf'<key>{key}</key>\s*<string>[^<$]{{8,}}</string>')
-        self.assertIn('"$baseline" == 1 && "${IRIS_MACOS_REPORT_ONLY:-}" == 1', shell)
         steps = ['macos-ffmpeg.py" product', 'codesign "${codesign_args[@]}"',
                  'macos-ffmpeg.py" check', 'ditto -c', 'pkgbuild --component']
         self.assertEqual(sorted(shell.index(step) for step in steps), [shell.index(step) for step in steps])
@@ -1499,18 +1447,11 @@ class PreviewComparison(unittest.TestCase):
 
 
     def test_single_shared_fetch_and_cleanup_on_success_failure_and_interruption(self):
-        cases = [(None, failure, 'success', 'complete', '0')
-                 for failure in (None, ValueError, KeyboardInterrupt, InterruptedError)]
-        cases += [(step, None, 'success', 'complete', '0')
-                  for step in ('fetch', 'baseline-discovery', 'baseline-build', 'baseline-smoke')]
-        cases += [('baseline-build', ValueError, 'success', 'complete', '0'),
-                  ('fetch', 'inventory', 'success', 'complete', '0'),
-                  ('fetch', 'generated', 'success', 'complete', '0'),
-                  (None, None, 'failure', 'package', '17'),
-                  (None, None, 'failure', 'provisioning', '2')]
-        for unavailable, failure, package_status, package_stage, package_exit_code in cases:
-            with self.subTest(unavailable=unavailable, failure=failure, package_status=package_status,
-                               package_stage=package_stage), tempfile.TemporaryDirectory() as tmp:
+        cases = [(None, failure) for failure in (None, ValueError, KeyboardInterrupt, InterruptedError)]
+        cases += [(step, None) for step in ('fetch', 'baseline-discovery', 'baseline-build', 'baseline-smoke')]
+        cases += [('baseline-build', ValueError), ('fetch', 'inventory'), ('fetch', 'generated')]
+        for unavailable, failure in cases:
+            with self.subTest(unavailable=unavailable, failure=failure), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 pins = root / 'tests/preview-corpus/fixtures.json'
                 pins.parent.mkdir(parents=True)
@@ -1588,9 +1529,6 @@ class PreviewComparison(unittest.TestCase):
                         patch.object(m, 'stage_preview', side_effect=stage), patch.object(m, 'check', side_effect=check), \
                         patch.dict(m.os.environ, {
                             'GITHUB_SHA': 'synthetic',
-                            'IRIS_MACOS_HOME_BREW_PACKAGE_STATUS': package_status,
-                            'IRIS_MACOS_HOME_BREW_PACKAGE_STAGE': package_stage,
-                            'IRIS_MACOS_HOME_BREW_PACKAGE_EXIT_CODE': package_exit_code,
                         }), patch.dict(m.REDACTIONS):
                     if failure:
                         with self.assertRaises(ValueError if isinstance(failure, str) else failure):
@@ -1611,17 +1549,6 @@ class PreviewComparison(unittest.TestCase):
                 self.assertFalse((root / 'target/macos-runtime-validation').exists())
                 report = json.loads(output.read_text())
                 self.assertEqual(report['status'], 'failed' if failure else 'passed')
-                expected_summary = {
-                    ('success', 'complete'): 'Homebrew baseline package and audit succeeded',
-                    ('failure', 'package'): 'Homebrew baseline app packaging failed',
-                    ('failure', 'provisioning'): 'Homebrew FFmpeg provisioning failed',
-                }[(package_status, package_stage)]
-                expected_package = dict(status=package_status, stage=package_stage, summary=expected_summary,
-                                        exit_code=int(package_exit_code))
-                self.assertEqual(report['report_only_homebrew_package'], expected_package)
-                if package_status == 'failure':
-                    self.assertEqual(report['status'], 'passed')
-                    self.assertNotIn(str(root), json.dumps(report['report_only_homebrew_package']))
                 preview = report['preview']
                 if unavailable:
                     self.assertEqual(preview['status'], 'unavailable')

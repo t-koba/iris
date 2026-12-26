@@ -326,7 +326,6 @@ macos_product_audit = (
     "--native-evidence audit/native-evidence/macos-product.json --require-native-evidence "
     "--cargo-notices-manifest audit/macos-cargo-notices.json --require-cargo-notices"
 )
-macos_baseline_audit = "python3 scripts/release-audit.py macos --output audit/macos.json"
 linux_generate = (
     "python3 scripts/posix-native-evidence.py generate --platform linux --stage dist/linux "
     "--mapping packaging/native-evidence/linux-mapping.json "
@@ -356,7 +355,6 @@ evidence_step = "Generate reviewed native evidence from pristine Linux package s
 audit_step = "Audit full staged Linux native closure (report only)"
 smoke_step = "Generate built-in codec clip and smoke AppDir"
 macos_product_step = workflow_step(macos, "Audit pinned production package")
-macos_baseline_step = workflow_step(macos, "Audit report-only Homebrew baseline")
 ci_triggers = ci.split("on:\n", 1)[1].split("\nconcurrency:", 1)[0]
 ci_concurrency = ci.split("\nconcurrency:\n", 1)[1].split("\nenv:\n", 1)[0]
 pdfium_candidate_step = ci_step_block(
@@ -1255,7 +1253,6 @@ permissions:
     "macOS runtime audit uploads only its JSON reports": macos_uploads == ["""          name: macos-runtime-audit
           if-no-files-found: error
           path: |
-            audit/macos.json
             audit/macos-product.json
             audit/release-policy-macos.json
             audit/macos-candidate.json
@@ -1264,27 +1261,6 @@ permissions:
             audit/macos-app-zip-startup.json
             audit/macos-installer-smoke.json
 """] and macos.count("actions/upload-artifact@") == 1 and "audit/macos-candidate.json" in macos,
-    "macOS Homebrew baseline is explicitly report-only": (
-        all(fragment in macos_baseline_step for fragment in (
-            "continue-on-error: true",
-            "if brew install ffmpeg; then",
-            "if IRIS_MACOS_REPORT_ONLY=1 IRIS_MACOS_FFMPEG_BASELINE=1 ./scripts/package-macos-app.sh; then",
-            "if python3 scripts/release-audit.py macos --output audit/macos.json; then",
-            "stage=provisioning",
-            "stage=package",
-            "stage=audit",
-            "GITHUB_OUTPUT",
-            "Report-only Homebrew baseline package and audit.",
-            '"status":"unavailable"',
-            "Homebrew FFmpeg provisioning failed",
-            "Homebrew baseline app packaging failed",
-            "Homebrew baseline audit failed",
-            "::notice::Report-only Homebrew baseline failed at $stage",
-            "exit 1",
-        ))
-        and macos.count("continue-on-error: true") == 1
-        and not any(token in macos_baseline_step for token in ("$RUNNER_TEMP", "$GITHUB_WORKSPACE"))
-    ),
     "macOS production audit is independent and requires successful prerequisites": """      - name: Audit pinned production package
         if: ${{ !cancelled() && steps.candidate_contracts.outcome == 'success' }}
         shell: bash
@@ -1301,8 +1277,6 @@ permissions:
         id: candidate_contracts
 """ in macos
     and """      - name: Validate pinned candidate
-        # Collect the candidate JSON even if either audit failed, provided the
-        # candidate contracts passed and the job was not cancelled.
         if: ${{ !cancelled() && steps.candidate_contracts.outcome == 'success' }}
 """ in macos
     and """          trap 'rm -rf dist/macos target/macos-runtime-validation' EXIT
@@ -1394,11 +1368,6 @@ permissions:
         and macos.count(macos_generate) == 1
         and macos.count(macos_product_audit) == 1
     ),
-    "Product-CI Homebrew baseline stays report-only": (
-        macos_baseline_audit in audit_commands(macos)
-        and "posix-native-evidence" not in macos_baseline_step
-        and "--require-native-evidence" not in macos_baseline_step
-    ),
     "Product-CI Linux evidence and audit run before smoke copies": (
         linux_pristine_stage_order()
         and has_run_line(workflow_step(linux, evidence_step), linux_generate)
@@ -1443,7 +1412,7 @@ permissions:
         and "test-release-policy-report.py" not in macos + linux
     ),
     "Product-CI audit lines have no bypass or bound overrides": (
-        audit_commands(macos) == [macos_baseline_audit, macos_product_audit]
+        audit_commands(macos) == [macos_product_audit]
         and audit_commands(linux) == [linux_audit]
         and not any(flag in macos + linux for flag in (
             "--ignore", "--allow-unmapped", "--skip-native", "--max-report-bytes",
@@ -1451,7 +1420,7 @@ permissions:
         ))
     ),
     "Product-CI adds no package build, Release dispatch or tag": (
-        macos.count("./scripts/package-macos-app.sh") == 2
+        macos.count("./scripts/package-macos-app.sh") == 1
         and linux.count("./scripts/package-linux-appdir.sh") == 1
         and all(token not in workflow for workflow in (macos, linux) for token in (
             "release.yml", "workflow_dispatch:", "softprops/action-gh-release",
