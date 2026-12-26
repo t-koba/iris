@@ -536,6 +536,7 @@ class Audit:
                 packages=manifest.get("packages"), license_texts=manifest.get("license_texts"),
                 package_notices=manifest.get("package_notices"), manual_assets=manifest.get("manual_assets"),
                 clarifications=manifest.get("clarifications"),
+                public_dedications=manifest.get("public_dedications"),
                 artifact=dict(path=portable_path, sha256=artifact_sha256, bytes=artifact_bytes),
                 manifest_sha256=hashlib.sha256(raw).hexdigest())
             return added

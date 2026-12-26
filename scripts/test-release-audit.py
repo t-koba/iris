@@ -30,18 +30,17 @@ def audit(**overrides):
     return module.Audit(argparse.Namespace(**settings))
 
 
-def synthetic_cargo_notice_record(graph, platform):
+def synthetic_cargo_notice_manifest(metadata, target, stage, artifact):
     """Synthetic records exercise pinned upstream files and narrow public-dedication cases."""
-    policy = json.loads((ROOT / "scripts/release-policy.json").read_text(encoding="utf-8"))
     assets = json.loads((ROOT / "packaging/third-party-notices/assets.json").read_text(encoding="utf-8"))["assets"]
     crate_policy = json.loads((ROOT / "packaging/third-party-notices/crates.json").read_text(encoding="utf-8"))
     configured = {row["package"] + "@" + row["version"]: row for row in crate_policy["clarifications"]
-                  if graph["target"] in row["targets"]}
+                  if target in row["targets"]}
     public = {row["package"] + "@" + row["version"]: row for row in crate_policy["public_dedications"]
-              if graph["target"] in row["targets"]}
+              if target in row["targets"]}
     packages, licenses, clarifications, public_dedications = [], [], [], []
-    for source in graph["packages"]:
-        if source.get("source_kind") != "registry-or-git" or "runtime" not in source.get("contexts", []):
+    for source in metadata["packages"]:
+        if not source["source"]:
             continue
         key = source["name"] + "@" + source["version"]
         resolved = configured.get(key)
@@ -82,8 +81,7 @@ def synthetic_cargo_notice_record(graph, platform):
             digest = hashlib.sha256(b"synthetic MIT source text").hexdigest()
             source_kind = "package-file"
             source_digest = digest
-        raw_expression = source.get("license") or ""
-        declared_expression = policy["legacy_cargo_license_aliases"].get(raw_expression, raw_expression)
+        declared_expression = source["license"]
         packages.append(dict(id=source["id"], name=source["name"], version=source["version"],
                              declared_license=declared_expression, license_ids=license_ids))
         licenses.append(dict(id=license_ids[0], sha256=digest, source_sha256=source_digest,
@@ -98,12 +96,12 @@ def synthetic_cargo_notice_record(graph, platform):
     licenses = [dict(row, package_ids=sorted(set(row["package_ids"])))
                 for row in merged_licenses.values()]
     return dict(
-        kind="cargo-notices", manifest_schema=1, target=graph["target"], packages=packages,
+        schema=1, target=target, packages=packages,
         license_texts=licenses, package_notices=[], clarifications=clarifications,
         public_dedications=public_dedications,
         manual_assets=[dict(name=row["name"], file=row["file"], sha256=row["sha256"]) for row in assets],
-        artifact=dict(path="dist/" + platform + "/" + policy["required_notice_paths"][platform],
-                      sha256="e" * 64, bytes=123), manifest_sha256="f" * 64)
+        artifact_path=artifact.relative_to(stage).as_posix(),
+        artifact_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(), artifact_bytes=artifact.stat().st_size)
 
 class Reports(unittest.TestCase):
     def test_exact_bytes_bounds_missing_and_private_paths(self):
@@ -128,44 +126,6 @@ class Reports(unittest.TestCase):
                 report.add("evidence", text="x" * 512)
             self.assertGreater(report.omitted, 0)
             self.assertLess(len(json.dumps(report.records).encode()), 8192)
-
-    def test_cargo_notices_bind_to_the_staged_user_readable_file(self):
-        policy = json.loads((ROOT / "scripts/release-policy.json").read_text(encoding="utf-8"))
-        relative = policy["required_notice_paths"]["linux"]
-        with tempfile.TemporaryDirectory() as directory:
-            previous = Path.cwd()
-            try:
-                os.chdir(directory)
-                artifact = Path("dist/linux") / relative
-                artifact.parent.mkdir(parents=True)
-                content = b"synthetic target-specific notices\n"
-                artifact.write_bytes(content)
-                manifest = {
-                    "schema": 1,
-                    "target": "x86_64-unknown-linux-gnu",
-                    "artifact_path": relative,
-                    "artifact_sha256": hashlib.sha256(content).hexdigest(),
-                    "artifact_bytes": len(content),
-                    "packages": [],
-                    "license_texts": [],
-                    "package_notices": [],
-                    "manual_assets": [],
-                    "clarifications": [],
-                }
-                manifest_path = Path(directory) / "notice-evidence.json"
-                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-                report = audit(platform="linux")
-                self.assertTrue(report.cargo_notices(manifest_path, Path("dist/linux")))
-                record = report.records[0]
-                self.assertEqual(record["kind"], "cargo-notices")
-                self.assertEqual(record["artifact"]["path"], "dist/linux/" + relative)
-                self.assertEqual(record["artifact"]["sha256"], hashlib.sha256(content).hexdigest())
-                artifact.write_bytes(b"tampered\n")
-                failed = audit(platform="linux")
-                self.assertFalse(failed.cargo_notices(manifest_path, Path("dist/linux")))
-                self.assertEqual(failed.records[0]["kind"], "missing")
-            finally:
-                os.chdir(previous)
 
     def test_required_cargo_notice_cli_fails_without_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1215,6 +1175,11 @@ class BundledLinuxClosure(unittest.TestCase):
             (cwd / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
             (cwd / "crates/ui-shell").mkdir(parents=True)
             (cwd / "crates/ui-shell/Cargo.toml").write_text('[package]\nname = "iris-ui-shell"\n', encoding="utf-8")
+            policy = policy_module.load_policy(ROOT / "scripts/release-policy.json", 65536)
+            notice_path = write_file(stage, policy["required_notice_paths"]["linux"])
+            manifest_path = base / "notices.json"
+            manifest = synthetic_cargo_notice_manifest(cargo_metadata_fixture(), "x86_64-unknown-linux-gnu", stage, notice_path)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             sidecar = base / "native-evidence.json"
             with patch.object(producer, "external_dependencies", return_value={}):
                 self.assertEqual(producer.main(["generate", "--platform", "linux", "--stage", str(stage),
@@ -1276,7 +1241,8 @@ class BundledLinuxClosure(unittest.TestCase):
             def run_main(native_evidence, output):
                 with patch.object(module.Audit, "command", fake_command), patch.object(module.Audit, "_bounded_cargo", fake_bounded_cargo):
                     with patch.object(sys, "argv", ["release-audit.py", "linux", "--output", str(output),
-                                                    "--native-evidence", str(native_evidence), "--require-native-evidence"]):
+                                                    "--native-evidence", str(native_evidence), "--require-native-evidence",
+                                                    "--cargo-notices-manifest", str(manifest_path), "--require-cargo-notices"]):
                         return module.main()
             old_cwd = Path.cwd()
             os.chdir(cwd)
@@ -1288,10 +1254,7 @@ class BundledLinuxClosure(unittest.TestCase):
                 self.assertEqual(report["platform"], "linux")
                 missing = [row for row in report["records"] if row["kind"] == "missing"]
                 self.assertEqual(missing, [], missing)
-                policy = policy_module.load_policy(ROOT / "scripts/release-policy.json", 65536)
                 workspace = policy_module.workspace_packages()
-                graph_record = next(row for row in report["records"] if row["kind"] == "cargo-graph")
-                report["records"].append(synthetic_cargo_notice_record(graph_record, "linux"))
                 self.assertEqual(policy_module.validate(report, policy, workspace), [])
                 closures = [row for row in report["records"] if row["kind"] == "native-closure"]
                 self.assertEqual(len(closures), 1)
@@ -1338,6 +1301,10 @@ class BundledLinuxClosure(unittest.TestCase):
                 self.assertEqual(len(rerun_missing), 1, rerun_missing)
                 self.assertTrue(rerun_missing[0]["path"].endswith("/Iris.AppDir/usr/lib/iris/libavcodec.so.62"), rerun_missing)
                 self.assertIn("reviewed native-closure coverage", rerun_missing[0]["reason"])
+                notice_path.write_bytes(b"tampered\n")
+                failed = audit()
+                self.assertFalse(failed.cargo_notices(manifest_path, Path("dist/linux")))
+                self.assertEqual(failed.records[0]["kind"], "missing")
             finally:
                 os.chdir(old_cwd)
 
