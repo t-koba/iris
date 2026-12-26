@@ -665,6 +665,16 @@ impl AppRuntime {
         let same_backend = self.same_backend(src_path, &src_resolved, dst, &dst_resolved);
         let high_risk_path = is_high_risk_path(&src_resolved, &dst_resolved, src_path, dst);
         let started_at = std::time::Instant::now();
+        let reconcile_move = || {
+            self.reconcile_copy_delete_move(
+                src_path,
+                &src_resolved,
+                &src_ref,
+                dst,
+                &dst_resolved,
+                &dst_ref,
+            );
+        };
         // One-time retained Move: consume the pre-captured proposal with this job's
         // TransferControl/progress and Fail semantics. Ordinary copy-delete (with
         // reconcile) never retains; generic Move capabilities stay false. A
@@ -710,12 +720,12 @@ impl AppRuntime {
                         }
                         proposal.confirm(control, progress_tx).await
                     }
-                }
-                .map_err(|error| relay_transfer_error(error, context.guidance))?;
-                self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
-                if let Some(destination) = &result.destination {
-                    self.remember_remote_destination_if_known(&dst_resolved, destination);
-                }
+                };
+                // Confirmation can fail after installation or an uncertain
+                // retention rename. Neither cached endpoint is authoritative.
+                reconcile_move();
+                let result =
+                    result.map_err(|error| relay_transfer_error(error, context.guidance))?;
                 record_transfer_sample(
                     &src_resolved,
                     &dst_resolved,
@@ -995,6 +1005,13 @@ impl AppRuntime {
                 self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
             })?;
 
+        if is_move && !verified_move {
+            reconcile_move();
+        } else if verified_move || result.destination.is_some() || drive_creations.is_some() {
+            // A verified relay has installed the file, but may still pause
+            // or stop before touching the source.
+            self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let result = if let Some(guard) = verification {
             let mut result = result;
@@ -1004,28 +1021,16 @@ impl AppRuntime {
                 .ok_or("missing installed file")?;
             let guard = Arc::try_unwrap(guard).map_err(|_| "move verification still active")?;
             let path = dst.to_owned();
-            self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
             wait_if_paused_or_canceled(control).await?;
-            destination.key.stable_id = tokio::task::spawn_blocking(move || guard.finish(&path))
-                .await
+            let removal = tokio::task::spawn_blocking(move || guard.finish(&path)).await;
+            self.invalidate_transfer_path(src_path, &src_resolved, &src_ref);
+            destination.key.stable_id = removal
                 .map_err(|e| e.to_string())?
                 .map_err(|e| format!("File copied; could not confirm source removal: {e}"))?;
             result
         } else {
             result
         };
-        if is_move {
-            self.reconcile_copy_delete_move(
-                src_path,
-                &src_resolved,
-                &src_ref,
-                dst,
-                &dst_resolved,
-                &dst_ref,
-            );
-        } else if result.destination.is_some() || drive_creations.is_some() {
-            self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
-        }
         if let Some(created) = drive_creations {
             let object =
                 require_exact_drive_creation(&dst_resolved, dst, result.destination.as_ref())?;
