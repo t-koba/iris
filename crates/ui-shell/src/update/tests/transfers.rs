@@ -960,14 +960,7 @@ async fn exact_drive_completions_journal_verified_paths_and_parents() {
 
 #[tokio::test]
 async fn skipped_conflict_destination_stays_out_of_undo() {
-    static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_200_000);
-    let mut state = AppState::default();
-    push_test_job(
-        &mut state,
-        JobId(NEXT_TEST_JOB.fetch_add(2, Ordering::Relaxed)),
-        JobState::Completed,
-        None,
-    );
+    let mut state = transfer_state();
 
     let temp = tempfile::tempdir().expect("temp directory");
     let src = temp.path().join("src");
@@ -1155,7 +1148,10 @@ async fn renamed_conflict_destination_is_journaled_and_undone() {
     // closed must not be moved by the restored job.
     let start = update(&mut state, Message::Redo);
     let job_id = state.pending_operation.as_ref().unwrap().job_id.clone();
-    let _ = collect_task_messages(start).await;
+    assert!(collect_task_messages(start)
+        .await
+        .into_iter()
+        .any(|message| matches!(message, Message::Job(JobMessage::Persisted(id)) if id == job_id)));
     std::fs::rename(&source, src.join("saved")).unwrap();
     std::fs::write(&source, b"replacement").unwrap();
     let mut restarted = AppState::default();
@@ -1180,10 +1176,7 @@ async fn restarted_transfers_only_undo_fresh_installs() {
 }
 
 async fn check_restarted_transfer(is_move: bool) {
-    static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_400_000);
-    let mut state = AppState::default();
-    let base = JobId(NEXT_TEST_JOB.fetch_add(2, Ordering::Relaxed));
-    push_test_job(&mut state, base, JobState::Running, Some(2));
+    let mut state = transfer_state();
 
     let temp = tempfile::tempdir().expect("temp directory");
     let src = temp.path().join("src");

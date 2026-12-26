@@ -162,12 +162,11 @@ async fn check_one_item_copy(
 }
 
 /// Parallel UI tests share the runtime's job store and cancellation state.
-/// Reserve distinct IDs for the transfer and its possible Undo by seeding
-/// the displayed job history before the UI allocates the next ID.
+/// Keep each fixture’s seed, transfer, Undo and Redo job IDs disjoint.
 fn transfer_state() -> AppState {
     static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_600_000);
     let mut state = AppState::default();
-    let seed = JobId(NEXT_TEST_JOB.fetch_add(2, Ordering::Relaxed));
+    let seed = JobId(NEXT_TEST_JOB.fetch_add(4, Ordering::Relaxed));
     crate::test_support::push_test_job(&mut state, seed, JobState::Completed, Some(1));
     state
 }
