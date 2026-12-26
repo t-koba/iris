@@ -219,6 +219,13 @@ impl BackendAdapter for LocalFsAdapter {
         );
         let transport = self.transport.as_ref().zip(content_length);
         let preallocate = content_length.filter(|_| transport.is_none());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let move_mode = self.verification.as_ref().map(|check| {
+            use std::os::unix::fs::MetadataExt;
+            check.metadata().mode()
+        });
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let move_mode = None;
         let open_dst = dst_path.clone();
         let open_mode = on_conflict.clone();
         let open_display = dst.display_path.clone();
@@ -226,7 +233,7 @@ impl BackendAdapter for LocalFsAdapter {
         // clean staging before a detached filesystem call has finished creating it.
         let (target, file) = tokio::task::spawn_blocking(move || {
             Self::early_conflict(&open_dst, &open_display, &open_mode)?;
-            let target = WriteDestination::new(&open_dst, &open_mode)?;
+            let target = WriteDestination::prepare(&open_dst, &open_mode, None, move_mode)?;
             let file = target.writer()?;
             crate::common::apply_platform_write_hints(&file);
             if let Some(len) = preallocate {
@@ -558,6 +565,7 @@ impl BackendAdapter for LocalFsAdapter {
                 &dst_path,
                 &options.on_conflict,
                 Some((&mut source, can_clone)),
+                None,
             )?;
             let id = target.install_id(&options.on_conflict);
             // A clone can fall back to a long, blocking file copy. Only the

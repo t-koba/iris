@@ -72,6 +72,7 @@ impl Stage {
         &mut self,
         copy: Option<(&mut File, bool)>,
         replacing: bool,
+        move_mode: Option<u32>,
     ) -> Result<(), BackendError> {
         let private = self.check_access(replacing)?;
         #[cfg(target_os = "macos")]
@@ -97,8 +98,8 @@ impl Stage {
         let file = self.create("data", mode).map_err(internal)?;
         let file = self.data.insert(file);
         // Directory and file masks can differ. Check the file before any bytes.
-        if !private && file.metadata().map_err(internal)?.mode() & 0o022 != 0 {
-            return Err(BackendError::Internal(Box::new(StagingError::NotPrivate)));
+        if !private {
+            check_shared_stage(file.metadata().map_err(internal)?.mode(), move_mode)?;
         }
         let Some((source, _clone)) = copy else {
             return Ok(());
@@ -206,4 +207,22 @@ fn copy_contents(
         iris_platform_integration::file_times::preserve_modified_time_of(file, time)?;
     }
     file.sync_all()
+}
+
+// A mount may ignore both requested modes. Final Move verification
+// is too late to prevent exposing a private source while staging.
+fn check_shared_stage(mode: u32, move_mode: Option<u32>) -> Result<(), BackendError> {
+    let forbidden = 0o022 | move_mode.map_or(0, |source| !source & 0o044);
+    if mode & forbidden != 0 {
+        return Err(BackendError::Internal(Box::new(StagingError::NotPrivate)));
+    }
+    Ok(())
+}
+
+#[test]
+fn synthetic_mount_modes_must_not_expose_move_data() {
+    assert!(check_shared_stage(0o644, Some(0o600)).is_err());
+    assert!(check_shared_stage(0o644, Some(0o640)).is_err());
+    assert!(check_shared_stage(0o640, Some(0o640)).is_ok());
+    assert!(check_shared_stage(0o664, None).is_err());
 }

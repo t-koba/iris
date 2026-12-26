@@ -46,13 +46,14 @@ pub(super) struct WriteDestination {
 
 impl WriteDestination {
     pub(super) fn new(dst: &Path, resolution: &ConflictResolution) -> Result<Self, BackendError> {
-        Self::prepare(dst, resolution, None)
+        Self::prepare(dst, resolution, None, None)
     }
 
     pub(super) fn prepare(
         dst: &Path,
         resolution: &ConflictResolution,
         copy: Option<(&mut File, bool)>,
+        move_mode: Option<u32>,
     ) -> Result<Self, BackendError> {
         let identity = if matches!(resolution, ConflictResolution::Overwrite) {
             match std::fs::symlink_metadata(dst) {
@@ -71,9 +72,11 @@ impl WriteDestination {
             let mut target = target;
             target
                 .stage
-                .initialize(copy, target.overwrite_identity.is_some())?;
+                .initialize(copy, target.overwrite_identity.is_some(), move_mode)?;
             target
         };
+        #[cfg(windows)]
+        let _ = move_mode;
         #[cfg(windows)]
         if let Some((source, _)) = copy {
             let mut file = target.writer()?;
@@ -767,12 +770,12 @@ fn readable_staging_allows_new_files_but_not_overwrite_recovery() {
         }
     };
     let mut fresh = reserve(0o755);
-    fresh.stage.initialize(None, false).unwrap();
+    fresh.stage.initialize(None, false, None).unwrap();
     fresh.writer().unwrap().write_all(b"photo").unwrap();
     fresh.install(&dst, &ConflictResolution::Overwrite).unwrap();
     let mut raced = reserve(0o755);
-    raced.stage.initialize(None, false).unwrap();
+    raced.stage.initialize(None, false, None).unwrap();
     assert!(raced.install(&dst, &ConflictResolution::Overwrite).is_err());
     assert_eq!(std::fs::read(&dst).unwrap(), b"photo");
-    assert!(reserve(0o777).stage.initialize(None, false).is_err());
+    assert!(reserve(0o777).stage.initialize(None, false, None).is_err());
 }
