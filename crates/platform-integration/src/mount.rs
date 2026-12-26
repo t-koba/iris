@@ -453,7 +453,7 @@ fn disk_share_name(line: &str) -> Option<String> {
         // name+Type with a one-field Comment, so a trailing type token
         // in fields[0] decides whatever that field says. With more
         // fields the padded Type column is established and decides.
-        if fields.len() == 2 {
+        if fields.len() == 2 && !matches!(fields[1], "Disk" | "IPC" | "Print") {
             if let Some(name) = collapsed {
                 return name;
             }
@@ -1397,10 +1397,17 @@ mod tests {
             disk_share_name("Long Name Disk  IPC share").as_deref(),
             Some("Long Name")
         );
+        // Two fields with an exact type token second are a padded row
+        // whose name itself ends in a type word (empty Comment).
         assert_eq!(
-            disk_share_name("Long Share Name Disk  Print").as_deref(),
-            Some("Long Share Name")
+            disk_share_name("Backup Disk  Disk").as_deref(),
+            Some("Backup Disk")
         );
+        assert_eq!(
+            disk_share_name("Shared Print  Disk").as_deref(),
+            Some("Shared Print")
+        );
+        assert_eq!(disk_share_name("Long Share Name Disk  Print"), None);
         assert_eq!(disk_share_name("NoTypeHere"), None);
     }
 
