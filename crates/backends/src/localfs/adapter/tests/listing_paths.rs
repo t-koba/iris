@@ -1,5 +1,43 @@
 use super::*;
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_listing_includes_hidden_metadata_and_defers_junction_targets() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("hidden.txt"), b"hidden").unwrap();
+    std::fs::create_dir(root.join("folder")).unwrap();
+    for command in ["attrib +h hidden.txt", "mklink /J junction folder"] {
+        assert!(std::process::Command::new("cmd.exe")
+            .args(["/D", "/C"])
+            .args(command.split_ascii_whitespace())
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let id = BackendId("windows-listing".into());
+    let adapter = LocalFsAdapter::new(root.into(), id.clone());
+    let page = adapter.list_names(&root_ref(&id), None).await.unwrap();
+    let entry = |name: &str| {
+        page.entries
+            .iter()
+            .find(|item| item.name().name == name)
+            .unwrap()
+    };
+    let ListedEntry::WithMeta(file) = entry("hidden.txt") else {
+        panic!("missing file metadata")
+    };
+    let metadata = std::fs::metadata(root.join("hidden.txt")).unwrap();
+    assert_eq!(file.size, Some(6));
+    assert_eq!(file.mtime, metadata.modified().ok());
+    assert_eq!(file.ctime, metadata.created().ok());
+    let ListedEntry::NameOnly(link) = entry("junction") else {
+        panic!("junction was hydrated")
+    };
+    assert!(link.is_dir && link.is_symlink);
+}
+
 #[tokio::test]
 async fn list_uses_localfs_cursor_between_pages() {
     let temp_dir = TempDir::new().expect("temp dir");

@@ -1,7 +1,5 @@
 #[cfg(any(target_os = "macos", test))]
 mod macos_listing;
-#[cfg(any(target_os = "windows", test))]
-mod windows_listing;
 
 #[cfg(test)]
 use super::staged_write::install_with_conflict_using;
@@ -124,6 +122,12 @@ impl From<std::io::Result<std::fs::FileType>> for RawEntryType {
     fn from(file_type: std::io::Result<std::fs::FileType>) -> Self {
         match file_type {
             Ok(file_type) => Self::Known {
+                #[cfg(windows)]
+                is_dir: {
+                    use std::os::windows::fs::FileTypeExt;
+                    file_type.is_dir() || file_type.is_symlink_dir()
+                },
+                #[cfg(not(windows))]
                 is_dir: file_type.is_dir(),
                 is_symlink: file_type.is_symlink(),
             },
@@ -132,12 +136,10 @@ impl From<std::io::Result<std::fs::FileType>> for RawEntryType {
     }
 }
 
-#[cfg(all(not(target_os = "macos"), not(windows)))]
+#[cfg(not(target_os = "macos"))]
 type DirectoryReader = std::fs::ReadDir;
 #[cfg(target_os = "macos")]
 type DirectoryReader = macos_listing::BulkDir;
-#[cfg(windows)]
-type DirectoryReader = windows_listing::BulkDir;
 
 struct LocalListCursorState {
     read_dir: Option<DirectoryReader>,
@@ -573,7 +575,7 @@ fn local_name_entry(
     }
 }
 
-#[cfg(all(not(target_os = "macos"), not(windows)))]
+#[cfg(not(target_os = "macos"))]
 fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
     std::fs::read_dir(path)
 }
@@ -581,12 +583,7 @@ fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
 fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
     macos_listing::BulkDir::open(path)
 }
-#[cfg(windows)]
-fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
-    windows_listing::BulkDir::open(path)
-}
-
-#[cfg(all(not(target_os = "macos"), not(windows)))]
+#[cfg(not(target_os = "macos"))]
 fn read_directory_batch(
     read_dir: &mut DirectoryReader,
     want: usize,
@@ -598,6 +595,17 @@ fn read_directory_batch(
                 path: entry.path(),
                 name: entry.file_name().to_string_lossy().into_owned(),
                 entry_type: entry.file_type().into(),
+                // On Windows DirEntry already holds the directory search record.
+                // Reading it does not open the file or hydrate a cloud placeholder.
+                #[cfg(windows)]
+                bulk_attrs: entry.metadata().ok().and_then(|meta| {
+                    Some(BulkAttrs {
+                        size: meta.is_file().then_some(meta.len()),
+                        mtime: meta.modified().ok()?,
+                        ctime: meta.created().ok(),
+                    })
+                }),
+                #[cfg(not(windows))]
                 bulk_attrs: None,
             }),
             Some(Err(error)) => return Some(error),
@@ -605,14 +613,6 @@ fn read_directory_batch(
         }
     }
     None
-}
-#[cfg(target_os = "windows")]
-fn read_directory_batch(
-    read_dir: &mut DirectoryReader,
-    want: usize,
-    raw: &mut Vec<RawListEntry>,
-) -> Option<std::io::Error> {
-    read_dir.read_batch(want, raw)
 }
 #[cfg(target_os = "macos")]
 fn read_directory_batch(

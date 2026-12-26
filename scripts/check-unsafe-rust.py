@@ -11,7 +11,7 @@ from pathlib import Path
 AUDIT_ROOTS = ("crates", "prototype/windows-ffmpeg/preview-smoke/src")
 
 # Reviewed low-level boundaries only: filesystem/handle operations (including
-# Windows directory enumeration, LocalFS move-pin and thumbnail enumeration),
+# LocalFS move-pin and Windows thumbnail enumeration),
 # Cloud Files placeholder probing, preview ABIs, the block ABI facade, macOS menu
 # bridge, and installed-smoke module discovery. The video boundary keeps
 # AVFrame.format raw; PDF smoke uses Win32 module-path queries. Adding a file
@@ -21,7 +21,6 @@ ALLOWED_FILES = frozenset(
         "crates/backends/src/common.rs",
         "crates/backends/src/common/windows.rs",
         "crates/backends/src/localfs/adapter/macos_listing.rs",
-        "crates/backends/src/localfs/adapter/windows_listing.rs",
         "crates/backends/src/localfs/reflink.rs",
         "crates/backends/src/localfs/stable_id.rs",
         "crates/backends/src/localfs/move_pin/windows.rs",
@@ -41,7 +40,7 @@ ALLOWED_FILES = frozenset(
 # reviewed source-token baseline; growth needs explicit review. The Windows WIC
 # decoder owns its COM apartment reference (decode_with_wic), which needs one
 # unsafe call to CoInitializeEx and one to CoUninitialize in its guard's Drop.
-MAX_UNSAFE_TOKENS = 140
+MAX_UNSAFE_TOKENS = 136
 UNSAFE_TOKEN = re.compile(r"(?<!r#)\bunsafe\b")
 UNSAFE_CODE_ALLOW = re.compile(
     r"#\s*!?\s*\[\s*(?:cfg_attr\s*\([^]]*?\b)?"
