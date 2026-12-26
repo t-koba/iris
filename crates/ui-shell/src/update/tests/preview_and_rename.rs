@@ -137,6 +137,41 @@ fn escape_cancels_inline_rename_before_selection_clear() {
 }
 
 #[tokio::test]
+async fn folder_totals_follow_nested_selection_and_ignore_late_results() {
+    let root = tempfile::tempdir().unwrap();
+    let nested = root.path().join("nested").join("photos");
+    let sibling = root.path().join("photos");
+    std::fs::create_dir_all(nested.join("album")).unwrap();
+    std::fs::create_dir(&sibling).unwrap();
+    std::fs::write(nested.join("photo.jpg"), b"abc").unwrap();
+    let mut state = AppState::default();
+    let pane = state.active_pane_mut();
+    pane.current_path = root.path().to_str().unwrap().to_owned();
+    pane.replace_entries(vec![
+        local_entry(nested.to_str().unwrap(), true),
+        local_entry(sibling.to_str().unwrap(), true),
+    ]);
+    pane.select_single(0);
+    let mut messages = collect_task_messages(refresh_preview_for_selection(&mut state)).await;
+    let loaded = messages.pop().unwrap();
+    let _ = update(&mut state, loaded.clone());
+    let totals = state.focused_folder_stats.as_ref().unwrap();
+    assert_eq!(
+        (totals.file_count, totals.dir_count, totals.total_size),
+        (1, 1, 3)
+    );
+    state.active_pane_mut().select_single(1);
+    std::fs::remove_dir(sibling).unwrap();
+    let pending = refresh_preview_for_selection(&mut state);
+    let _ = update(&mut state, loaded);
+    assert!(state.focused_folder_stats.is_none());
+    for message in collect_task_messages(pending).await {
+        let _ = update(&mut state, message);
+    }
+    assert!(state.focused_folder_stats.is_none());
+}
+
+#[tokio::test]
 async fn preview_loads_exact_same_name_object_and_ignores_stale_results() {
     let mut state = AppState::default();
     state.preview_panel_visible = true;

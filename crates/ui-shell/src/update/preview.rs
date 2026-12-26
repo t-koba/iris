@@ -1,6 +1,6 @@
 use crate::messages::Message;
 use crate::runtime::{app_runtime, AppRuntime};
-use crate::state::{AppState, EntryCacheStamp, FolderStats, PreviewData};
+use crate::state::{AppState, EntryCacheStamp, FolderStats, PreviewData, ThumbnailCacheKey};
 use iced::widget::image as iced_image;
 use iced::Task;
 use iris_core_domain::media::MediaFormat;
@@ -10,7 +10,8 @@ use iris_core_domain::types::thumbnail::{
     ImageFormat, ThumbnailHint, ThumbnailResult, ThumbnailSource,
 };
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 use tokio_util::sync::CancellationToken;
 
 const PREVIEW_JPEG_MAX_DIMENSION: u32 = 1280;
@@ -49,71 +50,37 @@ pub fn clear_preview_state(state: &mut AppState) {
 
 /// Called on selection change; starts a debounce timer instead of loading immediately.
 pub fn refresh_preview_for_selection(state: &mut AppState) -> Task<Message> {
-    let should_clear = if state.active_pane().selected_indices.len() != 1 {
-        true
-    } else {
-        let index = state
-            .active_pane()
-            .selected_indices
-            .iter()
-            .copied()
-            .next()
-            .unwrap_or(0);
-        state
-            .active_pane()
-            .entry(index)
-            .map(|e| e.is_dir)
-            .unwrap_or(true)
-    };
-
-    // For a selected folder, also fetch shallow folder statistics.
-    let folder_stats_task = {
-        let pane = state.active_pane();
-        let focused_entry = pane
-            .selected_indices
-            .iter()
-            .copied()
-            .next()
-            .and_then(|i| pane.entry(i));
-        if let Some(entry) = focused_entry {
-            if entry.is_dir {
-                let folder_path = format!("{}/{}", pane.current_path, entry.name);
-                if state.focused_folder_stats_path.as_deref() != Some(&folder_path) {
-                    state.focused_folder_stats = None;
-                    state.focused_folder_stats_path = Some(folder_path.clone());
-                    let path_for_msg = folder_path.clone();
-                    Task::perform(compute_shallow_folder_stats(folder_path), move |stats| {
-                        Message::FolderStatsLoaded(path_for_msg, stats)
-                    })
-                } else {
-                    Task::none()
-                }
-            } else {
-                state.focused_folder_stats = None;
-                state.focused_folder_stats_path = None;
-                Task::none()
-            }
-        } else {
-            state.focused_folder_stats = None;
-            state.focused_folder_stats_path = None;
-            Task::none()
+    let pane = state.active_pane();
+    let selected = pane.single_selected_index();
+    let entry = selected.and_then(|index| pane.entry(index));
+    if let Some(folder) = entry.filter(|e| {
+        e.is_dir && selected == pane.focused_index && e.object_ref.ensure_operable().is_ok()
+    }) {
+        let target = ThumbnailCacheKey::from_entry(folder);
+        clear_preview_state(state);
+        if state
+            .folder_scan
+            .as_ref()
+            .is_some_and(|scan| **scan == target && scan.path == target.path)
+        {
+            return Task::none();
         }
-    };
-
-    if preview_load_mode(state).is_none() {
-        clear_preview_state(state);
-        return folder_stats_task;
+        state.focused_folder_stats = None;
+        let target = Arc::new(target);
+        let request = Arc::downgrade(&target);
+        state.folder_scan = Some(target);
+        return Task::perform(
+            compute_shallow_folder_stats(request.clone()),
+            move |stats| Message::FolderStatsLoaded(request.clone(), stats),
+        );
     }
-
-    if should_clear {
+    state.folder_scan = None;
+    state.focused_folder_stats = None;
+    let Some(entry) = selected
+        .and_then(|index| state.active_pane().entry(index))
+        .filter(|e| !e.is_dir && preview_load_mode(state).is_some())
+    else {
         clear_preview_state(state);
-        return folder_stats_task;
-    }
-
-    let Some(index) = state.active_pane().selected_indices.iter().copied().next() else {
-        return folder_stats_task;
-    };
-    let Some(entry) = state.active_pane().entry(index) else {
         return Task::none();
     };
     let stamp = EntryCacheStamp::from_entry(entry);
@@ -197,7 +164,7 @@ where
 }
 
 async fn load_preview_thumbnail(
-    runtime: &std::sync::Arc<AppRuntime>,
+    runtime: &Arc<AppRuntime>,
     object_ref: &ObjectRef,
     format: MediaFormat,
 ) -> Option<ThumbnailResult> {
@@ -225,7 +192,7 @@ async fn load_preview_thumbnail(
 }
 
 async fn load_video_preview(
-    runtime: &std::sync::Arc<AppRuntime>,
+    runtime: &Arc<AppRuntime>,
     object: &ObjectRef,
     mode: PreviewLoadMode,
     cached_thumbnail: Option<iced_image::Handle>,
@@ -262,7 +229,7 @@ async fn load_video_preview(
 }
 
 async fn load_pdf_preview(
-    runtime: &std::sync::Arc<AppRuntime>,
+    runtime: &Arc<AppRuntime>,
     object: &ObjectRef,
     mode: PreviewLoadMode,
     cached_thumbnail: Option<iced_image::Handle>,
@@ -400,36 +367,44 @@ pub fn is_text_extension(ext: &str) -> bool {
     )
 }
 
-/// File count, folder count and total size of the direct children.
-async fn compute_shallow_folder_stats(path: String) -> FolderStats {
+/// Only the current selection owns the request. Stop scanning when it changes,
+/// and never present a partial or unreadable directory as a complete total.
+async fn compute_shallow_folder_stats(request: Weak<ThumbnailCacheKey>) -> Option<FolderStats> {
+    tokio::time::sleep(std::time::Duration::from_millis(PREVIEW_DEBOUNCE_MS)).await;
+    let target = request.upgrade()?;
+    let path = Path::new(&target.path);
+    let runtime = app_runtime();
+    if !path.is_absolute()
+        || runtime.is_virtual_display_path(&target.path)
+        || runtime.backend_id_for_path(path) != target.object_key.backend_id
+    {
+        return None;
+    }
+    let path = path.to_owned();
+    drop(target);
     tokio::task::spawn_blocking(move || {
-        let mut file_count = 0usize;
-        let mut dir_count = 0usize;
-        let mut total_size = 0u64;
-        if let Ok(entries) = std::fs::read_dir(&path) {
-            for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    if meta.is_dir() {
-                        dir_count += 1;
-                    } else {
-                        file_count += 1;
-                        total_size += meta.len();
-                    }
-                }
+        let mut stats = FolderStats {
+            file_count: 0,
+            dir_count: 0,
+            total_size: 0,
+        };
+        for entry in std::fs::read_dir(path).ok()? {
+            if request.strong_count() == 0 {
+                return None;
+            }
+            let meta = entry.ok()?.metadata().ok()?;
+            if meta.is_dir() {
+                stats.dir_count += 1;
+            } else {
+                stats.file_count += 1;
+                stats.total_size = stats.total_size.checked_add(meta.len())?;
             }
         }
-        FolderStats {
-            file_count,
-            dir_count,
-            total_size,
-        }
+        Some(stats)
     })
     .await
-    .unwrap_or(FolderStats {
-        file_count: 0,
-        dir_count: 0,
-        total_size: 0,
-    })
+    .ok()
+    .flatten()
 }
 
 fn preview_file_type(extension: &str, unknown_file_type: &str) -> String {

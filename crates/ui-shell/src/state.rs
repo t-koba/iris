@@ -296,7 +296,7 @@ pub struct AppState {
     pub preview_failed: bool,
 
     pub focused_folder_stats: Option<FolderStats>,
-    pub focused_folder_stats_path: Option<String>,
+    pub folder_scan: Option<Arc<ThumbnailCacheKey>>,
 
     pub(crate) saved_sftp_locations: Vec<SavedSftpLocation>,
     pub(crate) sftp_mutation_pending: bool,
@@ -401,7 +401,7 @@ impl Default for AppState {
             preview_loading: false,
             preview_failed: false,
             focused_folder_stats: None,
-            focused_folder_stats_path: None,
+            folder_scan: None,
             saved_sftp_locations: Vec::new(),
             sftp_mutation_pending: false,
             pending_sftp_open: None,

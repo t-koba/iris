@@ -331,9 +331,16 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             }
             return Task::done(Message::SaveLayoutConfig);
         }
-        Message::FolderStatsLoaded(path, stats) => {
-            if state.focused_folder_stats_path.as_deref() == Some(&path) {
-                state.focused_folder_stats = Some(stats);
+        Message::FolderStatsLoaded(request, stats) => {
+            if state
+                .folder_scan
+                .as_ref()
+                .is_some_and(|current| request.ptr_eq(&std::sync::Arc::downgrade(current)))
+            {
+                state.focused_folder_stats = stats;
+                if state.focused_folder_stats.is_none() {
+                    state.folder_scan = None;
+                }
             }
         }
         Message::ToggleDualPane => {

@@ -450,7 +450,10 @@ pub enum Message {
     SetPreviewPosition(PreviewPosition),
     SetPropertiesPosition(crate::state::PropertiesPosition),
     ConfigFileChanged,
-    FolderStatsLoaded(String, crate::state::FolderStats),
+    FolderStatsLoaded(
+        std::sync::Weak<crate::state::ThumbnailCacheKey>,
+        Option<crate::state::FolderStats>,
+    ),
 
     ResizeStart(ResizeTarget),
     MouseMoved(iced::Point),

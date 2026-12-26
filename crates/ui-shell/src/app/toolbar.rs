@@ -446,7 +446,16 @@ pub(super) fn view_status_bar(state: &AppState) -> Element<'_, Message> {
     let focused_entry = active.focused_index.and_then(|index| active.entry(index));
     let right: Element<'_, Message> = if let Some(entry) = focused_entry {
         if entry.is_dir {
-            if let Some(stats) = &state.focused_folder_stats {
+            let stats = state.focused_folder_stats.as_ref().filter(|_| {
+                active.single_selected_index() == active.focused_index
+                    && state.folder_scan.as_ref().is_some_and(|target| {
+                        target.object_key == entry.object_ref.key
+                            && target.path == entry.object_ref.display_path
+                            && target.mtime == entry.mtime
+                            && target.size == entry.size
+                    })
+            });
+            if let Some(stats) = stats {
                 let mut info = vec![entry.name.clone()];
                 if stats.file_count > 0 || stats.dir_count > 0 {
                     let mut parts = Vec::new();

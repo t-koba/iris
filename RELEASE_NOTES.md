@@ -4,7 +4,7 @@ Iris is a cross-platform file manager for local disks, network shares (SMB/NFS),
 
 Preview photos, embedded RAW images, videos and PDFs even without a working thumbnail cache. Iris reads photo dimensions and EXIF from the same open file. Automatic previews skip named pipes and files flagged as online-only. On Linux, Iris can reuse and save desktop thumbnails for local files when the cache policy allows unencrypted storage.
 
-Search subfolders by name, file details, GPS area or PDF text. Results appear as Iris scans, without a saved index or a change of keyboard focus. PDF search finds parts of words but doesn’t perform OCR and may miss text. **Native screen-reader support is not available yet.**
+Search subfolders by name, file details, GPS area or PDF text. Select a folder to see counts and sizes of its direct children after a successful filesystem scan. Results appear as Iris scans, without a saved index or a change of keyboard focus. PDF search finds parts of words but doesn’t perform OCR and may miss text. **Native screen-reader support is not available yet.**
 
 ## Downloads
 
@@ -36,7 +36,7 @@ Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読�
 
 サムネイルキャッシュが使えなくても、写真、RAW の埋め込み画像、動画、PDF を表示できます。写真の寸法と EXIF は同じファイルを開いたまま読み取ります。名前付きパイプやオンライン専用と判定したファイルは自動プレビューの対象外です。Linux では、暗号化せずに保存できる設定のとき、ローカルファイルのサムネイルをデスクトップと共有できます。
 
-名前、ファイル情報、GPS の範囲、PDF 本文でサブフォルダーも検索できます。索引は保存せず、キーボードのフォーカスを保ちながら結果を順次表示します。PDF 本文は単語の一部でも検索できますが、OCR は行わず、抽出できない文字もあります。**ネイティブのスクリーンリーダー対応はまだありません。**
+名前、ファイル情報、GPS の範囲、PDF 本文でサブフォルダーも検索できます。フォルダーを選ぶと、直下の項目を読み取れた場合に件数と合計サイズを表示します。索引は保存せず、キーボードのフォーカスを保ちながら結果を順次表示します。PDF 本文は単語の一部でも検索できますが、OCR は行わず、抽出できない文字もあります。**ネイティブのスクリーンリーダー対応はまだありません。**
 
 ### ダウンロード
 

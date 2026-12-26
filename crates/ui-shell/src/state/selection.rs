@@ -2,6 +2,13 @@ use super::navigation::{entry_offset, EntryIndex, PaneState};
 use iris_core_domain::types::object::{ObjectKey, ObjectRef};
 
 impl PaneState {
+    pub(crate) fn single_selected_index(&self) -> Option<EntryIndex> {
+        if self.selected_indices.len() != 1 {
+            return None;
+        }
+        self.selected_indices.iter().next().copied()
+    }
+
     pub fn toggle_selection(&mut self, index: EntryIndex) {
         if self.selected_indices.contains(&index) {
             self.selected_indices.remove(&index);
