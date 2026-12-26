@@ -258,8 +258,8 @@ impl BackendAdapter for LocalFsAdapter {
         let mut readback = self
             .verification
             .as_ref()
-            .and(transport)
-            .map(|_| super::super::verified_move::Readback::default());
+            .filter(|_| transport.is_some())
+            .map(super::super::verified_move::Readback::new);
         let uploaded = if let Some((transport, length)) = transport {
             let mut stage = fs::File::from_std(file);
             #[cfg(any(target_os = "linux", target_os = "macos"))]

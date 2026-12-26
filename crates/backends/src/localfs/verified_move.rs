@@ -25,48 +25,52 @@ pub struct VerifiedMove {
 }
 
 pub(super) struct Readback {
+    guard: Arc<VerifiedMove>,
     before: Option<Metadata>,
-    hash: Context,
-}
-
-impl Default for Readback {
-    fn default() -> Self {
-        Self {
-            before: None,
-            hash: Context::new(&SHA256),
-        }
-    }
 }
 
 #[async_trait::async_trait]
 impl iris_core_domain::types::read_handle::StageReadback for Readback {
-    async fn begin(&mut self, stage: &tokio::fs::File) -> io::Result<()> {
+    async fn verify(
+        &mut self,
+        stage: &tokio::fs::File,
+        stream: &mut (dyn tokio::io::AsyncBufRead + Send + Unpin),
+    ) -> io::Result<()> {
+        self.before = None;
         let file = stage.try_clone().await?.into_std().await;
-        self.before = tokio::task::spawn_blocking(move || {
+        let guard = self.guard.clone();
+        let (before, original) = tokio::task::spawn_blocking(move || {
             let size = super::staged_write::fresh_stage_size(&file)?;
             let meta = file.metadata()?;
-            Ok::<_, io::Error>((size == meta.len()).then_some(meta))
+            Ok::<_, io::Error>(((size == meta.len()).then_some(meta), guard.source.reader()?))
         })
         .await??;
+        tokio::select! {
+            _ = self.guard.cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+            result = iris_core_domain::types::read_handle::compare_readback(tokio::fs::File::from_std(original), stream) => result?,
+        }
+        self.before = before;
         Ok(())
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        self.hash.update(data);
     }
 }
 
 impl Readback {
-    fn verified_digest(self, stage: &Metadata) -> Option<Digest> {
-        // A cached pre-read stat is not proof. On incoherent mounts compare
-        // bytes through the refreshed stage instead, just like a mount copy.
-        let meta = self.before?;
-        (meta.dev() == stage.dev()
-            && meta.ino() == stage.ino()
-            && meta.len() == stage.len()
-            && meta.ctime() == stage.ctime()
-            && meta.ctime_nsec() == stage.ctime_nsec())
-        .then(|| self.hash.finish())
+    pub(super) fn new(guard: &Arc<VerifiedMove>) -> Self {
+        Self {
+            guard: guard.clone(),
+            before: None,
+        }
+    }
+
+    fn matches(self, stage: &Metadata) -> bool {
+        // On incoherent mounts compare through the refreshed stage instead.
+        self.before.is_some_and(|meta| {
+            meta.dev() == stage.dev()
+                && meta.ino() == stage.ino()
+                && meta.len() == stage.len()
+                && meta.ctime() == stage.ctime()
+                && meta.ctime_nsec() == stage.ctime_nsec()
+        })
     }
 }
 
@@ -176,39 +180,36 @@ impl VerifiedMove {
         if before.len() != self.metadata().len() {
             return Err(io::Error::other("wrong move length"));
         }
-        stage.rewind()?;
-        let uploaded = readback.and_then(|readback| readback.verified_digest(&before));
-        let digest = uploaded.as_ref().or(self.downloaded.get());
-        let mut hash = digest.map(|_| Context::new(&SHA256));
-        let mut bytes = vec![0; 256 * 1024];
-        let mut check = if hash.is_none() {
-            vec![0; bytes.len()]
-        } else {
-            Vec::new()
-        };
-        let mut remaining = before.len();
-        while remaining != 0 {
-            check_cancel(&self.cancel)?;
-            let n = remaining.min(bytes.len() as u64) as usize;
-            let chunk = &mut bytes[..n];
-            if uploaded.is_some() {
-                original.read_exact(chunk)?;
+        if !readback.is_some_and(|comparison| comparison.matches(&before)) {
+            stage.rewind()?;
+            let digest = self.downloaded.get();
+            let mut hash = digest.map(|_| Context::new(&SHA256));
+            let mut bytes = vec![0; 256 * 1024];
+            let mut check = if hash.is_none() {
+                vec![0; bytes.len()]
             } else {
+                Vec::new()
+            };
+            let mut remaining = before.len();
+            while remaining != 0 {
+                check_cancel(&self.cancel)?;
+                let n = remaining.min(bytes.len() as u64) as usize;
+                let chunk = &mut bytes[..n];
                 stage.read_exact(chunk)?;
+                if let Some(hash) = hash.as_mut() {
+                    hash.update(chunk);
+                } else {
+                    original.read_exact(&mut check[..n])?;
+                    if check[..n] != *chunk {
+                        return Err(io::Error::other("move verification failed"));
+                    }
+                }
+                remaining -= n as u64;
             }
-            if let Some(hash) = hash.as_mut() {
-                hash.update(chunk);
-            } else {
-                original.read_exact(&mut check[..n])?;
-                if check[..n] != *chunk {
+            if let (Some(hash), Some(expected)) = (hash, digest) {
+                if hash.finish().as_ref() != expected.as_ref() {
                     return Err(io::Error::other("move verification failed"));
                 }
-            }
-            remaining -= n as u64;
-        }
-        if let (Some(hash), Some(expected)) = (hash, digest) {
-            if hash.finish().as_ref() != expected.as_ref() {
-                return Err(io::Error::other("move verification failed"));
             }
         }
         self.source.revalidate()?;

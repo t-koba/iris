@@ -1,6 +1,5 @@
 //! Only fill an already-reserved stage. The mount owns publication and cleanup.
 use super::*;
-use futures_util::TryStreamExt;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 impl SftpClient {
@@ -79,11 +78,12 @@ impl SftpClient {
         if let Some(observe) = readback {
             // Verify only after every WRITE was acknowledged. A fresh path
             // open could read a different file than the challenge-bound one.
-            observe.begin(stage).await?;
-            let mut chunks = Arc::clone(&handle).transfer_chunks(length);
-            while let Some(data) = chunks.try_next().await? {
-                observe.update(&data);
-            }
+            let chunks = Arc::clone(&handle)
+                .transfer_chunks(length)
+                .map(|chunk| chunk.map(Cursor::new));
+            observe
+                .verify(stage, &mut StreamReader::new(chunks))
+                .await?;
         }
         Arc::try_unwrap(handle)
             .map_err(|_| io::Error::other("upload handle still in use"))?

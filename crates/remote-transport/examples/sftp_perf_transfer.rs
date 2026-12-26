@@ -73,7 +73,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let length = source.metadata()?.len();
             let mut input = tokio::fs::File::open(source).await?;
             let stage = target.with_extension("part");
-            let mut readback = moving.then(Readback::new);
+            let mut readback = moving.then_some(Readback {
+                source,
+                started: None,
+            });
             let mut writer = tokio::fs::File::create_new(&stage).await?;
             if !client
                 .try_upload_stage(
@@ -89,7 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(observed) = readback {
                 phases.readback += observed.started.ok_or("missing upload readback")?.elapsed();
-                phases.verify_and_sync(observed, source, &writer).await?;
+                phases.sync(&writer).await?;
             }
             drop(writer);
             if stage.metadata()?.len() != length {
@@ -129,7 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             file.set_len(metadata.len()).await?;
             let mut input = BufReader::with_capacity(1024 * 1024, handle.stream);
             let mut output = BufWriter::with_capacity(1024 * 1024, file);
-            let mut observed = moving.then(Readback::new);
+            let mut observed = moving.then(|| Context::new(&SHA256));
             let mut copied = 0;
             loop {
                 let chunk = input.fill_buf().await?;
@@ -149,9 +152,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("incomplete download".into());
             }
             if let Some(hash) = observed {
-                phases
-                    .verify_and_sync(hash, &destination, output.get_ref())
-                    .await?;
+                let start = Instant::now();
+                check_download(hash, &destination)?;
+                phases.verify += start.elapsed();
+                phases.sync(output.get_ref()).await?;
                 std::fs::remove_file(target)?;
             }
             bytes += copied;
@@ -175,17 +179,7 @@ struct Phases {
 }
 
 impl Phases {
-    // The local adapter flushes Copy streams. Verified Move additionally reads
-    // the other file and syncs the stage before the original can be removed.
-    async fn verify_and_sync(
-        &mut self,
-        hash: Readback,
-        path: &Path,
-        stage: &tokio::fs::File,
-    ) -> std::io::Result<()> {
-        let start = Instant::now();
-        hash.check(path)?;
-        self.verify += start.elapsed();
+    async fn sync(&mut self, stage: &tokio::fs::File) -> std::io::Result<()> {
         let start = Instant::now();
         stage.sync_all().await?;
         self.sync += start.elapsed();
@@ -193,47 +187,43 @@ impl Phases {
     }
 }
 
-struct Readback {
-    hash: Context,
+struct Readback<'a> {
+    source: &'a Path,
     started: Option<Instant>,
 }
 
 #[async_trait::async_trait]
-impl StageReadback for Readback {
-    async fn begin(&mut self, _: &tokio::fs::File) -> std::io::Result<()> {
+impl StageReadback for Readback<'_> {
+    async fn verify(
+        &mut self,
+        _: &tokio::fs::File,
+        stream: &mut (dyn tokio::io::AsyncBufRead + Send + Unpin),
+    ) -> std::io::Result<()> {
         self.started = Some(Instant::now());
-        Ok(())
-    }
-    fn update(&mut self, bytes: &[u8]) {
-        self.hash.update(bytes);
+        iris_core_domain::types::read_handle::compare_readback(
+            tokio::fs::File::open(self.source).await?,
+            stream,
+        )
+        .await
     }
 }
 
-impl Readback {
-    fn new() -> Self {
-        Self {
-            hash: Context::new(&SHA256),
-            started: None,
+fn check_download(observed: Context, path: &Path) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Context::new(&SHA256);
+    let mut buffer = vec![0; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
         }
+        hash.update(&buffer[..n]);
     }
-
-    fn check(self, path: &Path) -> std::io::Result<()> {
-        use std::io::Read;
-        let mut file = std::fs::File::open(path)?;
-        let mut hash = Context::new(&SHA256);
-        let mut buffer = vec![0; 1024 * 1024];
-        loop {
-            let n = file.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buffer[..n]);
-        }
-        if hash.finish().as_ref() != self.hash.finish().as_ref() {
-            return Err(std::io::Error::other("Move verification failed"));
-        }
-        Ok(())
+    if hash.finish().as_ref() != observed.finish().as_ref() {
+        return Err(std::io::Error::other("Move verification failed"));
     }
+    Ok(())
 }
 
 fn remote(mount: &Path, path: &Path) -> Result<String, &'static str> {
