@@ -570,8 +570,6 @@ impl AppRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{PendingFileOperation, PendingUndoAction};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn unreadable_job_journal_is_reported_without_replacing_existing_data() {
@@ -641,30 +639,23 @@ mod tests {
     }
 
     #[test]
-    fn completed_task_without_installed_path_cannot_enter_copy_undo() {
-        static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_500_000);
-        let job_id = JobId(NEXT_TEST_JOB.fetch_add(1, Ordering::Relaxed));
+    fn interrupted_copy_resumes_without_requiring_or_undoing_an_unproven_completion() {
         let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("source.txt");
-        let destination = temp.path().join("destination.txt");
-        std::fs::write(&source, b"payload").unwrap();
-        let item = PendingFileItem {
-            source: crate::test_support::local_entry(source.to_str().unwrap(), false).object_ref,
-            destination_path: destination.to_str().unwrap().to_owned(),
-            installed_path: None,
-            undoable: true,
-        };
-        let runtime = app_runtime();
+        let runtime = AppRuntime::initialize_in(temp.path());
+        let job_id = JobId(1);
+        let items = [
+            transfer_item(&temp, "first", false),
+            transfer_item(&temp, "remaining", false),
+        ];
         runtime
-            .persist_pending_job(
-                &job_id,
-                "legacy copy",
-                std::slice::from_ref(&item),
-                false,
-                false,
-            )
+            .persist_pending_job(&job_id, "interrupted copy", &items, false, false)
             .unwrap();
-        // The old writer recorded state alone: there is no proof of the installed path.
+        std::fs::remove_file(&items[0].source.display_path).unwrap();
+        assert_eq!(
+            runtime.restore_jobs().unwrap()[0].state,
+            JobState::UnknownRemoteState
+        );
+        // After completion the missing source is no longer needed for Resume.
         runtime
             .job_store
             .update_task_state(&persisted_task_id(&job_id, 0), &TaskState::Completed, None)
@@ -674,6 +665,7 @@ mod tests {
             Some(TaskState::Completed)
         );
 
+        assert_eq!(runtime.restore_jobs().unwrap()[0].state, JobState::Paused);
         let (items, current_index, is_move, skipped, retained_move) = runtime
             .restore_pending_operation(&job_id)
             .unwrap()
@@ -686,23 +678,9 @@ mod tests {
             skipped.contains(&0),
             "unknown completion must not be undone"
         );
-
-        let mut pending = PendingFileOperation::new(
-            job_id,
-            items,
-            is_move,
-            Some(PendingUndoAction::RecordTransfer),
-            1,
-        );
-        pending.skipped = skipped;
-        assert_eq!(pending.applied_items().count(), 0);
     }
 
-    fn retained_replacement_item(
-        temp: &tempfile::TempDir,
-        name: &str,
-        lossy: bool,
-    ) -> PendingFileItem {
+    fn transfer_item(temp: &tempfile::TempDir, name: &str, lossy: bool) -> PendingFileItem {
         let source = temp.path().join(format!("{name}-source.txt"));
         let destination = temp.path().join(format!("{name}-destination.txt"));
         std::fs::write(&source, b"retained payload").unwrap();
@@ -723,7 +701,7 @@ mod tests {
         let runtime = AppRuntime::initialize_in(temp.path());
         let old_id = JobId(9_801_100);
         let new_id = JobId(9_801_101);
-        let item = retained_replacement_item(&temp, "ok", false);
+        let item = transfer_item(&temp, "ok", false);
         runtime
             .persist_pending_job(
                 &old_id,
@@ -767,7 +745,7 @@ mod tests {
         let runtime = AppRuntime::initialize_in(temp.path());
         let old_id = JobId(9_801_200);
         let new_id = JobId(9_801_201);
-        let item = retained_replacement_item(&temp, "ok", false);
+        let item = transfer_item(&temp, "ok", false);
         runtime
             .persist_pending_job(
                 &old_id,
@@ -780,7 +758,7 @@ mod tests {
 
         // A lossy source cannot be persisted and restored losslessly, so the
         // real persist path fails deterministically without touching the store.
-        let unpersistable = retained_replacement_item(&temp, "lossy", true);
+        let unpersistable = transfer_item(&temp, "lossy", true);
         assert!(!runtime.persist_retained_replacement(
             &new_id,
             "retained move",

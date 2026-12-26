@@ -302,7 +302,7 @@ fn retained_retry_in_session_preserves_pending_and_notifies_unavailable() {
 
 #[cfg(not(windows))]
 #[test]
-fn retained_retry_restored_routes_to_unavailable_on_linux() {
+fn restored_retained_move_needs_new_consent_before_resume_or_retry() {
     use crate::state::{JobDisplayInfo, PendingFileItem};
     use iris_core_domain::types::progress::ProgressInfo;
     use iris_core_domain::types::transfer::JobState;
@@ -345,30 +345,19 @@ fn retained_retry_restored_routes_to_unavailable_on_linux() {
         speed_bps: None,
     });
 
-    let _ = handle(&mut state, JobMessage::Retry(job_id.clone()));
-
-    assert!(
-        state.pending_operation.is_none(),
-        "retained restored Retry must not resume the ordinary transfer path"
-    );
-    // Deferred supersede: the old job is not canceled at Retry time; it stays
-    // Failed and retryable (cancel_job is runtime-side and unobservable here).
-    assert_eq!(
-        state
-            .jobs
-            .iter()
-            .find(|job| job.id == job_id)
-            .map(|job| job.state.clone()),
-        Some(JobState::Failed)
-    );
-
-    assert!(
-        state
-            .notifications
-            .iter()
-            .any(|notice| notice.title == tr("retained-move-unavailable-title")),
-        "Linux retained Retry notifies unavailable without writes"
-    );
+    for (initial, message) in [
+        (JobState::Paused, JobMessage::Resume(job_id.clone())),
+        (JobState::Failed, JobMessage::Retry(job_id.clone())),
+    ] {
+        state.jobs[0].state = initial.clone();
+        let _ = handle(&mut state, message);
+        assert!(state.pending_operation.is_none());
+        assert_eq!(state.jobs[0].state, initial);
+        assert_eq!(
+            state.notifications.pop().unwrap().title,
+            tr("retained-move-unavailable-title")
+        );
+    }
     // Cleanup the seeded persisted job; Retry left it untouched.
     app_runtime().cancel_job(&job_id);
 }

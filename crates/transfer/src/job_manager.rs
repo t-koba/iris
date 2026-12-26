@@ -1,7 +1,7 @@
 use crate::method_selector::recommended_workers_for_backend;
 use iris_core_domain::event::{DomainEvent, EventBus};
 use iris_core_domain::types::progress::ProgressInfo;
-use iris_core_domain::types::transfer::{JobId, JobState};
+use iris_core_domain::types::transfer::{JobId, JobState, TaskState};
 use iris_jobstore::repository::PersistedTask;
 use iris_jobstore::writer_task::JobStore;
 use std::collections::HashMap;
@@ -157,11 +157,13 @@ impl JobManager {
             let id = pj.id.clone();
             let total_files = pj.tasks.len() as u64;
             let backend_types = collect_backend_types(&pj.tasks);
-            let restored_state = if pj.tasks.iter().all(&mut is_task_reachable) {
-                match pj.state {
-                    JobState::Paused => JobState::Paused,
-                    _ => JobState::Queued,
-                }
+            // Nothing schedules an interrupted job automatically. Offer Resume only
+            // for remaining work; a completed Move normally has no source left.
+            let restored_state = if pj.tasks.iter().all(|task| {
+                matches!(task.state, TaskState::Completed | TaskState::Skipped)
+                    || is_task_reachable(task)
+            }) {
+                JobState::Paused
             } else {
                 JobState::UnknownRemoteState
             };

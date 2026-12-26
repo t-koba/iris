@@ -418,6 +418,7 @@ file-operation-completed-title = 完了
 file-operation-completed-body = ファイル操作が完了しました
 file-operation-completed-copy-undo-unavailable-body = ファイル操作は完了しましたが、安全に元へ戻せないコピーがありました。それらのファイルでは取り消しを利用できません。
 file-operation-failed-title = ファイル操作失敗
+job-resume-unavailable = ジョブの記録を読み込めなかったため、転送を再開しませんでした。
 job-recovery-unavailable-title = ジョブを復旧できません
 job-recovery-unavailable-body = ジョブ記録を開くか読み取れません。閲覧は続けられますが、復旧が利用可能になるまでファイル操作は開始できません。既存の記録は変更していません。
 job-operation-not-started-title = ファイル操作は開始されませんでした

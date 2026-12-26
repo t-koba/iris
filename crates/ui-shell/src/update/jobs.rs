@@ -281,64 +281,22 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             return operation_busy(state)
         }
         JobMessage::Resume(job_id) => {
+            if state.pending_operation.is_none() {
+                return resume_restored_job(state, &job_id);
+            }
             app_runtime().resume_job(&job_id);
             set_job_state_if(state, &job_id, JobState::Paused, JobState::Running);
-            let resumes_this_session = state
-                .pending_operation
-                .as_ref()
-                .is_some_and(|pending| pending.job_id == job_id);
-            if resumes_this_session || restore_pending_operation(state, &job_id) {
-                return process_pending_operation(state);
-            }
+            return process_pending_operation(state);
         }
         JobMessage::Cancel(job_id) => cancel_job_state(state, &job_id),
         JobMessage::Retry(job_id) => {
-            let failed_in_this_session = state
-                .pending_operation
-                .as_ref()
-                .is_some_and(|pending| pending.job_id == job_id);
-            if failed_in_this_session {
-                // A restored retained job must never resume as an ordinary
-                // transfer: Retry routes to fresh consent instead.
-                if state
-                    .pending_operation
-                    .as_ref()
-                    .is_some_and(|pending| pending.job_id == job_id && pending.retained_move)
-                {
-                    return retry_retained_in_session(state, &job_id);
-                }
-                return resolve_failed_items(state, &job_id, true);
-            }
-            // A job interrupted in an earlier session: resume it from the job store.
-            // Peek before mutating so a retained job reuses this restore for fresh
-            // consent instead of a second lookup.
-            let restored = app_runtime()
-                .restore_pending_operation(&job_id)
-                .unwrap_or_default();
-            let Some((items, current_index, is_move, skipped, retained_move)) = restored else {
-                dismiss_job_decisions(state, &job_id);
-                app_runtime().resume_job(&job_id);
-                return Task::none();
+            let Some(pending) = &state.pending_operation else {
+                return resume_restored_job(state, &job_id);
             };
-            if retained_move {
-                return retry_retained_restored(state, &job_id, items, current_index, skipped);
+            if pending.retained_move {
+                return retry_retained_in_session(state, &job_id);
             }
-            // Non-retained: install the peeked restore without a second lookup.
-            dismiss_job_decisions(state, &job_id);
-            app_runtime().resume_job(&job_id);
-            if install_restored_pending_operation(
-                state,
-                &job_id,
-                items,
-                current_index,
-                is_move,
-                skipped,
-            ) {
-                if let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) {
-                    job.state = JobState::Running;
-                }
-                return process_pending_operation(state);
-            }
+            return resolve_failed_items(state, &job_id, true);
         }
         JobMessage::RuntimeProgress(job_id, progress) => {
             if let Some(job) = state.jobs.iter_mut().find(|j| j.id == job_id) {
@@ -421,45 +379,32 @@ fn set_job_state_if(state: &mut AppState, job_id: &JobId, from: JobState, to: Jo
     }
 }
 
-/// Restores the pending operation of a persisted job unless another operation is running.
-fn restore_pending_operation(state: &mut AppState, job_id: &JobId) -> bool {
-    if state.pending_operation.is_some() {
-        return false;
-    }
+/// Read before resuming: a retained Move needs a new proposal after restart.
+fn resume_restored_job(state: &mut AppState, job_id: &JobId) -> Task<Message> {
+    let Some(job) = state
+        .jobs
+        .iter_mut()
+        .find(|job| job.id == *job_id && matches!(job.state, JobState::Paused | JobState::Failed))
+    else {
+        return Task::none();
+    };
     let Ok(Some((items, current_index, is_move, skipped, retained_move))) =
         app_runtime().restore_pending_operation(job_id)
     else {
-        return false;
+        state.add_notification(
+            NotificationSeverity::Error,
+            tr("file-operation-failed-title"),
+            tr("job-resume-unavailable"),
+            vec![NotificationAction::Dismiss],
+        );
+        return Task::none();
     };
-    let max_in_flight = super::file_ops::max_concurrent_transfers_for_items(&items);
-    let mut pending = PendingFileOperation::new(
-        job_id.clone(),
-        items,
-        is_move,
-        Some(PendingUndoAction::RecordTransfer),
-        max_in_flight,
-    );
-    pending.current_index = current_index;
-    pending.skipped = skipped;
-    pending.retained_move = retained_move;
-    // Restored from the job store, so it is already persisted.
-    pending.persisted = true;
-    state.pending_operation = Some(pending);
-    true
-}
-
-/// Installs an already-restored earlier-session job without a second store lookup.
-fn install_restored_pending_operation(
-    state: &mut AppState,
-    job_id: &JobId,
-    items: Vec<crate::state::PendingFileItem>,
-    current_index: usize,
-    is_move: bool,
-    skipped: std::collections::BTreeSet<usize>,
-) -> bool {
-    if state.pending_operation.is_some() {
-        return false;
+    if retained_move && current_index < items.len() {
+        return retry_retained_restored(state, job_id, items, current_index, skipped);
     }
+    job.state = JobState::Running;
+    dismiss_job_decisions(state, job_id);
+    app_runtime().resume_job(job_id);
     let max_in_flight = super::file_ops::max_concurrent_transfers_for_items(&items);
     let mut pending = PendingFileOperation::new(
         job_id.clone(),
@@ -470,10 +415,9 @@ fn install_restored_pending_operation(
     );
     pending.current_index = current_index;
     pending.skipped = skipped;
-    // Restored from the job store, so it is already persisted.
     pending.persisted = true;
     state.pending_operation = Some(pending);
-    true
+    process_pending_operation(state)
 }
 
 /// Fresh-consent entry for a retained Retry: Windows re-prompts, other platforms
