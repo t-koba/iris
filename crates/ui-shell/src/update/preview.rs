@@ -323,7 +323,7 @@ where
             None
         };
         let metadata = if mode.wants_metadata {
-            app_runtime().extract_image_metadata(&object_ref).await.ok()
+            app_runtime().extract_image_metadata(&object_ref).await
         } else {
             None
         };
@@ -363,8 +363,7 @@ where
     if is_text_extension(&ext) {
         let bytes = app_runtime()
             .read_object_prefix(&object_ref, 32 * 1024)
-            .await
-            .ok()?;
+            .await?;
         let content = String::from_utf8_lossy(&bytes).to_string();
         return Some(PreviewData::Text { content });
     }

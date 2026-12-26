@@ -1,35 +1,10 @@
 use super::*;
 use std::time::{Duration, SystemTime};
 
-/// Guards the automatic metadata probe entry points behind the hydration-risk
-/// check: the real `extract_video_duration` and
-/// `extract_pdf_page_count` must route local files through
-/// `run_local_preview_probe_blocking` with the production classifier and
-/// openers, so a hydration-risk verdict keeps both local content openers from
-/// running, while an ordinary file still runs its opener and uses the
-/// result. Synthetic risk verdicts exercise both safe and suppressed routes;
-/// platform classifier behavior is tested by its own tests. The support and
-/// opener overrides are consulted
-/// at the exact production call sites, so bypassing the classifier or an
-/// opener there fails this test.
 #[tokio::test]
-async fn hydration_guard_skips_blocking_local_metadata_probes() {
+async fn hydration_guard_skips_automatic_local_preview_reads() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    // Synthetic directory-enumeration attributes produce a hydration-risk
-    // verdict for the guard; the clean case models an ordinary local file.
-    let hydration_risk = cloud_files::cloud_placeholder_enumeration_hydration_risk_with_state(
-        cloud_files::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-        None,
-    );
-    assert!(hydration_risk);
-    let ordinary_verdict =
-        cloud_files::cloud_placeholder_enumeration_hydration_risk_with_state(0, None);
-    assert!(!ordinary_verdict);
-
-    // Synthetic local files. The installed opener stand-ins answer instead
-    // of the real content openers, so these paths are never opened; only
-    // routing through `resolve_backend` matters.
     let temp = tempfile::tempdir().unwrap();
     let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
     let object_for = |file_name: &str| {
@@ -49,12 +24,15 @@ async fn hydration_guard_skips_blocking_local_metadata_probes() {
     };
     let video_object = object_for("online-only.mp4");
     let pdf_object = object_for("online-only.pdf");
+    let text = object_for("note.txt");
+    let image = object_for("photo.png");
+    std::fs::write(&text.display_path, b"sample").unwrap();
+    image::RgbImage::new(7, 11)
+        .save(&image.display_path)
+        .unwrap();
     let cancel_token = CancellationToken::new();
 
-    for (label, verdict, expect_probe) in [
-        ("hydration risk", hydration_risk, false),
-        ("ordinary file", ordinary_verdict, true),
-    ] {
+    for verdict in [true, false] {
         let video_started = Arc::new(AtomicBool::new(false));
         let pdf_started = Arc::new(AtomicBool::new(false));
         let _probe_overrides =
@@ -62,6 +40,8 @@ async fn hydration_guard_skips_blocking_local_metadata_probes() {
                 paths: vec![
                     PathBuf::from(&video_object.display_path),
                     PathBuf::from(&pdf_object.display_path),
+                    PathBuf::from(&text.display_path),
+                    PathBuf::from(&image.display_path),
                 ],
                 hydration_risk: verdict,
                 video_started: Arc::clone(&video_started),
@@ -79,49 +59,25 @@ async fn hydration_guard_skips_blocking_local_metadata_probes() {
             .extract_pdf_page_count(&pdf_object, &cancel_token)
             .await;
 
-        if expect_probe {
-            assert!(
-                video_started.load(Ordering::SeqCst),
-                "{label}: video probe must run for an ordinary file"
-            );
-            assert_eq!(video, Some(42), "{label}: video probe must use its result");
-            assert!(
-                pdf_started.load(Ordering::SeqCst),
-                "{label}: PDF probe must run for an ordinary file"
-            );
-            assert_eq!(pdf, Some(7), "{label}: PDF probe must use its result");
-        } else {
-            assert!(video.is_none(), "{label}: video probe must be skipped");
-            assert!(
-                !video_started.load(Ordering::SeqCst),
-                "{label}: video probe must not start for a hydration-risk source"
-            );
-            assert!(pdf.is_none(), "{label}: PDF probe must be skipped");
-            assert!(
-                !pdf_started.load(Ordering::SeqCst),
-                "{label}: PDF probe must not start for a hydration-risk source"
-            );
-        }
+        assert_eq!(video_started.load(Ordering::SeqCst), !verdict);
+        assert_eq!(pdf_started.load(Ordering::SeqCst), !verdict);
+        assert_eq!(video, (!verdict).then_some(42));
+        assert_eq!(pdf, (!verdict).then_some(7));
+        assert_eq!(
+            runtime.read_object_prefix(&text, 3).await,
+            (!verdict).then(|| b"sam".to_vec())
+        );
+        let metadata = runtime.extract_image_metadata(&image).await;
+        assert_eq!(metadata.is_some(), !verdict);
+        assert_eq!(metadata.and_then(|m| m.width), (!verdict).then_some(7));
+        let caller = std::thread::current().id();
+        let worker = local_preview_probe(Path::new(&text.display_path), |_| {
+            Some(std::thread::current().id())
+        })
+        .await;
+        assert_eq!(worker.is_some(), !verdict);
+        assert_ne!(worker, Some(caller));
     }
-}
-
-#[tokio::test]
-async fn local_preview_classifier_runs_on_blocking_pool() {
-    let runtime_thread = std::thread::current().id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let path = PathBuf::from("unused-placeholder-test-path");
-    let result = run_local_preview_probe_blocking(
-        path,
-        move |_| {
-            tx.send(std::thread::current().id()).unwrap();
-            true
-        },
-        || panic!("hydration-risk sources must not start probes"),
-    )
-    .await
-    .expect("blocking classifier task");
-    assert!(result.is_none());
-    assert_ne!(rx.recv().unwrap(), runtime_thread);
 }
 
 #[cfg(not(target_os = "macos"))]

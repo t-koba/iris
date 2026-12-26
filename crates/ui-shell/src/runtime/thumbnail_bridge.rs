@@ -70,55 +70,26 @@ pub(super) fn local_source_may_be_opened(
     !has_hydration_risk(path)
 }
 
-/// Runs an automatic local media probe only when its source is not known to
-/// hydrate on access. The classifier is injectable so the suppression path can
-/// be tested without a provider or a remote filesystem mount.
-fn run_local_preview_probe<T>(
+/// Classify and read on the blocking pool. A suppressed local read must not
+/// fall through to a backend that would open the same placeholder.
+async fn local_preview_probe<T: Send + 'static>(
     path: &Path,
-    has_hydration_risk: impl FnOnce(&Path) -> bool,
-    probe: impl FnOnce() -> T,
+    probe: impl FnOnce(&Path) -> Option<T> + Send + 'static,
 ) -> Option<T> {
-    if local_source_may_be_opened(path, has_hydration_risk) {
-        Some(probe())
-    } else {
-        None
-    }
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        if local_source_may_hydrate(&path) {
+            return None;
+        }
+        probe(&path)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
-async fn run_local_preview_probe_blocking<T>(
-    path: PathBuf,
-    has_hydration_risk: impl FnOnce(&Path) -> bool + Send + 'static,
-    probe: impl FnOnce() -> T + Send + 'static,
-) -> Result<Option<T>, tokio::task::JoinError>
-where
-    T: Send + 'static,
-{
-    tokio::task::spawn_blocking(move || run_local_preview_probe(&path, has_hydration_risk, probe))
-        .await
-}
-
-/// Test-only overrides for the automatic local media probes
-/// (`AppRuntime::extract_video_duration` and `AppRuntime::extract_pdf_page_count`).
-///
-/// Each override is consulted at the exact production call site it stands in
-/// for, applies only to the guard test's own synthetic paths, and every helper
-/// below forwards to the production implementation for any other path (or while
-/// no overrides are installed), so release behavior is unchanged and parallel
-/// tests never observe a verdict meant for the guard test:
-/// - the support gates are forced open only for a guarded path, because
-///   minimal-feature builds (as in the Windows-minimal CI job) have no
-///   video/PDF decoders and the entry points would otherwise return before
-///   reaching the guard;
-/// - the classifier verdict is answered inside
-///   `local_source_may_hydrate` itself, so naming a different
-///   classifier at an entry-point call site ignores the installed verdict;
-/// - the opener stand-ins run only inside the guarded probe closures, so
-///   calling an opener without the guard ignores them too.
-///
-/// Either bypass therefore fails the guard test. Install with
-/// `install_test_local_media_probe_overrides`; the verdicts it carries are
-/// computed from the production Cloud Files composition over synthetic
-/// attributes, so a broken classifier cannot hide behind a hardcoded stub.
+/// Only the test's own paths get a synthetic provider verdict. Stand-ins
+/// exercise the video/PDF entry points even on minimal builds without codecs.
 #[cfg(test)]
 struct TestLocalMediaProbeOverrides {
     paths: Vec<PathBuf>,
@@ -435,6 +406,68 @@ impl AppRuntime {
         Ok(generated)
     }
 
+    pub async fn read_object_prefix(&self, object: &ObjectRef, max_len: usize) -> Option<Vec<u8>> {
+        object.ensure_operable().ok()?;
+        let path = Path::new(&object.display_path);
+        let resolved = self.resolve_backend(path);
+        if resolved.backend_id != object.key.backend_id {
+            return None;
+        }
+        if resolved.kind == VolumeKind::Local && !self.is_virtual_display_path(&object.display_path)
+        {
+            return local_preview_probe(path, move |path| {
+                let mut bytes = Vec::new();
+                iris_thumb_preview::io::open_media(path)
+                    .ok()?
+                    .take(max_len as u64)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                Some(bytes)
+            })
+            .await;
+        }
+        let source = self.source_object_ref(object, &resolved).ok()?;
+        let handle = resolved
+            .adapter
+            .read(
+                &source,
+                Some(ByteRange {
+                    offset: 0,
+                    length: Some(max_len as u64),
+                }),
+            )
+            .await
+            .ok()?;
+        let mut bytes = Vec::new();
+        handle
+            .stream
+            .take(max_len as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .ok()?;
+        Some(bytes)
+    }
+
+    pub async fn extract_image_metadata(&self, object: &ObjectRef) -> Option<ImageMetadata> {
+        object.ensure_operable().ok()?;
+        let path = Path::new(&object.display_path);
+        let resolved = self.resolve_backend(path);
+        if resolved.backend_id != object.key.backend_id {
+            return None;
+        }
+        if resolved.kind == VolumeKind::Local && !self.is_virtual_display_path(&object.display_path)
+        {
+            return local_preview_probe(path, |path| {
+                Some(iris_thumb_preview::metadata::extract_image_metadata_from_path(path))
+            })
+            .await;
+        }
+        let source = self.source_object_ref(object, &resolved).ok()?;
+        iris_thumb_preview::metadata::extract_image_metadata_from_backend(resolved.adapter, source)
+            .await
+            .ok()
+    }
+
     /// Reads duration from local input or remote ranges without generating a thumbnail.
     pub async fn extract_video_duration(
         &self,
@@ -454,29 +487,21 @@ impl AppRuntime {
             return None;
         }
         if resolved.kind == VolumeKind::Local {
-            let path = path.to_path_buf();
             let token = cancel_token.clone();
-            return run_local_preview_probe_blocking(
-                path.clone(),
-                local_source_may_hydrate,
-                move || {
-                    if token.is_cancelled() {
-                        return None;
-                    }
-                    #[cfg(test)]
-                    if let Some(overrides) = test_local_media_probe_overrides_for(&path) {
-                        overrides
-                            .video_started
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
-                        return overrides.video_result;
-                    }
-                    iris_thumb_preview::video::extract_video_duration(&path, &token)
-                },
-            )
-            .await
-            .ok()
-            .flatten()
-            .flatten();
+            return local_preview_probe(path, move |path| {
+                if token.is_cancelled() {
+                    return None;
+                }
+                #[cfg(test)]
+                if let Some(overrides) = test_local_media_probe_overrides_for(path) {
+                    overrides
+                        .video_started
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return overrides.video_result;
+                }
+                iris_thumb_preview::video::extract_video_duration(path, &token)
+            })
+            .await;
         }
         if !resolved.adapter.capabilities().can_range_read {
             return None;
@@ -517,30 +542,25 @@ impl AppRuntime {
             return None;
         }
         if resolved.kind == VolumeKind::Local {
-            let path = path.to_path_buf();
             let token = cancel_token.clone();
-            let probe = run_local_preview_probe_blocking(
-                path.clone(),
-                local_source_may_hydrate,
-                move || {
-                    if token.is_cancelled() {
-                        None
-                    } else {
-                        #[cfg(test)]
-                        if let Some(overrides) = test_local_media_probe_overrides_for(&path) {
-                            overrides
-                                .pdf_started
-                                .store(true, std::sync::atomic::Ordering::SeqCst);
-                            return overrides.pdf_result;
-                        }
-                        iris_thumb_preview::pdf::pdf_page_count(&path)
+            let probe = local_preview_probe(path, move |path| {
+                if token.is_cancelled() {
+                    None
+                } else {
+                    #[cfg(test)]
+                    if let Some(overrides) = test_local_media_probe_overrides_for(path) {
+                        overrides
+                            .pdf_started
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        return overrides.pdf_result;
                     }
-                },
-            );
+                    iris_thumb_preview::pdf::pdf_page_count(path)
+                }
+            });
             return tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => None,
-                result = probe => result.ok().flatten().flatten(),
+                result = probe => result,
             };
         }
         if cfg!(target_os = "macos") || !resolved.adapter.capabilities().can_range_read {
