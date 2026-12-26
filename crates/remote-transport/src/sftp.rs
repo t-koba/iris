@@ -459,7 +459,7 @@ impl SftpHandle {
     fn full_read(self: Arc<Self>, size: u64) -> iris_core_domain::types::read_handle::ReadHandle {
         // Buffered retains its handle even after exhaustion. Release it and
         // finish CLOSE before EOF so the next OPEN can reuse the quota.
-        let chunks = Arc::clone(&self).transfer_chunks(size);
+        let chunks = Arc::clone(&self).transfer_chunks(size, None);
         let reads = stream::try_unfold((self, chunks), |(handle, mut chunks)| async move {
             if let Some(chunk) = chunks.next().await {
                 return Ok::<_, io::Error>(Some((chunk?, (handle, chunks))));
@@ -478,40 +478,27 @@ impl SftpHandle {
     // Poll ranges together rather than letting a task per packet scramble the
     // request sequence. The session drives queued I/O while the consumer is
     // busy. Dropping the reader drops all outstanding request futures.
-    fn transfer_chunks(
-        self: Arc<Self>,
-        size: u64,
-    ) -> impl stream::Stream<Item = io::Result<Cursor<Vec<u8>>>> + Unpin {
-        let window = transfer_window(self.session.read_size);
-        let offsets = (0..size).step_by(self.session.read_size);
-        stream::iter(offsets.chain([size]))
-            .map(move |offset| {
-                let handle = Arc::clone(&self);
-                async move { handle.transfer_chunk(offset, size).await.map(Cursor::new) }
-            })
-            .buffered(window)
-    }
-
-    // Like transfer_chunks, but no READ is issued for a range whose WRITE
+    // During upload no READ is issued for a range whose WRITE
     // has not been acknowledged yet. `acked` is the contiguous acknowledged
     // prefix of the payload on the writing channel; ranges are supplied in
     // offset order so the consumer verifies while later writes are in flight.
-    fn gated_transfer_chunks(
+    fn transfer_chunks(
         self: Arc<Self>,
         size: u64,
-        acked: tokio::sync::watch::Receiver<u64>,
+        acked: Option<tokio::sync::watch::Receiver<u64>>,
     ) -> impl stream::Stream<Item = io::Result<Cursor<Vec<u8>>>> + Unpin {
         let window = transfer_window(self.session.read_size);
         let offsets = (0..size).step_by(self.session.read_size);
         stream::iter(offsets.chain([size]))
             .map(move |offset| {
                 let handle = Arc::clone(&self);
-                let mut gate = acked.clone();
+                let gate = acked.clone();
                 async move {
-                    let end = (offset + handle.session.read_size as u64).min(size);
-                    if gate.wait_for(|prefix| *prefix >= end).await.is_err() && *gate.borrow() < end
-                    {
-                        return Err(io::Error::other("upload acknowledgement closed"));
+                    if let Some(mut gate) = gate {
+                        let end = (offset + handle.session.read_size as u64).min(size);
+                        if gate.wait_for(|prefix| *prefix >= end).await.is_err() {
+                            return Err(io::Error::other("upload acknowledgement closed"));
+                        }
                     }
                     handle.transfer_chunk(offset, size).await.map(Cursor::new)
                 }

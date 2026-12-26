@@ -33,13 +33,14 @@ type WriteAck<'a> = Pin<Box<dyn Future<Output = (u64, io::Result<()>)> + Send + 
 fn note_ack(
     pending: &mut BTreeMap<u64, u64>,
     prefix: &mut u64,
-    acked: &tokio::sync::watch::Sender<u64>,
-    offset: u64,
-    count: u64,
-    reply: io::Result<()>,
+    acked: Option<&tokio::sync::watch::Sender<u64>>,
+    (offset, reply): (u64, io::Result<()>),
+    length: u64,
+    write_size: usize,
 ) -> io::Result<()> {
     reply?;
-    pending.insert(offset, count);
+    let Some(acked) = acked else { return Ok(()) };
+    pending.insert(offset, (length - offset).min(write_size as u64));
     let mut now = *prefix;
     while let Some(count) = pending.remove(&now) {
         now += count;
@@ -167,154 +168,82 @@ impl SftpClient {
         })
         .await?;
 
-        // With a second channel, verification overlaps the payload: the
-        // gated stream issues READs only for acknowledged ranges, in offset
-        // order, through the handle bound above before the first byte.
-        let (acked_tx, acked_rx) = tokio::sync::watch::channel(0_u64);
-        let mut acked_pending = BTreeMap::new();
-        let mut acked_prefix = 0_u64;
-        // Declared before `verify` so the reader drops after the future
-        // borrowing it; the sequential branch drops both explicitly first.
-        let mut gated_reader = None;
-        let mut verify: Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> =
-            Box::pin(std::future::pending());
-        let mut verifying = false;
-        if let Some(channel) = &verifier {
-            if let Some(observe) = readback.as_mut() {
-                let bound = Arc::clone(channel);
-                gated_reader = Some(StreamReader::new(
-                    bound.gated_transfer_chunks(length, acked_rx),
-                ));
-                let fut =
-                    observe.verify(stage, gated_reader.as_mut().expect("gated reader just set"));
-                verify = Box::pin(fut);
-                verifying = true;
-            }
-        }
-
-        // Bounded parallel requests, all acknowledged before CLOSE. No retry
-        // through the mount once the source has been consumed.
-        let mut writes: stream::FuturesUnordered<WriteAck<'_>> = stream::FuturesUnordered::new();
-        let session = &self.0;
-        let mut data = vec![0; length.min(write_size as u64) as usize];
-        let mut reader = reader;
-        for offset in (0..length).step_by(write_size) {
-            if writes.len() == window {
-                tokio::select! {
-                    biased;
-                    result = writes.next() => {
-                        let (done, reply) = result.expect("full write window");
-                        note_ack(
-                            &mut acked_pending,
-                            &mut acked_prefix,
-                            &acked_tx,
-                            done,
-                            (length - done).min(write_size as u64),
-                            reply,
-                        )?;
-                    }
-                    result = &mut verify, if verifying => {
-                        verifying = false;
-                        result?;
-                    }
-                }
-            }
-            let count = (length - offset).min(write_size as u64) as usize;
-            // A paused source must not hide a rejected WRITE or its timeout.
-            // Keep the same read across replies: read_exact can be partial.
-            {
+        // Poll readback alongside the entire writer, including the final
+        // acknowledgement drain. Neither side needs to own the other's handle.
+        let (progress, gate) = verifier
+            .as_ref()
+            .map(|_| tokio::sync::watch::channel(0_u64))
+            .unzip();
+        let upload = async move {
+            let mut pending = BTreeMap::new();
+            let mut prefix = 0;
+            let mut writes: stream::FuturesUnordered<WriteAck<'_>> =
+                stream::FuturesUnordered::new();
+            let session = &self.0;
+            let mut data = vec![0; length.min(write_size as u64) as usize];
+            let mut reader = reader;
+            for offset in (0..length).step_by(write_size) {
+                let count = (length - offset).min(write_size as u64) as usize;
+                // Keep the same partial read across replies. A paused source
+                // must not hide a rejected WRITE or its timeout. Count replies
+                // behind a gap against the window too, bounding reordering.
                 let read = reader.read_exact(&mut data[..count]);
                 tokio::pin!(read);
                 loop {
                     tokio::select! {
                         biased;
                         Some(result) = writes.next(), if !writes.is_empty() => {
-                            let (done, reply) = result;
-                            note_ack(
-                                &mut acked_pending,
-                                &mut acked_prefix,
-                                &acked_tx,
-                                done,
-                                (length - done).min(write_size as u64),
-                                reply,
-                            )?;
+                            note_ack(&mut pending, &mut prefix, progress.as_ref(), result, length, write_size)?;
                         }
-                        result = &mut verify, if verifying => {
-                            verifying = false;
-                            result?;
-                        }
-                        result = &mut read => { result?; break; }
+                        result = &mut read, if writes.len() + pending.len() < window => { result?; break; }
                     }
                 }
+                let framing = raw.write_nowait(id, offset, &data[..count])?;
+                writes.push(Box::pin(async move {
+                    (
+                        offset,
+                        session
+                            .reply(framing.await)
+                            .map(|_| ())
+                            .map_err(io::Error::from),
+                    )
+                }));
             }
-            // The session frames the borrowed bytes immediately. Only the
-            // acknowledgements remain in flight, not a task per packet.
-            let framing = raw.write_nowait(id, offset, &data[..count])?;
-            // Tag each reply with its offset so the verifier gate can track
-            // the contiguous acknowledged prefix. The session frames the
-            // borrowed bytes immediately; the reply future owns no buffer.
-            writes.push(Box::pin(async move {
-                (
-                    offset,
-                    session
-                        .reply(framing.await)
-                        .map(|_| ())
-                        .map_err(io::Error::from),
-                )
-            }));
-        }
-        while let Some(result) = writes.next().await {
-            let (done, reply) = result;
-            note_ack(
-                &mut acked_pending,
-                &mut acked_prefix,
-                &acked_tx,
-                done,
-                (length - done).min(write_size as u64),
-                reply,
-            )?;
-        }
-        if reader.read(&mut [0]).await? != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "upload source grew",
-            ));
-        }
-        if self.0.reply(raw.fstat(id).await)?.attrs.size != Some(length) {
-            return Err(io::Error::other("SFTP stage length changed"));
-        }
-        if is_move {
-            // Always sync the writing handle; never reopen a path for verification.
-            // With a second channel the readback verified each range as its
-            // WRITE was acknowledged, during the payload; sync overlaps its tail.
-            let sync = async {
+            while let Some(result) = writes.next().await {
+                note_ack(
+                    &mut pending,
+                    &mut prefix,
+                    progress.as_ref(),
+                    result,
+                    length,
+                    write_size,
+                )?;
+            }
+            if reader.read(&mut [0]).await? != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "upload source grew",
+                ));
+            }
+            if self.0.reply(raw.fstat(id).await)?.attrs.size != Some(length) {
+                return Err(io::Error::other("SFTP stage length changed"));
+            }
+            if is_move {
                 self.0.reply(raw.fsync(id).await)?;
-                Ok::<_, io::Error>(())
-            };
-            if verifying {
-                let _ = acked_tx.send(length);
-                tokio::try_join!(sync, verify.as_mut())?;
-                // The gated stream cloned the verifier handle; release it
-                // (verify first: it borrows the reader) so finish_transfer
-                // below sees the sole remaining strong reference.
-                drop(verify);
-                drop(gated_reader);
-            } else if verifier.is_some() {
-                // Verification already finished during the payload.
-                sync.await?;
-                drop(verify);
-                drop(gated_reader);
-            } else {
-                drop(verify);
-                drop(gated_reader);
-                sync.await?;
-                if let Some(observe) = readback.as_mut() {
-                    let bound = verifier.as_ref().unwrap_or(&handle);
-                    let chunks = Arc::clone(bound).transfer_chunks(length);
-                    observe
-                        .verify(stage, &mut StreamReader::new(chunks))
-                        .await?;
-                }
+            }
+            Ok(())
+        };
+        if let (Some(channel), Some(observe)) = (&verifier, readback.as_mut()) {
+            let chunks = Arc::clone(channel).transfer_chunks(length, gate);
+            let mut stream = StreamReader::new(chunks);
+            tokio::try_join!(upload, observe.verify(stage, &mut stream))?;
+        } else {
+            upload.await?;
+            if let Some(observe) = readback.as_mut() {
+                let chunks = Arc::clone(&handle).transfer_chunks(length, None);
+                observe
+                    .verify(stage, &mut StreamReader::new(chunks))
+                    .await?;
             }
         }
         both(handle, verifier, SftpHandle::finish_transfer).await?;
