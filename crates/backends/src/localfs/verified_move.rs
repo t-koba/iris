@@ -187,7 +187,8 @@ impl VerifiedMove {
         readback: Option<Readback>,
     ) -> io::Result<&WriteDestination> {
         let mut stage = target.verification_file()?;
-        let mut original = self.source.reader()?;
+        #[cfg(target_os = "macos")]
+        let original = self.source.reader()?;
         let before = stage.metadata()?;
         if before.len() != self.metadata().len() {
             return Err(io::Error::other("wrong move length"));
@@ -199,30 +200,36 @@ impl VerifiedMove {
             if digest.is_some() {
                 iris_platform_integration::copy::start_writeback(stage)?;
             }
-            let mut hash = digest.map(|_| Hasher::new());
-            let mut bytes = vec![0; 256 * 1024];
-            let mut check = if hash.is_none() {
-                vec![0; bytes.len()]
+            let mut bytes = vec![0; before.len().min(256 * 1024) as usize];
+            // A pinned download already supplied its digest through EOF.
+            // Only direct comparison needs a second Linux source open.
+            let mut comparison = if digest.is_none() {
+                #[cfg(target_os = "linux")]
+                let original = self.source.reader()?;
+                #[cfg(target_os = "macos")]
+                let original = &original;
+                Some((original, vec![0; bytes.len()]))
             } else {
-                Vec::new()
+                None
             };
+            let mut hash = Hasher::new();
             let mut remaining = before.len();
             while remaining != 0 {
                 check_cancel(&self.cancel)?;
                 let n = remaining.min(bytes.len() as u64) as usize;
                 let chunk = &mut bytes[..n];
                 stage.read_exact(chunk)?;
-                if let Some(hash) = hash.as_mut() {
-                    hash.update(chunk);
-                } else {
+                if let Some((original, check)) = &mut comparison {
                     original.read_exact(&mut check[..n])?;
                     if check[..n] != *chunk {
                         return Err(io::Error::other("move verification failed"));
                     }
+                } else {
+                    hash.update(chunk);
                 }
                 remaining -= n as u64;
             }
-            if let (Some(hash), Some(expected)) = (hash, digest) {
+            if let Some(expected) = digest {
                 if &hash.finalize() != expected {
                     return Err(io::Error::other("move verification failed"));
                 }
