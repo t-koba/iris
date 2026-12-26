@@ -6,6 +6,7 @@ pub(crate) mod drive_overwrite;
 pub(crate) mod drive_transfer_move;
 mod fileops_dispatch;
 mod jobs_bridge;
+pub use jobs_bridge::RestoredPendingOperation;
 mod map_tiles;
 mod negative_cache;
 mod path_routing;

@@ -596,6 +596,9 @@ pub(crate) fn restore_replay_entry(state: &mut AppState, replay: Vec<ReplayResto
 /// Cancels a job in the runtime and marks it canceled in the UI state.
 pub fn cancel_job_state(state: &mut AppState, job_id: &JobId) -> Task<Message> {
     dismiss_job_decisions(state, job_id);
+    if state.resuming_job.as_ref() == Some(job_id) {
+        state.resuming_job = None;
+    }
     app_runtime().cancel_job(job_id);
     if let Some(job) = state.jobs.iter_mut().find(|job| job.id == *job_id) {
         job.state = JobState::Canceled;

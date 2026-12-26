@@ -299,8 +299,8 @@ fn retained_retry_in_session_preserves_pending_and_notifies_unavailable() {
 }
 
 #[cfg(not(windows))]
-#[test]
-fn restored_retained_move_needs_new_consent_before_resume_or_retry() {
+#[tokio::test]
+async fn restored_retained_move_needs_new_consent_before_resume_or_retry() {
     use crate::state::{JobDisplayInfo, PendingFileItem};
     use iris_core_domain::types::progress::ProgressInfo;
     use iris_core_domain::types::transfer::JobState;
@@ -346,7 +346,12 @@ fn restored_retained_move_needs_new_consent_before_resume_or_retry() {
         (JobState::Failed, JobMessage::Retry(job_id.clone())),
     ] {
         state.jobs[0].state = initial.clone();
-        let _ = handle(&mut state, message);
+        use iced::futures::StreamExt;
+        let mut stream = iced_runtime::task::into_stream(handle(&mut state, message)).unwrap();
+        let Some(iced_runtime::Action::Output(Message::Job(ready))) = stream.next().await else {
+            panic!("missing resume result")
+        };
+        let _ = handle(&mut state, ready);
         assert!(state.pending_operation.is_none());
         assert_eq!(state.jobs[0].state, initial);
         assert_eq!(

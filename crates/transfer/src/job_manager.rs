@@ -1,7 +1,7 @@
 use crate::method_selector::recommended_workers_for_backend;
 use iris_core_domain::event::{DomainEvent, EventBus};
 use iris_core_domain::types::progress::ProgressInfo;
-use iris_core_domain::types::transfer::{JobId, JobState, TaskState};
+use iris_core_domain::types::transfer::{JobId, JobState};
 use iris_jobstore::repository::PersistedTask;
 use iris_jobstore::writer_task::JobStore;
 use std::collections::HashMap;
@@ -143,13 +143,9 @@ impl JobManager {
     }
 
     /// Restores incomplete jobs after an app restart.
-    pub fn restore_jobs<F>(
+    pub fn restore_jobs(
         &self,
-        mut is_task_reachable: F,
-    ) -> Result<Vec<RestoredJob>, iris_jobstore::repository::JobStoreError>
-    where
-        F: FnMut(&PersistedTask) -> bool,
-    {
+    ) -> Result<Vec<RestoredJob>, iris_jobstore::repository::JobStoreError> {
         let persisted = self.job_store.load_all_incomplete_jobs()?;
         let mut restored = Vec::new();
 
@@ -157,20 +153,11 @@ impl JobManager {
             let id = pj.id.clone();
             let total_files = pj.tasks.len() as u64;
             let backend_types = collect_backend_types(&pj.tasks);
-            // Nothing schedules an interrupted job automatically. Offer Resume only
-            // for remaining work; a completed Move normally has no source left.
-            let restored_state = if pj.tasks.iter().all(|task| {
-                matches!(task.state, TaskState::Completed | TaskState::Skipped)
-                    || is_task_reachable(task)
-            }) {
-                JobState::Paused
-            } else {
-                JobState::UnknownRemoteState
-            };
-
+            // Accounts and mounts can arrive after the journal. Check endpoints
+            // when the user asks to resume, not during startup.
             self.track_job(
                 id.clone(),
-                restored_state.clone(),
+                JobState::Paused,
                 total_files,
                 None,
                 backend_types,
@@ -180,7 +167,7 @@ impl JobManager {
             restored.push(RestoredJob {
                 id,
                 description: pj.description,
-                state: restored_state,
+                state: JobState::Paused,
                 files_total: total_files,
             });
         }

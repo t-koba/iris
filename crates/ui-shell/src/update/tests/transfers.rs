@@ -272,7 +272,8 @@ async fn drain_completion_tasks(task: Task<Message>, state: &mut AppState) {
                 continue;
             };
             match message {
-                Message::Job(crate::messages::JobMessage::Persisted(_))
+                Message::Job(crate::messages::JobMessage::ResumeReady(..))
+                | Message::Job(crate::messages::JobMessage::Persisted(_))
                 | Message::ConflictCheckCompleted(..)
                 | Message::PendingItemCompleted(..)
                 | Message::RecordUndoOp { .. } => tasks.push(update(state, message)),
@@ -1261,18 +1262,6 @@ async fn check_restarted_transfer(is_move: bool) {
         &mut state,
         Message::Job(crate::messages::JobMessage::Resume(job_id.clone())),
     );
-    {
-        let pending = state
-            .pending_operation
-            .as_ref()
-            .expect("restored pending operation");
-        assert_eq!(pending.current_index, 1);
-        assert_eq!(
-            pending.items[0].installed_path.as_deref(),
-            Some(renamed.to_str().unwrap())
-        );
-        assert_eq!(pending.items[1].installed_path, None);
-    }
     drain_completion_tasks(resumed, &mut state).await;
 
     assert!(state.pending_operation.is_none(), "the job completed");

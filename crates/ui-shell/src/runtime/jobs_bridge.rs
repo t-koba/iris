@@ -15,7 +15,7 @@ pub(super) async fn abort_upload(
     }
 }
 
-type RestoredPendingOperation = (Vec<PendingFileItem>, usize, bool, BTreeSet<usize>, bool);
+pub type RestoredPendingOperation = (Vec<PendingFileItem>, usize, bool, BTreeSet<usize>, bool);
 
 use crate::state::MoveRecord;
 
@@ -104,10 +104,7 @@ impl AppRuntime {
         if let Some(error) = self.job_store_error() {
             return Err(error);
         }
-        match self
-            .job_manager
-            .restore_jobs(|task| self.persisted_task_is_reachable(task))
-        {
+        match self.job_manager.restore_jobs() {
             Ok(jobs) => Ok(jobs),
             Err(error) => {
                 let error = error.to_string();
@@ -222,6 +219,9 @@ impl AppRuntime {
             return Ok(None);
         };
 
+        if matches!(job.state, JobState::Completed | JobState::Canceled) || job.tasks.is_empty() {
+            return Ok(None);
+        }
         let mut items = Vec::with_capacity(job.tasks.len());
         let mut current_index = job.tasks.len();
         let mut is_move = false;
@@ -281,15 +281,12 @@ impl AppRuntime {
             if task.state == TaskState::Skipped {
                 skipped.insert(index);
             }
-            if current_index == job.tasks.len()
-                && !matches!(task.state, TaskState::Completed | TaskState::Skipped)
-            {
-                current_index = index;
+            if !matches!(task.state, TaskState::Completed | TaskState::Skipped) {
+                if !self.persisted_task_is_reachable(task) {
+                    return Ok(None);
+                }
+                current_index = current_index.min(index);
             }
-        }
-
-        if current_index == job.tasks.len() {
-            current_index = items.len();
         }
 
         Ok(Some((
@@ -598,47 +595,29 @@ impl AppRuntime {
         backend_types
     }
 
-    pub(super) fn persisted_task_is_reachable(&self, task: &PersistedTask) -> bool {
-        let src_ok = task
-            .src_display_path
-            .as_deref()
-            .map(|path| {
-                if self.is_virtual_display_path(path) {
-                    self.parse_virtual_display_path(path)
-                        .map(|(backend_id, _)| {
-                            self.registry
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .get(&backend_id)
-                                .is_some()
-                        })
-                        .unwrap_or(false)
-                } else {
-                    Path::new(path).exists()
-                }
-            })
-            .unwrap_or(false);
-        let dst_ok = task
-            .dst_display_path
-            .as_deref()
-            .and_then(|path| Path::new(path).parent().map(Path::to_path_buf))
-            .map(|path| {
-                if self.is_virtual_display_path(path.to_string_lossy().as_ref()) {
-                    self.parse_virtual_path(&path)
-                        .map(|(backend_id, _)| {
-                            self.registry
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .get(&backend_id)
-                                .is_some()
-                        })
-                        .unwrap_or(false)
-                } else {
-                    path.exists()
-                }
-            })
-            .unwrap_or(false);
-        src_ok && dst_ok
+    fn endpoint_matches(&self, path: &str, expected: &str) -> bool {
+        let resolved = self.resolve_backend(Path::new(path));
+        if let Some((id, _)) = self.parse_virtual_display_path(path) {
+            // A disconnected virtual root otherwise falls back to local storage.
+            return id.0 == expected && resolved.backend_id == id;
+        }
+        resolved.backend_id.0 == expected
+    }
+
+    fn persisted_task_is_reachable(&self, task: &PersistedTask) -> bool {
+        let (Some(src), Some(dst), Some(from), Some(to)) = (
+            task.src_display_path.as_deref(),
+            task.dst_display_path.as_deref(),
+            task.src_backend.as_deref(),
+            task.dst_backend.as_deref(),
+        ) else {
+            return false;
+        };
+        self.endpoint_matches(src, from)
+            && self.endpoint_matches(dst, to)
+            && (self.is_virtual_display_path(src) || std::fs::symlink_metadata(src).is_ok())
+            && (self.is_virtual_display_path(dst)
+                || Path::new(dst).parent().is_some_and(Path::is_dir))
     }
 }
 
@@ -762,6 +741,37 @@ mod tests {
     }
 
     #[test]
+    fn resume_rechecks_a_cloud_destination_after_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = AppRuntime::initialize_in(temp.path());
+        let job = JobId(1);
+        let id = BackendId("s3:archive".into());
+        let register = || {
+            runtime.register_remote_backend(
+                id.clone(),
+                "archive".into(),
+                StableId(String::new()),
+                VolumeKind::OtherNetwork,
+                Arc::new(LocalFsAdapter::new(temp.path().to_owned(), id.clone())),
+            )
+        };
+        register();
+        let mut item = transfer_item(&temp, "cloud", false);
+        let item_path = runtime.absolute_display_path(&id, "copy.txt");
+        item.destination_path = item_path.clone();
+        runtime
+            .persist_pending_job(&job, "cloud copy", &[item], false, false)
+            .unwrap();
+        let path = Path::new(&item_path);
+        runtime.unregister_mount(&virtual_root_path(&id));
+        assert!(runtime.object_ref_for_drop_path(path).is_err());
+        assert_eq!(runtime.restore_jobs().unwrap()[0].state, JobState::Paused);
+        assert!(runtime.restore_pending_operation(&job).unwrap().is_none());
+        register();
+        assert!(runtime.restore_pending_operation(&job).unwrap().is_some());
+    }
+
+    #[test]
     fn interrupted_copy_resumes_without_requiring_or_undoing_an_unproven_completion() {
         let temp = tempfile::tempdir().unwrap();
         let runtime = AppRuntime::initialize_in(temp.path());
@@ -774,10 +784,11 @@ mod tests {
             .persist_pending_job(&job_id, "interrupted copy", &items, false, false)
             .unwrap();
         std::fs::remove_file(&items[0].source.display_path).unwrap();
-        assert_eq!(
-            runtime.restore_jobs().unwrap()[0].state,
-            JobState::UnknownRemoteState
-        );
+        assert_eq!(runtime.restore_jobs().unwrap()[0].state, JobState::Paused);
+        assert!(runtime
+            .restore_pending_operation(&job_id)
+            .unwrap()
+            .is_none());
         // After completion the missing source is no longer needed for Resume.
         runtime
             .job_store
@@ -809,6 +820,10 @@ mod tests {
         std::fs::write(&source, b"retained payload").unwrap();
         let mut object =
             crate::test_support::local_entry(source.to_str().unwrap(), false).object_ref;
+        #[cfg(windows)]
+        {
+            object.key.backend_id = local_backend_for_path(&source).0;
+        }
         object.local_path_is_lossy = lossy;
         PendingFileItem::new(object, destination.to_str().unwrap().to_owned())
     }

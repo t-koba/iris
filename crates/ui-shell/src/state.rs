@@ -259,6 +259,7 @@ pub struct AppState {
     pub(crate) move_flush_required: bool,
     pub(crate) move_inspection: MoveInspection,
     pub(crate) restoring_jobs: bool,
+    pub(crate) resuming_job: Option<iris_core_domain::types::transfer::JobId>,
     pub jobs: Vec<JobDisplayInfo>,
 
     pub pending_operation: Option<PendingFileOperation>,
@@ -379,6 +380,7 @@ impl Default for AppState {
             move_flush_required: false,
             move_inspection: MoveInspection::Closed,
             restoring_jobs: false,
+            resuming_job: None,
             jobs: Vec::new(),
             pending_operation: None,
             #[cfg(windows)]
@@ -432,6 +434,7 @@ impl AppState {
             return true;
         }
         self.restoring_jobs
+            || self.resuming_job.is_some()
             || self.replay_in_progress
             || self
                 .pending_operation

@@ -131,7 +131,7 @@ fn load_move(state: &mut AppState, after: Option<String>) -> Task<Message> {
     )
 }
 
-/// Runtime the move-record Check/Confirm Tasks run against. Production always
+/// Runtime for job recovery and move-record checks. Production always
 /// resolves the process-global runtime; tests can bind an isolated store with
 /// `crate::runtime::with_test_jobs_runtime` for the synchronous `handle`
 /// dispatch. The runtime is resolved once per dispatch and captured in the
@@ -280,6 +280,13 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
         {
             return operation_busy(state)
         }
+        JobMessage::ResumeReady(job_id, operation) => {
+            if state.resuming_job.as_ref() != Some(&job_id) {
+                return Task::none();
+            }
+            state.resuming_job = None;
+            return apply_restored_job(state, &job_id, operation.map(|op| *op));
+        }
         JobMessage::Resume(job_id) => {
             if state.pending_operation.is_none() {
                 return resume_restored_job(state, &job_id);
@@ -381,6 +388,33 @@ fn set_job_state_if(state: &mut AppState, job_id: &JobId, from: JobState, to: Jo
 
 /// Read before resuming: a retained Move needs a new proposal after restart.
 fn resume_restored_job(state: &mut AppState, job_id: &JobId) -> Task<Message> {
+    if !state
+        .jobs
+        .iter()
+        .any(|job| job.id == *job_id && matches!(job.state, JobState::Paused | JobState::Failed))
+    {
+        return Task::none();
+    }
+    state.resuming_job = Some(job_id.clone());
+    let job = job_id.clone();
+    let runtime = jobs_runtime();
+    Task::future(async move {
+        let id = job.clone();
+        let result =
+            tokio::task::spawn_blocking(move || runtime.restore_pending_operation(&id)).await;
+        let operation = match result {
+            Ok(Ok(Some(operation))) => Some(Box::new(operation)),
+            _ => None,
+        };
+        JobMessage::ResumeReady(job, operation).into()
+    })
+}
+
+fn apply_restored_job(
+    state: &mut AppState,
+    job_id: &JobId,
+    operation: Option<crate::runtime::RestoredPendingOperation>,
+) -> Task<Message> {
     let Some(job) = state
         .jobs
         .iter_mut()
@@ -388,9 +422,7 @@ fn resume_restored_job(state: &mut AppState, job_id: &JobId) -> Task<Message> {
     else {
         return Task::none();
     };
-    let Ok(Some((items, current_index, is_move, skipped, retained_move))) =
-        app_runtime().restore_pending_operation(job_id)
-    else {
+    let Some((items, current_index, is_move, skipped, retained_move)) = operation else {
         state.add_notification(
             NotificationSeverity::Error,
             tr("file-operation-failed-title"),

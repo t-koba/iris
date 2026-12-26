@@ -154,6 +154,7 @@ pub enum JobMessage {
     },
     Pause(JobId),
     Resume(JobId),
+    ResumeReady(JobId, Option<Box<crate::runtime::RestoredPendingOperation>>),
     Cancel(JobId),
     Retry(JobId),
     RuntimeProgress(JobId, ProgressInfo),

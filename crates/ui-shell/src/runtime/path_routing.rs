@@ -410,11 +410,11 @@ impl AppRuntime {
         path: &Path,
         resolved: &ResolvedBackend,
     ) -> Result<String, String> {
-        if self.parse_virtual_path(path).is_some() {
-            return self
-                .parse_virtual_path(path)
-                .map(|(_, relative)| relative)
-                .ok_or_else(|| format!("invalid virtual path: {}", path.display()));
+        if let Some((id, relative)) = self.parse_virtual_path(path) {
+            if id != resolved.backend_id {
+                return Err("Virtual path belongs to a disconnected backend".into());
+            }
+            return Ok(relative);
         }
         path.strip_prefix(&resolved.root_path)
             .map_err(|error| error.to_string())
