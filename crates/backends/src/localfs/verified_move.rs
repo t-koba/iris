@@ -2,7 +2,7 @@
 //! time match as authorization to remove a source. Keep both inodes open.
 use super::move_pin::{expected_file_id, selected_entry};
 use super::stable_id::get_stable_id_from_metadata;
-use super::staged_write::WriteDestination;
+use super::staged_write::{move_permissions, WriteDestination};
 use blake3::{Hash, Hasher};
 use iris_core_domain::types::object::{ObjectRef, StableId};
 use iris_core_domain::types::read_handle::ReadHandle;
@@ -246,7 +246,8 @@ impl VerifiedMove {
         copy_attributes(&original, stage)?;
         use std::os::unix::fs::PermissionsExt;
         // A move must not publish a private source with broader read access.
-        let mode = (before.mode() | 0o111) & self.metadata().mode() & 0o777;
+        let mode = (before.mode() | 0o111)
+            & move_permissions(self.metadata().mode(), self.metadata().gid(), before.gid());
         if mode != before.mode() & 0o7777 {
             stage.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
@@ -254,7 +255,10 @@ impl VerifiedMove {
         // Our attribute updates change ctime. Bind the result before the
         // potentially slow sync, not to whatever is present after it.
         let verified = stage.metadata()?;
-        if verified.mode() & 0o7777 != mode {
+        if verified.mode() & 0o7777 != mode
+            || verified.gid() != before.gid()
+            || verified.uid() != rustix::process::geteuid().as_raw()
+        {
             return Err(io::Error::other("cannot preserve file permissions"));
         }
         check_cancel(&self.cancel)?;

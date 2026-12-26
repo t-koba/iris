@@ -72,7 +72,7 @@ impl Stage {
         &mut self,
         copy: Option<(&mut File, bool)>,
         replacing: bool,
-        move_mode: Option<u32>,
+        move_access: Option<(u32, u32)>,
     ) -> Result<(), BackendError> {
         let private = self.check_access(replacing)?;
         #[cfg(target_os = "macos")]
@@ -99,7 +99,11 @@ impl Stage {
         let file = self.data.insert(file);
         // Directory and file masks can differ. Check the file before any bytes.
         if !private {
-            check_shared_stage(file.metadata().map_err(internal)?.mode(), move_mode)?;
+            let data = file.metadata().map_err(internal)?;
+            if data.uid() != rustix::process::geteuid().as_raw() {
+                return Err(BackendError::Internal(Box::new(StagingError::NotPrivate)));
+            }
+            check_shared_stage(data.mode(), data.gid(), move_access)?;
         }
         let Some((source, _clone)) = copy else {
             return Ok(());
@@ -211,8 +215,15 @@ fn copy_contents(
 
 // A mount may ignore both requested modes. Final Move verification
 // is too late to prevent exposing a private source while staging.
-fn check_shared_stage(mode: u32, move_mode: Option<u32>) -> Result<(), BackendError> {
-    let forbidden = 0o022 | move_mode.map_or(0, |source| !source & 0o044);
+fn check_shared_stage(
+    mode: u32,
+    gid: u32,
+    move_access: Option<(u32, u32)>,
+) -> Result<(), BackendError> {
+    let forbidden = 0o022
+        | move_access.map_or(0, |(mode, source_gid)| {
+            !super::move_permissions(mode, source_gid, gid) & 0o044
+        });
     if mode & forbidden != 0 {
         return Err(BackendError::Internal(Box::new(StagingError::NotPrivate)));
     }
@@ -221,8 +232,10 @@ fn check_shared_stage(mode: u32, move_mode: Option<u32>) -> Result<(), BackendEr
 
 #[test]
 fn synthetic_mount_modes_must_not_expose_move_data() {
-    assert!(check_shared_stage(0o644, Some(0o600)).is_err());
-    assert!(check_shared_stage(0o644, Some(0o640)).is_err());
-    assert!(check_shared_stage(0o640, Some(0o640)).is_ok());
-    assert!(check_shared_stage(0o664, None).is_err());
+    assert!(check_shared_stage(0o644, 1, Some((0o600, 1))).is_err());
+    assert!(check_shared_stage(0o640, 2, Some((0o640, 1))).is_err());
+    assert!(check_shared_stage(0o604, 2, Some((0o604, 1))).is_err());
+    assert!(check_shared_stage(0o640, 1, Some((0o640, 1))).is_ok());
+    assert!(check_shared_stage(0o644, 2, Some((0o644, 1))).is_ok());
+    assert!(check_shared_stage(0o664, 1, None).is_err());
 }

@@ -1,5 +1,6 @@
 #[cfg(unix)]
 mod unix;
+
 use crate::common::rename_no_replace;
 use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
@@ -9,6 +10,18 @@ use std::fs::File;
 use std::io::{self, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+// A change of group moves users between the group and other classes.
+// Only permissions common to both are safe for either class then.
+#[cfg(unix)]
+pub(super) fn move_permissions(mode: u32, source_gid: u32, target_gid: u32) -> u32 {
+    if source_gid == target_gid {
+        mode & 0o777
+    } else {
+        let common = mode & (mode >> 3) & 0o7;
+        (mode & 0o700) | (common << 3) | common
+    }
+}
 
 /// Staged writes own an exclusively created sibling directory and commit only after the stream completes.
 /// Streamed regular-file overwrites stage; links are never opened through to their targets.
@@ -53,7 +66,7 @@ impl WriteDestination {
         dst: &Path,
         resolution: &ConflictResolution,
         copy: Option<(&mut File, bool)>,
-        move_mode: Option<u32>,
+        move_access: Option<(u32, u32)>,
     ) -> Result<Self, BackendError> {
         let identity = if matches!(resolution, ConflictResolution::Overwrite) {
             match std::fs::symlink_metadata(dst) {
@@ -72,11 +85,11 @@ impl WriteDestination {
             let mut target = target;
             target
                 .stage
-                .initialize(copy, target.overwrite_identity.is_some(), move_mode)?;
+                .initialize(copy, target.overwrite_identity.is_some(), move_access)?;
             target
         };
         #[cfg(windows)]
-        let _ = move_mode;
+        let _ = move_access;
         #[cfg(windows)]
         if let Some((source, _)) = copy {
             let mut file = target.writer()?;
