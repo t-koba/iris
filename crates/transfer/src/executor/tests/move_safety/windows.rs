@@ -487,15 +487,27 @@ async fn retained_proposal_competing_destination_keeps_source() {
 async fn retained_proposal_success_restores_after_restart() {
     let (source_root, dest_root, source, unpinned, held, store, payload) =
         proposal_parts(None).await;
-    // CI supplies a disposable mapped SMB drive. Keep the same lifecycle
-    // assertions (including restart recovery) as a local destination.
-    let (dest_root, held) = if let Some(root) = std::env::var_os("IRIS_TEST_SHARE_DRIVE") {
+    // Exercise Connect against the disposable SMB share before the transfer.
+    let share = std::env::var("IRIS_TEST_SHARE_NAME")
+        .ok()
+        .map(|share_path| {
+            use iris_platform_integration::mount::{
+                mount_network_share, NetworkMountProtocol, NetworkMountRequest, VolumeKind,
+            };
+            let drive = mount_network_share(&NetworkMountRequest {
+                protocol: NetworkMountProtocol::Smb,
+                server: "localhost".into(),
+                share_path,
+                username: None,
+            })
+            .unwrap();
+            assert_eq!(drive.kind, VolumeKind::OtherNetwork);
+            assert!(drive.ejectable);
+            assert!(drive.mount_path.join("fixture").is_file());
+            drive.mount_path
+        });
+    let (dest_root, held) = if let Some(root) = share.clone() {
         drop(held);
-        let root = std::path::PathBuf::from(root);
-        let drives = iris_platform_integration::mount::list_mounted_volumes().unwrap();
-        assert!(drives.iter().any(|drive| drive.mount_path == root
-            && drive.kind == iris_platform_integration::mount::VolumeKind::OtherNetwork
-            && drive.ejectable));
         let dir = tempfile::tempdir_in(&root).unwrap();
         fs::create_dir(dir.path().join("parent")).await.unwrap();
         let relative = dir
@@ -560,7 +572,6 @@ async fn retained_proposal_success_restores_after_restart() {
     let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
     let result = proposal.confirm(&control, &tx).await.unwrap();
     assert!(result.removed_pinned_source);
-    let share = std::env::var_os("IRIS_TEST_SHARE_DRIVE");
     assert_eq!(
         uploads.load(std::sync::atomic::Ordering::SeqCst),
         if share.is_some() { 2 } else { 1 }
@@ -574,7 +585,6 @@ async fn retained_proposal_success_restores_after_restart() {
     );
     if let Some(root) = share {
         use iris_backends::localfs::move_pin::windows::ShareSource;
-        let root = std::path::PathBuf::from(root);
         let parent = dest_root.path().join("parent");
         let id = BackendId("local-pin-dst".into());
         let mut selected = localfs_pinned_entry(

@@ -805,13 +805,14 @@ jobs:
           try {
             New-SmbShare -Name $name -Path $dir.FullName -FullAccess $account -Temporary -ErrorAction Stop | Out-Null
             try {
-              New-SmbMapping -LocalPath 'Q:' -RemotePath "\\localhost\$name" -Persistent $false -ErrorAction Stop | Out-Null
-              try {
-                $env:IRIS_TEST_SHARE_DRIVE = 'Q:\'
-                cargo test -p iris-transfer --lib --locked retained_proposal_success_restores_after_restart -- --show-output | Tee-Object -Variable results
-                if ($LASTEXITCODE -or !($results -match '^test .*::retained_proposal_success_restores_after_restart \.\.\. ok')) { throw 'Mapped upload and restore failed' }
-              } finally { Remove-SmbMapping -LocalPath 'Q:' -Force }
-            } finally { Remove-SmbShare -Name $name -Force }
+              New-Item -ItemType File -Path (Join-Path $dir.FullName 'fixture') | Out-Null
+              $env:IRIS_TEST_SHARE_NAME = $name
+              cargo test -p iris-transfer --lib --locked retained_proposal_success_restores_after_restart -- --show-output | Tee-Object -Variable results
+              if ($LASTEXITCODE -or !($results -match '^test .*::retained_proposal_success_restores_after_restart \.\.\. ok')) { throw 'Mapped upload and restore failed' }
+            } finally {
+              try { Remove-SmbMapping -RemotePath "\\localhost\$name" -Force -ErrorAction Stop }
+              finally { Remove-SmbShare -Name $name -Force }
+            }
           } finally { Remove-Item $dir.FullName -Recurse -Force }
 
       - name: UI shell integration smoke

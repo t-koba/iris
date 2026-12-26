@@ -303,9 +303,18 @@ pub fn mount_network_share(request: &NetworkMountRequest) -> Result<MountedVolum
     }
 
     #[cfg(target_os = "windows")]
-    {
-        mount_network_share_windows(request)?;
-    }
+    let drive = {
+        // Let the mount command claim this letter or fail if another caller won it.
+        let drive = ('A'..='Z')
+            .rev()
+            .map(|letter| format!("{letter}:"))
+            .find(|name| !mounted.iter().any(|volume| volume.name == *name))
+            .ok_or_else(|| PlatformError::Mount {
+                message: "no free drive letter".into(),
+            })?;
+        mount_network_share_windows(request, &drive)?;
+        drive
+    };
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -320,10 +329,9 @@ pub fn mount_network_share(request: &NetworkMountRequest) -> Result<MountedVolum
         std::thread::sleep(Duration::from_millis(500));
         let volumes = list_mounted_volumes()?;
         #[cfg(windows)]
-        let found = volumes.into_iter().find(|v| {
-            v.kind == VolumeKind::OtherNetwork
-                && !mounted.iter().any(|old| old.mount_path == v.mount_path)
-        });
+        let found = volumes
+            .into_iter()
+            .find(|v| v.kind == VolumeKind::OtherNetwork && v.name == drive);
         #[cfg(not(windows))]
         let found = find_existing_network_mount(&volumes, request);
         if let Some(volume) = found {
@@ -1011,7 +1019,10 @@ fn list_mounted_volumes_windows() -> Result<Vec<MountedVolume>, PlatformError> {
 }
 
 #[cfg(target_os = "windows")]
-fn mount_network_share_windows(request: &NetworkMountRequest) -> Result<(), PlatformError> {
+fn mount_network_share_windows(
+    request: &NetworkMountRequest,
+    drive: &str,
+) -> Result<(), PlatformError> {
     match request.protocol {
         NetworkMountProtocol::Smb => {
             let target = format!(
@@ -1020,15 +1031,19 @@ fn mount_network_share_windows(request: &NetworkMountRequest) -> Result<(), Plat
                 request.share_path.trim_start_matches('/')
             );
             run_command(
-                Command::new("net").args(["use", "*", &target, "/persistent:no"]),
+                Command::new("net").args(["use", drive, &target, "/persistent:no"]),
                 "net use",
                 NETWORK_COMMAND_TIMEOUT,
             )
         }
         NetworkMountProtocol::Nfs => {
-            let target = format!("{}:{}", request.server, request.share_path);
+            let target = format!(
+                "{}:/{}",
+                request.server,
+                request.share_path.trim_start_matches('/')
+            );
             run_command(
-                Command::new("mount").args(["-o", "anon", &target, "*"]),
+                Command::new("mount").args(["-o", "anon", &target, drive]),
                 "mount",
                 NETWORK_COMMAND_TIMEOUT,
             )
