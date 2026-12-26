@@ -48,7 +48,7 @@ pub(crate) async fn write_range_to_file(
         .await
         .map_err(internal)?;
 
-    copy_to_stage(file, reader.take(expected_len), Some(expected_len)).await
+    copy_to_stage(file, reader.take(expected_len), Some(expected_len), false).await
 }
 
 /// Whole streams must reach EOF at the declared size. Probe one byte past
@@ -57,22 +57,39 @@ pub(crate) async fn write_stream_to_open_file(
     file: std::fs::File,
     reader: Pin<Box<dyn AsyncRead + Send>>,
     length: Option<u64>,
+    local_move: bool,
 ) -> Result<(), BackendError> {
     let limit = length.unwrap_or(u64::MAX).saturating_add(1);
-    copy_to_stage(fs::File::from_std(file), reader.take(limit), length).await
+    copy_to_stage(
+        fs::File::from_std(file),
+        reader.take(limit),
+        length,
+        local_move,
+    )
+    .await
 }
 
 async fn copy_to_stage(
     file: fs::File,
     reader: impl AsyncRead + Unpin,
     length: Option<u64>,
+    local_move: bool,
 ) -> Result<(), BackendError> {
     let capacity = iris_core_domain::types::read_handle::file_buffer_capacity(length);
     let mut reader = BufReader::with_capacity(capacity, reader);
     let mut writer = BufWriter::with_capacity(capacity, file);
-    let copied = tokio::io::copy_buf(&mut reader, &mut writer)
+    let copied = if local_move {
+        iris_platform_integration::copy::copy_to_move_stage(
+            &mut reader,
+            &mut writer,
+            capacity,
+            |_| {},
+        )
         .await
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+    } else {
+        tokio::io::copy_buf(&mut reader, &mut writer).await
+    }
+    .map_err(|e| BackendError::Internal(Box::new(e)))?;
     if let Some(expected) = length {
         if copied != expected {
             let kind = if copied < expected {

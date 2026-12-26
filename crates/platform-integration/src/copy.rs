@@ -1,16 +1,70 @@
 use crate::file_times::preserve_modified_time_of;
 use std::{io, path::Path};
 
-/// Ask Linux to start writing dirty pages while we read back the stage.
-/// Submitting writes can block. Success does not imply durable storage;
-/// the caller still needs the final sync_all.
+/// Stream a whole file from offset zero. On Linux, submit each completed
+/// buffer for writeback while filling the next. This is not a durability
+/// barrier: the caller still verifies the stage and syncs before publication.
+pub async fn copy_to_move_stage(
+    input: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    output: &mut tokio::io::BufWriter<tokio::fs::File>,
+    batch_bytes: usize,
+    mut observe: impl FnMut(&[u8]),
+) -> io::Result<u64> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    #[cfg(target_os = "linux")]
+    let mut submitted = 0;
+    #[cfg(target_os = "linux")]
+    let mut pending: Option<tokio::task::JoinHandle<io::Result<()>>> = None;
+    #[cfg(not(target_os = "linux"))]
+    let _ = batch_bytes;
+    let mut copied = 0;
+    loop {
+        let chunk = input.fill_buf().await?;
+        let len = chunk.len();
+        if len == 0 {
+            break;
+        }
+        observe(chunk);
+        output.write_all(chunk).await?;
+        input.consume(len);
+        copied += len as u64;
+        #[cfg(target_os = "linux")]
+        if copied - submitted > batch_bytes as u64 {
+            use std::os::fd::AsFd;
+            output.flush().await?;
+            if let Some(task) = pending.take() {
+                task.await??;
+            }
+            let fd = output.get_ref().as_fd().try_clone_to_owned()?;
+            pending = Some(tokio::task::spawn_blocking(move || {
+                start_writeback(fd, submitted, copied)
+            }));
+            submitted = copied;
+        }
+    }
+    output.flush().await?;
+    #[cfg(target_os = "linux")]
+    if let Some(task) = pending {
+        task.await??;
+    }
+    Ok(copied)
+}
+
 #[cfg(target_os = "linux")]
-pub fn start_writeback(file: &impl std::os::fd::AsFd) -> io::Result<()> {
+fn start_writeback(file: std::os::fd::OwnedFd, start: u64, end: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    // SAFETY: the borrowed descriptor stays live for the call. Zero offset
-    // and length select the entire file without moving its cursor.
-    let fd = file.as_fd().as_raw_fd();
-    if unsafe { libc::sync_file_range(fd, 0, 0, libc::SYNC_FILE_RANGE_WRITE) } == 0 {
+    // SAFETY: the owned descriptor stays live, and both offsets are bounded
+    // by the bytes already written to the regular file. No cursor movement.
+    let fd = file.as_raw_fd();
+    if unsafe {
+        libc::sync_file_range(
+            fd,
+            start as _,
+            (end - start) as _,
+            libc::SYNC_FILE_RANGE_WRITE,
+        )
+    } == 0
+    {
         return Ok(());
     }
     let error = io::Error::last_os_error();

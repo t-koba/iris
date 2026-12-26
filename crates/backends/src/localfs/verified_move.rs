@@ -208,10 +208,6 @@ impl VerifiedMove {
         if !readback.is_some_and(|comparison| comparison.matches(&before)) {
             stage.rewind()?;
             let digest = self.downloaded.get();
-            #[cfg(target_os = "linux")]
-            if digest.is_some() {
-                iris_platform_integration::copy::start_writeback(stage)?;
-            }
             let mut bytes = vec![0; before.len().min(256 * 1024) as usize];
             // A pinned download already supplied its digest through EOF.
             // Only direct comparison needs a second Linux source open.

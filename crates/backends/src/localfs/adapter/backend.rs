@@ -267,12 +267,23 @@ impl BackendAdapter for LocalFsAdapter {
                 {
                     Some(length)
                 } else {
-                    write_stream_to_open_file(stage.into_std().await, reader, content_length)
-                        .await?;
+                    write_stream_to_open_file(
+                        stage.into_std().await,
+                        reader,
+                        content_length,
+                        false,
+                    )
+                    .await?;
                     None
                 }
             } else {
-                write_stream_to_open_file(file, reader, content_length).await?;
+                write_stream_to_open_file(
+                    file,
+                    reader,
+                    content_length,
+                    move_access.is_some() && !self.network_mount,
+                )
+                .await?;
                 None
             })
         }

@@ -27,7 +27,7 @@ ALLOWED_FILES = frozenset(
         "crates/backends/src/localfs/stable_id.rs",
         "crates/backends/src/localfs/move_pin/windows.rs",
         "crates/backends/src/localfs/windows_handle_tests.rs",
-        # Linux sync_file_range: borrowed descriptor and scalar arguments only;
+        # Linux sync_file_range: owned descriptor and scalar arguments only;
         # initiates writeback, never replaces the mandatory final sync.
         "crates/platform-integration/src/copy.rs",
         # Native enumeration: Windows GetLogicalDrives (no pointers) and

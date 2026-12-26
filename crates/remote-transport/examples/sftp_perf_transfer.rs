@@ -9,7 +9,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, BufWriter, ReadBuf};
+use tokio::io::{AsyncRead, BufReader, BufWriter, ReadBuf};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -161,31 +161,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut input = BufReader::with_capacity(capacity, handle.stream);
             let mut output = BufWriter::with_capacity(capacity, file);
             let mut observed = moving.then(Hasher::new);
-            let mut copied = 0;
-            loop {
-                let chunk = input.fill_buf().await?;
-                if chunk.is_empty() {
-                    break;
-                }
-                if let Some(hash) = &mut observed {
-                    hash.update(chunk);
-                }
-                output.write_all(chunk).await?;
-                let len = chunk.len();
-                copied += len as u64;
-                input.consume(len);
-            }
-            output.flush().await?;
+            let copied = if let Some(hash) = &mut observed {
+                iris_platform_integration::copy::copy_to_move_stage(
+                    &mut input,
+                    &mut output,
+                    capacity,
+                    |chunk| {
+                        hash.update(chunk);
+                    },
+                )
+                .await?
+            } else {
+                tokio::io::copy_buf(&mut input, &mut output).await?
+            };
             if copied != metadata.len() {
                 return Err("incomplete download".into());
             }
             if let Some(hash) = observed {
-                #[cfg(target_os = "linux")]
-                {
-                    let start = Instant::now();
-                    iris_platform_integration::copy::start_writeback(output.get_ref())?;
-                    phases.writeback += start.elapsed();
-                }
                 let start = Instant::now();
                 check_download(hash, destination, copied)?;
                 phases.verify += start.elapsed();
@@ -215,7 +207,6 @@ struct Phases {
     bind: Duration,
     payload: Duration,
     readback: Duration,
-    writeback: Duration,
     verify: Duration,
     sync: Duration,
 }
@@ -316,14 +307,13 @@ fn report(direction: &str, bytes: u64, started: Instant, phases: Phases) {
         .unwrap_or_default()
         .as_millis();
     println!(
-        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} bind_ms={} upload_payload_ms={} readback_close_ms={} writeback_ms={} verify_ms={} sync_ms={} end_ms={end_ms}",
+        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} bind_ms={} upload_payload_ms={} readback_close_ms={} verify_ms={} sync_ms={} end_ms={end_ms}",
         elapsed.as_millis(),
         bytes as f64 / 1048576.0 / elapsed.as_secs_f64(),
         phases.login.as_millis(),
         phases.bind.as_millis(),
         phases.payload.as_millis(),
         phases.readback.as_millis(),
-        phases.writeback.as_millis(),
         phases.verify.as_millis(),
         phases.sync.as_millis()
     );
