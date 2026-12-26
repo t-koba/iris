@@ -3,6 +3,7 @@ use std::io::{self, Cursor};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use futures_util::{stream, StreamExt};
@@ -52,7 +53,8 @@ fn validate_sftp_path(path: &str) -> Result<(), SftpError> {
 
 struct SftpSession {
     raw: RawSftpSession,
-    retired: CancellationToken,
+    closed: CancellationToken,
+    timed_out: AtomicBool,
     limits: Limits,
     fsync: bool,
     read_size: usize,
@@ -66,7 +68,7 @@ impl SftpSession {
     // an uncertain operation. A file-specific STATUS is still a reply.
     fn reply<T>(&self, result: Result<T, SftpError>) -> Result<T, SftpError> {
         if matches!(result, Err(SftpError::Timeout)) {
-            self.retired.cancel();
+            self.timed_out.store(true, Ordering::Relaxed);
         }
         result
     }
@@ -90,7 +92,14 @@ fn payload_size(packet: Option<u64>, payload: Option<u64>, header: u64) -> Optio
 impl SftpClient {
     /// No longer accepting new handles. Existing reads may still finish.
     pub fn is_retired(&self) -> bool {
-        self.0.retired.is_cancelled() || self.0.ssh.as_ref().is_some_and(SshHandle::is_closed)
+        self.has_timed_out()
+            || self.0.closed.is_cancelled()
+            || self.0.ssh.as_ref().is_some_and(SshHandle::is_closed)
+    }
+
+    /// A request went unanswered, as distinct from an idle disconnect.
+    pub fn has_timed_out(&self) -> bool {
+        self.0.timed_out.load(Ordering::Relaxed)
     }
 
     /// Authenticate and open one SFTP subsystem, using the same known_hosts check as transfers.
@@ -131,8 +140,8 @@ impl SftpClient {
         // The peer can end just the SFTP subsystem. The raw session owns
         // both halves of the channel but exposes no liveness query. Signal
         // on EOF or when its workers release the stream after an error.
-        let retired = CancellationToken::new();
-        let mut guard = Some(retired.clone().drop_guard());
+        let closed = CancellationToken::new();
+        let mut guard = Some(closed.clone().drop_guard());
         let stream = InspectReader::new(stream, move |bytes| {
             if bytes.is_empty() {
                 guard.take();
@@ -159,7 +168,8 @@ impl SftpClient {
         raw.set_timeout(KEEPALIVE_SECS);
         Ok(Self(Arc::new(SftpSession {
             raw,
-            retired,
+            closed,
+            timed_out: AtomicBool::new(false),
             limits,
             fsync: supports_v1(russh_sftp::extensions::FSYNC),
             read_size,

@@ -226,21 +226,20 @@ impl AppRuntime {
                 return None;
             }
             let sessions = &mut jobs.entry(job.0).or_default().mapped_sessions;
-            match sessions.get(&mapping.id) {
-                Some(session)
-                    if session.options == options
-                        && !session
-                            .setup
-                            .get()
-                            .and_then(Option::as_ref)
-                            .is_some_and(SftpClient::is_retired) =>
-                {
-                    session.clone()
-                }
+            let previous = sessions.get(&mapping.id).filter(|s| s.options == options);
+            let client = previous
+                .and_then(|s| s.setup.get())
+                .and_then(Option::as_ref);
+            match previous {
+                Some(session) if !client.is_some_and(SftpClient::is_retired) => session.clone(),
                 _ => {
+                    // Reconnect after idle disconnects. A server that accepts login
+                    // but stalls on requests would cost a deadline for every file:
+                    // remember that failure just like a failed login for this job.
+                    let failed = client.is_some_and(SftpClient::has_timed_out);
                     let session = Arc::new(MappedSession {
                         options,
-                        setup: Default::default(),
+                        setup: tokio::sync::OnceCell::new_with(failed.then_some(None)),
                     });
                     sessions.insert(mapping.id.clone(), session.clone());
                     session

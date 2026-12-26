@@ -404,6 +404,7 @@ async fn unanswered_requests_retire_an_otherwise_live_session() {
         };
         assert!(matches!(result, Err(SftpError::Timeout)));
         assert!(client.is_retired());
+        assert!(client.has_timed_out());
         assert!(matches!(client.lstat("/next").await, Err(SftpError::IO(_))));
         assert!(matches!(
             client.open_read("/file", 0, None).await,
@@ -424,6 +425,7 @@ async fn subsystem_eof_retires_a_reusable_session() {
     })
     .await
     .unwrap();
+    assert!(!client.has_timed_out());
 }
 
 #[test]
