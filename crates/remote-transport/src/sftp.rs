@@ -151,15 +151,9 @@ impl SftpClient {
         if !matches_mount(&opened.attrs) {
             return None;
         }
-        // Keep a channel window in flight without spawning detached readers.
-        // Each range owns its short replies; buffered emits in offset order.
-        let offsets = (0..size).step_by(connection::SSH_MAX_PACKET_BYTES);
-        let chunks = stream::iter(offsets.chain([size]))
-            .map(move |offset| {
-                let handle = Arc::clone(&handle);
-                async move { handle.transfer_chunk(offset, size).await.map(Cursor::new) }
-            })
-            .buffered(TRANSFER_WINDOW);
+        let chunks = handle
+            .transfer_chunks(size)
+            .map(|chunk| chunk.map(Cursor::new));
         Some(iris_core_domain::types::read_handle::ReadHandle {
             stream: Box::pin(StreamReader::new(chunks)),
             content_length: Some(size),
@@ -359,6 +353,27 @@ impl SftpHandle {
             }
             Err(error) => Err(error),
         }
+    }
+
+    // Schedule independently of the local consumer, but bound both running
+    // and completed requests. Dropping the stream aborts queued work. Each
+    // task holds the handle until it can no longer send a request on it.
+    fn transfer_chunks(
+        self: Arc<Self>,
+        size: u64,
+    ) -> impl futures_util::Stream<Item = io::Result<Vec<u8>>> {
+        let offsets = (0..size).step_by(connection::SSH_MAX_PACKET_BYTES);
+        stream::iter(offsets.chain([size]))
+            .map(move |offset| {
+                let handle = Arc::clone(&self);
+                tokio_util::task::AbortOnDropHandle::new(
+                    self.session
+                        .runtime
+                        .spawn(async move { handle.transfer_chunk(offset, size).await }),
+                )
+            })
+            .buffered(TRANSFER_WINDOW)
+            .map(|result| result.map_err(io::Error::other)?)
     }
 
     async fn transfer_chunk(&self, offset: u64, size: u64) -> io::Result<Vec<u8>> {

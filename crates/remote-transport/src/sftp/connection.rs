@@ -311,6 +311,22 @@ pub(super) fn ssh_client_config() -> client::Config {
     config.nodelay = true;
     config.window_size = 2 * 1024 * 1024;
     config.maximum_packet_size = SSH_MAX_PACKET_BYTES as u32;
+    // Keep the library's supported set and fallback order. On CPUs with
+    // AES-GCM acceleration, negotiate it first for bulk transfers.
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    let accelerated =
+        std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("pclmulqdq");
+    #[cfg(target_arch = "aarch64")]
+    let accelerated = std::arch::is_aarch64_feature_detected!("aes");
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    let accelerated = false;
+    if accelerated {
+        config
+            .preferred
+            .cipher
+            .to_mut()
+            .sort_by_key(|cipher| *cipher != russh::cipher::AES_256_GCM);
+    }
     // Keep 0.66's fixed-group compatibility for older NAS, but only after
     // russh's current fast defaults so ordinary servers do not select them.
     let mut kex = config.preferred.kex.to_vec();
