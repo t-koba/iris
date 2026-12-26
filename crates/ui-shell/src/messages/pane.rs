@@ -110,11 +110,6 @@ pub enum PaneMessage {
         matched: usize,
         done: bool,
     },
-    RecursiveFilterProgress {
-        run_id: u64,
-        scanned: usize,
-        matched: usize,
-    },
     /// GPS points within the recursive filter scope.
     RecursiveFilterGpsPoints {
         run_id: u64,

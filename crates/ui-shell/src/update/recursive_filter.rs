@@ -134,30 +134,15 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                 let events = filter_segment_incremental(&segment, model, 128, || {
                     filter_token.is_cancelled()
                 });
-                let mut scanned = 0;
-                let mut matched = 0;
                 let mut pending = ProjectionBatch::default();
                 let mut first_batch_sent = false;
                 for event in events {
                     if cancellation_token.is_cancelled() {
                         return;
                     }
-                    if pending.is_due()
-                        && !send_recursive_batch(
-                            &mut output,
-                            pane_idx,
-                            run_id,
-                            pending.take(),
-                            scanned,
-                            matched,
-                            false,
-                        )
-                        .await
-                    {
-                        return;
-                    }
-                    match event {
-                        FilterEvent::Started { .. } => {}
+                    // Each group of hits is followed by its cumulative counts.
+                    let (stats, done) = match event {
+                        FilterEvent::Started { .. } => continue,
                         FilterEvent::Hits(hits) => {
                             let mut items = Vec::with_capacity(hits.len());
                             for hit in hits {
@@ -187,113 +172,31 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                                 return;
                             }
                             pending.extend(entries);
-                            if !first_batch_sent && !pending.is_empty() {
-                                first_batch_sent = true;
-                                if !send_recursive_batch(
-                                    &mut output,
-                                    pane_idx,
-                                    run_id,
-                                    pending.take(),
-                                    scanned,
-                                    matched,
-                                    false,
-                                )
-                                .await
-                                {
-                                    return;
-                                }
-                            } else if pending.is_due()
-                                && !send_recursive_batch(
-                                    &mut output,
-                                    pane_idx,
-                                    run_id,
-                                    pending.take(),
-                                    scanned,
-                                    matched,
-                                    false,
-                                )
-                                .await
-                            {
-                                return;
-                            }
+                            continue;
                         }
-                        FilterEvent::Progress(stats) => {
-                            scanned = stats.scanned;
-                            matched = stats.matched;
-                            if pending.is_due()
-                                && !send_recursive_batch(
-                                    &mut output,
-                                    pane_idx,
-                                    run_id,
-                                    pending.take(),
-                                    scanned,
-                                    matched,
-                                    false,
-                                )
-                                .await
-                            {
-                                return;
-                            }
-                            if output
-                                .send(Message::Pane(
-                                    pane_idx,
-                                    PaneMessage::RecursiveFilterProgress {
-                                        run_id,
-                                        scanned,
-                                        matched,
-                                    },
-                                ))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                        FilterEvent::Finished(stats) | FilterEvent::Cancelled(stats) => {
-                            scanned = stats.scanned;
-                            matched = stats.matched;
-                        }
+                        FilterEvent::Progress(stats) => (stats, false),
+                        FilterEvent::Finished(stats) => (stats, true),
+                        FilterEvent::Cancelled(_) => return,
+                    };
+                    if !done && (pending.is_empty() || (first_batch_sent && !pending.is_due())) {
+                        continue;
                     }
+                    let batch = PaneMessage::RecursiveFilterBatch {
+                        run_id,
+                        entries: pending.take(),
+                        scanned: stats.scanned,
+                        matched: stats.matched,
+                        done,
+                    };
+                    if output.send(Message::Pane(pane_idx, batch)).await.is_err() {
+                        return;
+                    }
+                    first_batch_sent = true;
                 }
-
-                let _ = send_recursive_batch(
-                    &mut output,
-                    pane_idx,
-                    run_id,
-                    pending.take(),
-                    scanned,
-                    matched,
-                    true,
-                )
-                .await;
             },
         ),
         |message| message,
     )
-}
-
-async fn send_recursive_batch(
-    output: &mut iced::futures::channel::mpsc::Sender<Message>,
-    pane_idx: usize,
-    run_id: u64,
-    entries: Vec<ListEntry>,
-    scanned: usize,
-    matched: usize,
-    done: bool,
-) -> bool {
-    output
-        .send(Message::Pane(
-            pane_idx,
-            PaneMessage::RecursiveFilterBatch {
-                run_id,
-                entries,
-                scanned,
-                matched,
-                done,
-            },
-        ))
-        .await
-        .is_ok()
 }
 
 fn reconcile_records_with_index_cache(cache_path: &Path, records: Vec<SegmentRecord>) -> Segment {

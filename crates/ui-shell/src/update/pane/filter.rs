@@ -269,19 +269,6 @@ pub(super) fn handle(state: &mut AppState, pane_idx: usize, msg: PaneMessage) ->
             generate_thumbnails(state)
         }
 
-        PaneMessage::RecursiveFilterProgress {
-            run_id,
-            scanned,
-            matched,
-        } => {
-            if state.pane(pane_idx).filter_run_id == run_id {
-                let pane = state.pane_mut(pane_idx);
-                pane.filter_recursive_scanned = scanned;
-                pane.filter_recursive_matched = matched;
-            }
-            Task::none()
-        }
-
         _ => {
             debug_assert!(false, "message routed to the wrong pane handler");
             Task::none()

@@ -384,8 +384,7 @@ pub fn handle_pane_message(
         | PaneMessage::RecursiveFilterFailed { .. }
         | PaneMessage::CancelRecursiveFilter
         | PaneMessage::ClearGpsBounds
-        | PaneMessage::RecursiveFilterBatch { .. }
-        | PaneMessage::RecursiveFilterProgress { .. }) => {
+        | PaneMessage::RecursiveFilterBatch { .. }) => {
             return filter::handle(state, pane_idx, m);
         }
 
