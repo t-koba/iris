@@ -132,13 +132,20 @@ impl SftpClient {
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_secs();
-        if !attrs.file_type().is_file()
-            || attrs.size != Some(size)
-            || u64::from(attrs.mtime?) != seconds
-        {
+        let matches_mount = |attrs: &FileAttributes| {
+            attrs.file_type().is_file()
+                && attrs.size == Some(size)
+                && attrs.mtime.map(u64::from) == Some(seconds)
+        };
+        if !matches_mount(&attrs) {
             return None;
         }
         let handle = Arc::new(self.open_handle(path, Some(OpenFlags::READ)).await.ok()?);
+        // LSTAT rejects links, but the path may have changed before OPEN.
+        let opened = self.0.raw.fstat(handle.id.as_deref()?).await.ok()?;
+        if !matches_mount(&opened.attrs) {
+            return None;
+        }
         // Keep a channel window in flight without spawning detached readers.
         // Each range owns its short replies; buffered emits in offset order.
         let offsets = (0..size).step_by(connection::SSH_MAX_PACKET_BYTES);

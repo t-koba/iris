@@ -31,6 +31,7 @@ struct ReadServer {
     pause: Option<Request>,
     resume: Arc<Notify>,
     handles: HashMap<String, Option<usize>>,
+    opened: HashMap<String, FileAttributes>,
     next_handle: usize,
 }
 
@@ -59,7 +60,11 @@ fn attributes(name: &str) -> FileAttributes {
         "folder" | "/root" | "/root/mixed" => 0o040755,
         _ if name == REPLACEMENT_ROOT => 0o040755,
         _ => {
-            attrs.size = Some(CONTENT.len() as u64);
+            attrs.size = Some(match name {
+                "/root/shrunk" => CONTENT.len() as u64 + 1,
+                "/root/grew" => CONTENT.len() as u64 - 1,
+                _ => CONTENT.len() as u64,
+            });
             0o100644
         }
     });
@@ -145,15 +150,11 @@ impl russh_sftp::server::Handler for ReadServer {
         let attrs = match path.as_str() {
             "/root/link" | "/root/sparse/omitted-link" => attributes("link"),
             "/root/sparse/omitted-dir" => attributes("folder"),
-            "/root/shrunk" => FileAttributes {
-                size: Some(CONTENT.len() as u64 + 1),
-                ..attributes("a")
-            },
-            "/root/grew" => FileAttributes {
-                size: Some(CONTENT.len() as u64 - 1),
-                ..attributes("a")
-            },
-            "/root/a" | "/root/sparse/omitted-file" => attributes("a"),
+            "/root/a"
+            | "/root/sparse/omitted-file"
+            | "/root/shrunk"
+            | "/root/grew"
+            | "/root/replaced" => attributes(&path),
             "/root/sparse/probed-link-dir" | "/root/sparse/ambiguous" => FileAttributes::empty(),
             "/root/sparse/denied" => return Err(StatusCode::PermissionDenied.into()),
             "/root/offline/offline" => return Err(StatusCode::ConnectionLost.into()),
@@ -248,7 +249,7 @@ impl russh_sftp::server::Handler for ReadServer {
         assert!(
             matches!(
                 filename.strip_prefix("/root/"),
-                Some("a" | "shrunk" | "grew" | UTF8_NAME)
+                Some("a" | "replaced" | "shrunk" | "grew" | UTF8_NAME)
             ) || filename == "/root/mixed/ok"
                 || filename == "/root/omitted"
                 || filename == "/root/sparse/denied"
@@ -257,7 +258,20 @@ impl russh_sftp::server::Handler for ReadServer {
             "unexpected OPEN for {filename}"
         );
         assert_eq!(flags.bits(), OpenFlags::READ.bits());
-        Ok(self.allocate(id, None))
+        let reply = self.allocate(id, None);
+        let mut attrs = attributes(&filename);
+        if filename == "/root/replaced" {
+            attrs.mtime = Some(MTIME + 1);
+        }
+        self.opened.insert(reply.handle.clone(), attrs);
+        Ok(reply)
+    }
+
+    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+        Ok(Attrs {
+            id,
+            attrs: self.opened[&handle].clone(),
+        })
     }
 
     async fn read(
@@ -282,6 +296,7 @@ impl russh_sftp::server::Handler for ReadServer {
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+        self.opened.remove(&handle);
         let page = self
             .handles
             .remove(&handle)
@@ -323,6 +338,7 @@ pub(in crate::sftp) async fn connect(pause: Option<Request>) -> (SftpClient, Wir
             pause,
             resume: resume.clone(),
             handles: Default::default(),
+            opened: Default::default(),
             next_handle: 0,
         },
     )
@@ -590,6 +606,10 @@ async fn mapped_download_matches_the_mounted_file_before_reading() {
         .is_none());
     assert!(client
         .open_mapped_read("/root/a", size, std::time::UNIX_EPOCH)
+        .await
+        .is_none());
+    assert!(client
+        .open_mapped_read("/root/replaced", size, modified)
         .await
         .is_none());
     let mut handle = client
