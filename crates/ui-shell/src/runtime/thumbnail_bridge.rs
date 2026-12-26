@@ -1,7 +1,6 @@
-use super::media_worker::Media;
+use super::media_worker::{Media, WORKERS};
 use super::*;
 use futures_util::FutureExt;
-use iris_core_domain::media::MediaFormat;
 use iris_core_domain::types::error::BackendError;
 use iris_thumb_preview::pipeline::SourceSize;
 use std::fmt;
@@ -309,7 +308,6 @@ impl AppRuntime {
             let cancel_token = cancel_token.clone();
             #[cfg(target_os = "linux")]
             let shared_base = shared_base.cloned();
-            let workers = self.media_workers.clone();
             tokio::task::spawn_blocking(move || {
                 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 if !local_source_may_be_opened(&path, local_source_may_hydrate) {
@@ -327,27 +325,6 @@ impl AppRuntime {
                 }
                 if !path.exists() {
                     return Ok(None);
-                }
-                let media = match iris_thumb_preview::pipeline::classify_for_local_path(
-                    &path,
-                    content_type.as_deref(),
-                ) {
-                    Some(MediaFormat::Video)
-                        if iris_thumb_preview::video::supports_video_thumbnails() =>
-                    {
-                        Some(Media::Video)
-                    }
-                    Some(MediaFormat::Pdf)
-                        if iris_thumb_preview::pdf::supports_pdf_thumbnails() =>
-                    {
-                        Some(Media::Pdf)
-                    }
-                    _ => None,
-                };
-                if let Some(media) = media {
-                    return workers
-                        .thumbnail(media, &path, hint.max_dimension, &cancel_token)
-                        .map(Some);
                 }
                 ThumbnailPipeline::generate_from_path(
                     &path,
@@ -499,7 +476,6 @@ impl AppRuntime {
         }
         let resolved = self.preview_backend(object).ok()?;
         if resolved.kind == VolumeKind::Local {
-            let workers = self.media_workers.clone();
             let token = cancel_token.clone();
             return local_preview_probe(path, move |path| {
                 if token.is_cancelled() {
@@ -512,7 +488,7 @@ impl AppRuntime {
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                     return overrides.video_result;
                 }
-                workers.metadata(Media::Video, path, &token)
+                WORKERS.metadata(Media::Video, path, &token)
             })
             .await;
         }
@@ -551,7 +527,6 @@ impl AppRuntime {
         }
         let resolved = self.preview_backend(object).ok()?;
         if resolved.kind == VolumeKind::Local {
-            let workers = self.media_workers.clone();
             let token = cancel_token.clone();
             let probe = local_preview_probe(path, move |path| {
                 if token.is_cancelled() {
@@ -564,7 +539,7 @@ impl AppRuntime {
                             .store(true, std::sync::atomic::Ordering::SeqCst);
                         return overrides.pdf_result;
                     }
-                    workers.metadata(Media::Pdf, path, &token)?.try_into().ok()
+                    WORKERS.metadata(Media::Pdf, path, &token)?.try_into().ok()
                 }
             });
             return tokio::select! {

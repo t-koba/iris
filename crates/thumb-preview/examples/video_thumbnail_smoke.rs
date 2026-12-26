@@ -10,9 +10,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let still = mode.as_deref().is_some_and(|arg| arg == "--still");
     let thumbnail = if still {
         let bytes = std::fs::read(&path)?;
-        let from_bytes =
-            iris_thumb_preview::video::extract_still_thumbnail_from_bytes(&bytes, "png", 32)
-                .ok_or("Iris FFmpeg still-byte fallback failed")?;
+        let from_bytes = iris_thumb_preview::image_generic::still_from_bytes(
+            &bytes,
+            "png",
+            32,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .ok_or("Iris FFmpeg still-byte fallback failed")?;
         let from_file = iris_thumb_preview::video::extract_still_thumbnail(path.as_ref(), 32)
             .ok_or("Iris FFmpeg still-file fallback failed")?;
         if from_bytes.data != from_file.data {

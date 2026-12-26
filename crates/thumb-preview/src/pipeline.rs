@@ -395,8 +395,40 @@ impl ThumbnailPipeline {
         content_type: Option<&str>,
         cancel_token: &CancellationToken,
     ) -> Result<ThumbnailResult, BackendError> {
+        Self::generate_file(
+            file_path,
+            hint,
+            content_type,
+            cancel_token,
+            MediaInput::Local,
+        )
+    }
+
+    fn generate_file(
+        file_path: &Path,
+        hint: &ThumbnailHint,
+        content_type: Option<&str>,
+        cancel_token: &CancellationToken,
+        input: MediaInput<'_>,
+    ) -> Result<ThumbnailResult, BackendError> {
         ensure_not_cancelled(cancel_token)?;
         let file_type = classify_for_local_path(file_path, content_type);
+        if let (Some(worker), Some(kind @ (MediaFormat::Pdf | MediaFormat::Video))) =
+            (MEDIA_DECODER.get(), file_type)
+        {
+            return local_thumbnail_result(
+                worker(
+                    kind,
+                    file_path,
+                    Some(hint.max_dimension),
+                    cancel_token,
+                    input,
+                )
+                .1,
+                "media thumbnail generation failed",
+                cancel_token,
+            );
+        }
         match file_type {
             Some(MediaFormat::Jpeg) => local_thumbnail_result(
                 jpeg::extract_jpeg_thumbnail_from_path(file_path, hint.max_dimension),
@@ -404,7 +436,7 @@ impl ThumbnailPipeline {
                 cancel_token,
             ),
             Some(MediaFormat::Image | MediaFormat::ModernImage) => local_thumbnail_result(
-                image_generic::extract_image_thumbnail(file_path, hint),
+                image_generic::image_path(file_path, hint, cancel_token, input),
                 "image thumbnail generation failed",
                 cancel_token,
             ),
@@ -455,7 +487,7 @@ impl ThumbnailPipeline {
             None => {
                 // Unknown formats are still tried with the `image` crate for local files.
                 local_thumbnail_result(
-                    image_generic::extract_image_thumbnail(file_path, hint),
+                    image_generic::image_path(file_path, hint, cancel_token, input),
                     "image thumbnail generation failed",
                     cancel_token,
                 )
@@ -482,10 +514,7 @@ fn classify_content_type(content_type: Option<&str>) -> Option<MediaFormat> {
     }
 }
 
-pub fn classify_for_local_path(
-    file_path: &Path,
-    content_type: Option<&str>,
-) -> Option<MediaFormat> {
+fn classify_for_local_path(file_path: &Path, content_type: Option<&str>) -> Option<MediaFormat> {
     let by_extension = MediaFormat::from_path(file_path);
     // RAW extensions win over MIME so DNG is not treated as image/tiff.
     if by_extension == Some(MediaFormat::Raw) {
@@ -623,11 +652,12 @@ async fn decode_in_memory(
     cancel_token: &CancellationToken,
 ) -> Result<ThumbnailResult, BackendError> {
     ensure_not_cancelled(cancel_token)?;
+    let token = cancel_token.clone();
     tokio::task::spawn_blocking(move || {
-        image_generic::extract_image_thumbnail_from_bytes(&data.data, &hint).ok_or(
-            BackendError::Unsupported {
-                operation: "thumbnail generation from in-memory data",
-            },
+        local_thumbnail_result(
+            image_generic::image_bytes(&data.data, &hint, &token),
+            "thumbnail generation from in-memory data",
+            &token,
         )
     })
     .await
@@ -711,16 +741,17 @@ pub type MediaResult = (Option<u64>, Option<ThumbnailResult>);
 
 /// The desktop installs its worker before starting the runtime. Standalone
 /// library users decode directly. Never retry worker failures in the parent.
-pub type RemoteMediaDecoder = fn(
-    MediaFormat,
-    &Path,
-    Option<u32>,
-    &CancellationToken,
-    Option<&RemoteWindowSource>,
-) -> MediaResult;
-static REMOTE_MEDIA_DECODER: std::sync::OnceLock<RemoteMediaDecoder> = std::sync::OnceLock::new();
-pub fn install_remote_media_decoder(decoder: RemoteMediaDecoder) {
-    REMOTE_MEDIA_DECODER
+pub enum MediaInput<'a> {
+    Local,
+    Temporary,
+    Ranges(&'a RemoteWindowSource),
+}
+
+pub type MediaDecoder =
+    fn(MediaFormat, &Path, Option<u32>, &CancellationToken, MediaInput<'_>) -> MediaResult;
+pub(crate) static MEDIA_DECODER: std::sync::OnceLock<MediaDecoder> = std::sync::OnceLock::new();
+pub fn install_media_decoder(decoder: MediaDecoder) {
+    MEDIA_DECODER
         .set(decoder)
         .expect("media decoder already installed");
 }
@@ -735,8 +766,14 @@ async fn remote_media(
 ) -> Result<MediaResult, BackendError> {
     let path = object.display_path.clone();
     RemoteWindowSource::decode(backend, object, len, cancel, move |source, token| {
-        if let Some(worker) = REMOTE_MEDIA_DECODER.get() {
-            worker(kind, Path::new(&path), size, &token, Some(&source))
+        if let Some(worker) = MEDIA_DECODER.get() {
+            worker(
+                kind,
+                Path::new(&path),
+                size,
+                &token,
+                MediaInput::Ranges(&source),
+            )
         } else {
             decode_media_reader(
                 kind,
@@ -808,28 +845,12 @@ async fn generate_from_temp_file(
     tokio::task::spawn_blocking(move || {
         // The decoder owns the file, so cancelling its awaiter cannot remove the path
         // while blocking work still needs it. Unwinding also drops this owner.
-        if let (Some(worker), Some(kind @ (MediaFormat::Pdf | MediaFormat::Video))) = (
-            REMOTE_MEDIA_DECODER.get(),
-            classify_for_local_path(temp_file.path(), content_type.as_deref()),
-        ) {
-            return local_thumbnail_result(
-                worker(
-                    kind,
-                    temp_file.path(),
-                    Some(hint.max_dimension),
-                    &cancel_token,
-                    None,
-                )
-                .1,
-                "media thumbnail generation failed",
-                &cancel_token,
-            );
-        }
-        ThumbnailPipeline::generate_from_path(
+        ThumbnailPipeline::generate_file(
             temp_file.path(),
             &hint,
             content_type.as_deref(),
             &cancel_token,
+            MediaInput::Temporary,
         )
     })
     .await

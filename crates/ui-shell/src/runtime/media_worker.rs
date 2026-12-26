@@ -1,11 +1,11 @@
-//! One PDF/video operation per child. This contains native crashes, not
+//! One native decoder operation per child. This contains native crashes, not
 //! filesystem access: the child runs with the user's normal permissions.
 use super::thumbnail_bridge::ThumbnailGenerationError as Error;
 use iris_core_domain::media::MediaFormat;
 use iris_core_domain::types::thumbnail::{ImageFormat, ThumbnailResult, ThumbnailSource};
 use iris_thumb_preview::{
-    io::binary_reader::{BlockingBinaryReader, RemoteRangeReader, RemoteWindowSource},
-    pipeline,
+    io::binary_reader::{BlockingBinaryReader, RemoteRangeReader},
+    pipeline::{self, MediaInput},
 };
 use iris_thumb_preview::{pdf, video};
 use std::collections::HashMap;
@@ -24,13 +24,14 @@ const MODE: &str = "--iris-media-worker";
 pub(super) enum Media {
     Pdf,
     Video,
+    Still,
 }
 
 // A JSON request over stdin keeps filenames out of process listings. The
 // response is one JSON metadata line (pages or seconds) and optionally JPEG.
 pub fn run_media_worker() -> bool {
     if std::env::args_os().nth(1).as_deref() != Some(MODE.as_ref()) {
-        pipeline::install_remote_media_decoder(decode_remote);
+        pipeline::install_media_decoder(decode_media);
         return false;
     }
     if serve().is_err() {
@@ -58,6 +59,7 @@ fn serve() -> io::Result<()> {
     let token = CancellationToken::new();
     let (value, image) = if let Some(len) = len {
         let kind = match media {
+            Media::Still => return Err(io::ErrorKind::InvalidInput.into()),
             Media::Pdf => MediaFormat::Pdf,
             Media::Video => MediaFormat::Video,
         };
@@ -70,6 +72,11 @@ fn serve() -> io::Result<()> {
         )
     } else {
         match (media, dimension) {
+            (Media::Still, Some(size)) => (
+                None,
+                iris_thumb_preview::image_generic::decode_native_still(path, size),
+            ),
+            (Media::Still, None) => return Err(io::ErrorKind::InvalidInput.into()),
             (Media::Pdf, Some(size)) => (None, pdf::extract_pdf_thumbnail(path, size)),
             (Media::Video, Some(size)) => (None, video::extract_video_thumbnail(path, size)),
             (Media::Pdf, None) => (pdf::pdf_page_count(path).map(u64::from), None),
@@ -78,7 +85,13 @@ fn serve() -> io::Result<()> {
     };
     let (value, data) = match image {
         Some(image) => (
-            image.duration_secs.or(image.page_count.map(u64::from)),
+            match media {
+                Media::Still => Some(u64::from(matches!(
+                    image.source,
+                    ThumbnailSource::FullDecode
+                ))),
+                _ => image.duration_secs.or(image.page_count.map(u64::from)),
+            },
             image.data,
         ),
         None => (value, Vec::new()),
@@ -90,12 +103,15 @@ fn serve() -> io::Result<()> {
     output.flush()
 }
 
-// Shared by metadata and thumbnail requests for this runtime only. Don't
+// Shared by metadata and thumbnail requests for this session. Don't
 // retry a crashing decoder on every visit, but forget a replaced revision.
 #[derive(Default)]
 pub(super) struct MediaWorkers {
     failures: Mutex<HashMap<PathBuf, (u64, SystemTime)>>,
 }
+
+pub(super) static WORKERS: std::sync::LazyLock<MediaWorkers> =
+    std::sync::LazyLock::new(MediaWorkers::default);
 
 impl MediaWorkers {
     // Called only on the blocking pool, after hydration and cache checks.
@@ -105,9 +121,13 @@ impl MediaWorkers {
         path: &Path,
         size: Option<u32>,
         cancel: &CancellationToken,
-        source: Option<&RemoteWindowSource>,
+        input: MediaInput<'_>,
     ) -> Result<(Option<u64>, Vec<u8>), Error> {
-        let revision = if source.is_some() {
+        let source = match input {
+            MediaInput::Ranges(source) => Some(source),
+            _ => None,
+        };
+        let revision = if !matches!(input, MediaInput::Local) {
             None
         } else {
             path.metadata()
@@ -202,18 +222,9 @@ impl MediaWorkers {
         path: &Path,
         cancel: &CancellationToken,
     ) -> Option<u64> {
-        self.request(media, path, None, cancel, None).ok()?.0
-    }
-
-    pub(super) fn thumbnail(
-        &self,
-        media: Media,
-        path: &Path,
-        size: u32,
-        cancel: &CancellationToken,
-    ) -> Result<ThumbnailResult, Error> {
-        let (value, data) = self.request(media, path, Some(size), cancel, None)?;
-        Self::frame(media, size, value, data)
+        self.request(media, path, None, cancel, MediaInput::Local)
+            .ok()?
+            .0
     }
 
     fn frame(
@@ -235,6 +246,8 @@ impl MediaWorkers {
                 value.and_then(|n| n.try_into().ok()),
                 None,
             ),
+            Media::Still if value == Some(1) => (ThumbnailSource::FullDecode, None, None),
+            Media::Still => (ThumbnailSource::PartialDecode, None, None),
             Media::Video => (ThumbnailSource::PartialDecode, None, value),
         };
         Ok(ThumbnailResult {
@@ -249,20 +262,20 @@ impl MediaWorkers {
     }
 }
 
-fn decode_remote(
+fn decode_media(
     kind: MediaFormat,
     path: &Path,
     size: Option<u32>,
     cancel: &CancellationToken,
-    source: Option<&RemoteWindowSource>,
+    input: MediaInput<'_>,
 ) -> pipeline::MediaResult {
     let media = match kind {
+        MediaFormat::Image => Media::Still,
         MediaFormat::Video => Media::Video,
         MediaFormat::Pdf => Media::Pdf,
         _ => return (None, None),
     };
-    let Ok((value, data)) = MediaWorkers::default().request(media, path, size, cancel, source)
-    else {
+    let Ok((value, data)) = WORKERS.request(media, path, size, cancel, input) else {
         return (None, None);
     };
     (

@@ -151,7 +151,6 @@ impl AppRuntime {
             cache_encryption_policy: Mutex::new(CacheEncryptionPolicy::Auto),
             direct_thumbnail: Mutex::default(),
             thumbnail_cache_writes: AtomicU64::new(0),
-            media_workers: Default::default(),
             // Test runtimes must explicitly supply an isolated shared cache.
             #[cfg(target_os = "linux")]
             shared_thumbnail_base: if cfg!(test) {

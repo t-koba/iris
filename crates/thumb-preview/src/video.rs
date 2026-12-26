@@ -5,7 +5,7 @@ use iris_core_domain::types::thumbnail::ThumbnailResult;
 #[cfg(feature = "video")]
 use iris_core_domain::types::thumbnail::{ImageFormat, ThumbnailResult, ThumbnailSource};
 #[cfg(feature = "video")]
-use std::io::{Cursor, Read, Seek, Write};
+use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 #[cfg(feature = "video")]
 use std::sync::{Once, OnceLock};
@@ -177,38 +177,12 @@ pub fn extract_still_thumbnail(file_path: &Path, max_dimension: u32) -> Option<T
 }
 
 #[cfg(feature = "video")]
-pub fn extract_still_thumbnail_from_bytes(
-    data: &[u8],
-    extension: &str,
-    max_dimension: u32,
-) -> Option<ThumbnailResult> {
-    let suffix = format!(".{extension}");
-    let mut file = tempfile::Builder::new()
-        .prefix("iris-image-decode-")
-        .suffix(&suffix)
-        .tempfile()
-        .ok()?;
-    file.write_all(data).ok()?;
-    file.flush().ok()?;
-    extract_still_thumbnail(file.path(), max_dimension)
-}
-
-#[cfg(feature = "video")]
 pub const fn supports_video_thumbnails() -> bool {
     true
 }
 
 #[cfg(not(feature = "video"))]
 pub fn extract_still_thumbnail(_file_path: &Path, _max_dimension: u32) -> Option<ThumbnailResult> {
-    None
-}
-
-#[cfg(not(feature = "video"))]
-pub fn extract_still_thumbnail_from_bytes(
-    _data: &[u8],
-    _extension: &str,
-    _max_dimension: u32,
-) -> Option<ThumbnailResult> {
     None
 }
 

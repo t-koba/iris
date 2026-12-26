@@ -2,10 +2,12 @@ use crate::encoded::{
     can_passthrough_encoded_image, passthrough_encoded_image, probe_encoded_image_bytes,
     probe_encoded_image_path, EncodedImageInfo,
 };
+use crate::pipeline::{MediaInput, MEDIA_DECODER};
 use iris_core_domain::types::thumbnail::{
     ImageFormat, ThumbnailHint, ThumbnailResult, ThumbnailSource,
 };
 use std::path::Path;
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 /// A decoder panic rejects only this preview; it cannot unwind into the file browser.
@@ -16,12 +18,28 @@ fn contain_decoder_panic<T>(decode: impl FnOnce() -> Option<T>) -> Option<T> {
 /// Standard formats go through `image`; AVIF, JPEG 2000/XR/XL and HEIC use the shared decoders.
 /// The image is fully decoded, resized and re-encoded as JPEG.
 pub fn extract_image_thumbnail(file_path: &Path, hint: &ThumbnailHint) -> Option<ThumbnailResult> {
-    contain_decoder_panic(|| extract_image_thumbnail_inner(file_path, hint))
+    image_path(
+        file_path,
+        hint,
+        &CancellationToken::new(),
+        MediaInput::Local,
+    )
+}
+
+pub(crate) fn image_path(
+    file_path: &Path,
+    hint: &ThumbnailHint,
+    cancel: &CancellationToken,
+    input: MediaInput<'_>,
+) -> Option<ThumbnailResult> {
+    contain_decoder_panic(|| extract_image_thumbnail_inner(file_path, hint, cancel, input))
 }
 
 fn extract_image_thumbnail_inner(
     file_path: &Path,
     hint: &ThumbnailHint,
+    cancel: &CancellationToken,
+    input: MediaInput<'_>,
 ) -> Option<ThumbnailResult> {
     if let Some(info) = probe_encoded_image_path(file_path) {
         if can_passthrough_encoded_image(&info, hint.max_dimension, &hint.preferred_formats) {
@@ -52,15 +70,34 @@ fn extract_image_thumbnail_inner(
         return encode_resized_image(img, None, hint.max_dimension, Some(file_path));
     }
 
-    if let Some(thumbnail) = crate::video::extract_still_thumbnail(file_path, hint.max_dimension) {
-        return Some(thumbnail);
-    }
+    still_fallback(file_path, hint.max_dimension, cancel, input)
+}
 
-    // Variants the codecs cannot handle fall back to the OS API.
-    if !file_path.is_file() {
+fn still_fallback(
+    path: &Path,
+    edge: u32,
+    cancel: &CancellationToken,
+    input: MediaInput<'_>,
+) -> Option<ThumbnailResult> {
+    if cancel.is_cancelled() || !path.is_file() {
         return None;
     }
-    native_decode(file_path, hint.max_dimension)
+    if let Some(worker) = MEDIA_DECODER.get() {
+        return worker(
+            iris_core_domain::media::MediaFormat::Image,
+            path,
+            Some(edge),
+            cancel,
+            input,
+        )
+        .1;
+    }
+    decode_native_still(path, edge)
+}
+
+/// Called in the desktop worker only after the shared image decoders declined.
+pub fn decode_native_still(path: &Path, edge: u32) -> Option<ThumbnailResult> {
+    crate::video::extract_still_thumbnail(path, edge).or_else(|| native_decode(path, edge))
 }
 
 /// OS-native decoding: ImageIO on macOS, WIC on Windows, `None` on Linux.
@@ -84,12 +121,21 @@ pub fn extract_image_thumbnail_from_bytes(
     data: &[u8],
     hint: &ThumbnailHint,
 ) -> Option<ThumbnailResult> {
-    contain_decoder_panic(|| extract_image_thumbnail_from_bytes_inner(data, hint))
+    image_bytes(data, hint, &CancellationToken::new())
+}
+
+pub(crate) fn image_bytes(
+    data: &[u8],
+    hint: &ThumbnailHint,
+    cancel: &CancellationToken,
+) -> Option<ThumbnailResult> {
+    contain_decoder_panic(|| extract_image_thumbnail_from_bytes_inner(data, hint, cancel))
 }
 
 fn extract_image_thumbnail_from_bytes_inner(
     data: &[u8],
     hint: &ThumbnailHint,
+    cancel: &CancellationToken,
 ) -> Option<ThumbnailResult> {
     if let Some(info) = probe_passthrough_candidate(data, hint) {
         return Some(passthrough_encoded_image(
@@ -106,37 +152,27 @@ fn extract_image_thumbnail_from_bytes_inner(
     }
 
     let extension = crate::modern_image::ffmpeg_extension(data)?;
-    if let Some(thumbnail) =
-        crate::video::extract_still_thumbnail_from_bytes(data, extension, hint.max_dimension)
-    {
-        return Some(thumbnail);
-    }
-
-    native_decode_bytes(data, extension, hint.max_dimension)
+    still_from_bytes(data, extension, hint.max_dimension, cancel)
 }
 
-/// In-memory images reach the OS API through a temporary file; used for remote files
-/// in variants the shared decoders do not support.
-fn native_decode_bytes(
+/// Share a single parent-owned file between FFmpeg and the OS fallback.
+pub fn still_from_bytes(
     data: &[u8],
     extension: &str,
-    max_dimension: u32,
+    edge: u32,
+    cancel: &CancellationToken,
 ) -> Option<ThumbnailResult> {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        use std::io::Write;
-
-        let suffix = format!(".{extension}");
-        let mut file = tempfile::Builder::new().suffix(&suffix).tempfile().ok()?;
-        file.write_all(data).ok()?;
-        file.flush().ok()?;
-        native_decode(file.path(), max_dimension)
+    use std::io::Write;
+    if cancel.is_cancelled() || !cfg!(any(feature = "video", target_os = "macos", windows)) {
+        return None;
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = (data, extension, max_dimension);
-        None
-    }
+    let mut file = tempfile::Builder::new()
+        .suffix(format!(".{extension}"))
+        .tempfile()
+        .ok()?;
+    file.write_all(data).ok()?;
+    file.flush().ok()?;
+    still_fallback(file.path(), edge, cancel, MediaInput::Temporary)
 }
 
 pub fn probe_passthrough_candidate(data: &[u8], hint: &ThumbnailHint) -> Option<EncodedImageInfo> {
