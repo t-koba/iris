@@ -126,6 +126,8 @@ def make_stage(root, platform):
         write_file(stage, name)
     natives = MACOS_NATIVE if platform == "macos" else LINUX_NATIVE
     extra = MACOS_EXTRA if platform == "macos" else LINUX_EXTRA
+    policy = json.loads((ROOT / "scripts/release-policy.json").read_text(encoding="utf-8"))
+    write_file(stage, policy["required_notice_paths"][platform])
     for name in (*natives, *extra):
         write_file(stage, name, native=name in natives)
     if platform == "linux":

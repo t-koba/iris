@@ -110,6 +110,10 @@
       "role": "data"
     },
     {
+      "path": "Iris.app/Contents/Resources/THIRD-PARTY-NOTICES.txt",
+      "role": "data"
+    },
+    {
       "path": "Iris.app/Contents/Resources/Iris.icns",
       "role": "data"
     },
