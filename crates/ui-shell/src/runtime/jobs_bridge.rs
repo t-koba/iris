@@ -3,7 +3,7 @@ use iris_jobstore::repository::PersistedMultipartUpload;
 use std::collections::BTreeSet;
 
 pub(super) enum ItemProgress {
-    Transferring(u64),
+    Transferring(ProgressInfo),
     Finished { committed: u64 },
 }
 
@@ -508,18 +508,27 @@ impl AppRuntime {
         }
         let tracker = guard.entry(job_id.0).or_default();
         tracker.committed_bytes = tracker.committed_bytes.max(base_bytes_completed);
-        match progress {
-            ItemProgress::Transferring(bytes) => {
-                tracker.task_bytes.insert(task_id.clone(), bytes);
+        let item_total = match progress {
+            ItemProgress::Transferring(sample) => {
+                tracker
+                    .task_bytes
+                    .insert(task_id.clone(), sample.bytes_completed);
+                sample.bytes_total
             }
             ItemProgress::Finished { committed } => {
                 tracker.task_bytes.remove(task_id);
                 tracker.committed_bytes = tracker.committed_bytes.saturating_add(committed);
+                None
             }
-        }
+        };
         self.job_manager.update_progress(
             job_id,
-            tracker.committed_bytes + tracker.task_bytes.values().sum::<u64>(),
+            tracker
+                .task_bytes
+                .values()
+                .copied()
+                .fold(tracker.committed_bytes, u64::saturating_add),
+            item_total,
         );
     }
 

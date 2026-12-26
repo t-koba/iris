@@ -119,10 +119,13 @@ impl JobManager {
         info!("canceled job {}", job_id.0);
     }
 
-    pub fn update_progress(&self, job_id: &JobId, bytes_completed: u64) {
+    pub fn update_progress(&self, job_id: &JobId, bytes_completed: u64, item_total: Option<u64>) {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(job) = jobs.get_mut(&job_id.0) {
             job.progress.bytes_completed = bytes_completed;
+            if job.progress.files_total == Some(1) {
+                job.progress.bytes_total = item_total;
+            }
 
             self.event_bus.publish(DomainEvent::JobProgress {
                 job_id: job_id.clone(),

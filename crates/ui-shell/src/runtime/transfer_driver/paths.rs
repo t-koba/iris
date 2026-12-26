@@ -437,6 +437,15 @@ impl AppRuntime {
             };
             let new_journal = Mutex::default();
             let created_drive_objects = context.created_drive_objects.unwrap_or(&new_journal);
+            // Children report from zero. Fold them into this folder's progress
+            // without treating a child's size as the size of the whole tree.
+            let (child_tx, mut child_rx) =
+                watch::channel(ProgressInfo::single_file(0, None, false));
+            let report = |bytes| {
+                let _ = context
+                    .progress_tx
+                    .send(ProgressInfo::single_file(bytes, None, false));
+            };
             let child_context = TransferExecutionContext {
                 replay_source: None,
                 job_id: context.job_id,
@@ -451,7 +460,7 @@ impl AppRuntime {
                 created_drive_objects: is_drive_destination.then_some(created_drive_objects),
                 drive_move_sources: move_sources,
                 drive_copy_source,
-                progress_tx: context.progress_tx,
+                progress_tx: &child_tx,
                 control,
                 evidence: context.evidence,
                 guidance: context.guidance,
@@ -509,7 +518,8 @@ impl AppRuntime {
                                 tests::AdmissionStage::BeforeDirectoryChild,
                             )
                             .await;
-                            self.transfer_path(
+                            child_rx.mark_unchanged();
+                            let mut transfer = self.transfer_path(
                                 &child_context,
                                 TransferPathRequest {
                                     source: &child.object_ref,
@@ -518,8 +528,16 @@ impl AppRuntime {
                                     is_move: false,
                                     resolution: resolution.clone(),
                                 },
-                            )
-                            .await
+                            );
+                            loop {
+                                tokio::select! {
+                                    result = &mut transfer => break result,
+                                    Ok(()) = child_rx.changed() => {
+                                        let bytes = child_rx.borrow_and_update().bytes_completed;
+                                        report(total_bytes.saturating_add(bytes));
+                                    }
+                                }
+                            }
                         }
                         Err(error) => Err(error),
                     };
@@ -539,7 +557,8 @@ impl AppRuntime {
                     }
                     Err(error) => return Err(error),
                 };
-                total_bytes += outcome.bytes_completed;
+                total_bytes = total_bytes.saturating_add(outcome.bytes_completed);
+                report(total_bytes);
                 all_children_applied &= outcome.applied;
             }
 

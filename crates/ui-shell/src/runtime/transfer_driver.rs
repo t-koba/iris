@@ -558,13 +558,13 @@ impl AppRuntime {
         let cancel = control.cancel_token();
         let progress_forwarder = tokio::spawn(async move {
             while progress_rx.changed().await.is_ok() {
-                let bytes = progress_rx.borrow_and_update().bytes_completed;
+                let progress = progress_rx.borrow_and_update().clone();
                 progress_runtime.update_active_job_progress(
                     &progress_job_id,
                     &progress_task_id,
                     &cancel,
                     base_bytes_completed,
-                    ItemProgress::Transferring(bytes),
+                    ItemProgress::Transferring(progress),
                 );
             }
         });

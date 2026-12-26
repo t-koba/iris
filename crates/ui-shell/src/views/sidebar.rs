@@ -442,7 +442,6 @@ fn view_sidebar_jobs(state: &AppState) -> Element<'_, Message> {
     }
     let mut col = Column::new().spacing(4).padding([4, 8]);
     for job in &state.jobs {
-        let progress = progress_percent(job);
         let state_icon = match job.state {
             JobState::Running => "\u{E037}",   // play_arrow
             JobState::Paused => "\u{E034}",    // pause
@@ -463,16 +462,6 @@ fn view_sidebar_jobs(state: &AppState) -> Element<'_, Message> {
             .align_y(iced::Alignment::Center)
             .push(theme::icon(state_icon).size(10))
             .push(text(desc).size(10).width(Length::Fill));
-
-        if progress > 0.0 && progress < 100.0 {
-            let mut info = format!("{:.0}%", progress);
-            if let Some(speed) = job.speed_bps {
-                if speed > 0.0 {
-                    info = format!("{} {}/s", info, crate::format::format_size(speed as u64));
-                }
-            }
-            row = row.push(text(info).size(9).color(muted));
-        }
 
         match job.state {
             JobState::Running => {
@@ -503,6 +492,9 @@ fn view_sidebar_jobs(state: &AppState) -> Element<'_, Message> {
         }
 
         col = col.push(row);
+        if let Some(info) = job_activity(job) {
+            col = col.push(text(info).size(10).color(muted));
+        }
     }
 
     panel.push(scrollable(col).height(Length::Fill)).into()
@@ -615,14 +607,26 @@ fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
     .into()
 }
 
-/// Falls back to the file count when the byte total is unknown.
-fn progress_percent(job: &JobDisplayInfo) -> f32 {
-    let progress = &job.progress;
-    match (progress.bytes_total, progress.files_total) {
-        (Some(total), _) if total > 0 => progress.bytes_completed as f32 / total as f32 * 100.0,
-        (_, Some(total)) if total > 0 => progress.files_completed as f32 / total as f32 * 100.0,
-        _ => 0.0,
+fn job_activity(job: &JobDisplayInfo) -> Option<String> {
+    use crate::format::format_size;
+    let p = &job.progress;
+    if matches!(job.state, JobState::Completed | JobState::Canceled)
+        || (p.bytes_completed == 0 && p.files_completed == 0)
+    {
+        return None;
     }
+    let bytes = format_size(p.bytes_completed);
+    let mut info = match (p.bytes_total, p.files_total) {
+        (Some(total), _) if total > 0 => format!("{bytes} / {}", format_size(total)),
+        (_, Some(count)) if count > 1 => format!("{}/{} · {bytes}", p.files_completed, count),
+        _ => bytes,
+    };
+    if job.state == JobState::Running {
+        if let Some(speed) = job.speed_bps.filter(|speed| *speed > 0.0) {
+            info.push_str(&format!(" · {}/s", format_size(speed as u64)));
+        }
+    }
+    Some(info)
 }
 
 fn system_item_row<'a>(
@@ -796,6 +800,24 @@ mod tests {
     use crate::state::PendingSftpOpen;
     use crate::test_support::saved_sftp_location;
     use iced::advanced::Widget;
+
+    #[test]
+    fn first_transfer_shows_activity_without_a_total() {
+        let mut state = AppState::default();
+        crate::test_support::push_test_job(
+            &mut state,
+            iris_core_domain::types::transfer::JobId(1),
+            JobState::Running,
+            Some(1),
+        );
+        let job = &mut state.jobs[0];
+        job.progress.bytes_completed = 512;
+        job.speed_bps = Some(128.0);
+        assert_eq!(job_activity(job).as_deref(), Some("512 B · 128 B/s"));
+        job.progress.bytes_total = Some(900);
+        job.state = JobState::Paused;
+        assert_eq!(job_activity(job).as_deref(), Some("512 B / 900 B"));
+    }
 
     #[test]
     fn saved_sftp_sidebar_renders_only_saved_locations_and_pending_status() {
