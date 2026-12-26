@@ -224,7 +224,7 @@ impl AppRuntime {
                             .setup
                             .get()
                             .and_then(Option::as_ref)
-                            .is_some_and(SftpClient::is_closed) =>
+                            .is_some_and(SftpClient::is_retired) =>
                 {
                     session.clone()
                 }
