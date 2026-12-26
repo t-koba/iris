@@ -40,13 +40,10 @@ pub struct PersistedTask {
     pub src_stable_id: Option<String>,
     pub src_display_path: Option<String>,
     pub dst_backend: Option<String>,
-    pub dst_stable_id: Option<String>,
     pub dst_display_path: Option<String>,
     /// The path actually installed on completion; null for legacy tasks whose
     /// installation path was never recorded.
     pub installed_path: Option<String>,
-    pub bytes_total: u64,
-    pub bytes_completed: u64,
     pub error_message: Option<String>,
 }
 
@@ -359,11 +356,10 @@ impl JobStoreRepository {
         }
         for task in &job.tasks {
             tx.execute(
-                "INSERT INTO persisted_tasks (id, job_id, kind, state, src_backend, src_stable_id, src_display_path, dst_backend, dst_stable_id, dst_display_path, installed_path, bytes_total, bytes_completed, error_message, replay_source)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                "INSERT INTO persisted_tasks (id, job_id, kind, state, src_backend, src_stable_id, src_display_path, dst_backend, dst_display_path, installed_path, error_message, replay_source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT (id) DO UPDATE SET
                     state = excluded.state,
-                    bytes_completed = excluded.bytes_completed,
                     error_message = excluded.error_message,
                     installed_path = COALESCE(excluded.installed_path, persisted_tasks.installed_path)",
                 rusqlite::params![
@@ -375,11 +371,8 @@ impl JobStoreRepository {
                     task.src_stable_id,
                     task.src_display_path,
                     task.dst_backend,
-                    task.dst_stable_id,
                     task.dst_display_path,
                     task.installed_path,
-                    task.bytes_total as i64,
-                    task.bytes_completed as i64,
                     task.error_message,
                     task.replay_source,
                 ],
@@ -472,22 +465,6 @@ impl JobStoreRepository {
             jobs.push(job);
         }
         Ok(jobs)
-    }
-
-    pub fn update_task_progress(
-        &self,
-        task_id: &TaskId,
-        bytes_completed: u64,
-    ) -> Result<(), JobStoreError> {
-        self.conn.execute(
-            "UPDATE persisted_tasks SET bytes_completed = ?1 WHERE id = ?2",
-            rusqlite::params![bytes_completed as i64, task_id.0 as i64],
-        )?;
-        debug!(
-            task_id = task_id.0,
-            bytes_completed, "jobstore.update_task_progress"
-        );
-        Ok(())
     }
 
     pub fn update_task_state(
@@ -736,7 +713,7 @@ impl JobStoreRepository {
 
     fn load_tasks(&self, job_id: &JobId) -> Result<Vec<PersistedTask>, JobStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, state, src_backend, src_stable_id, src_display_path, dst_backend, dst_stable_id, dst_display_path, bytes_total, bytes_completed, error_message, installed_path, replay_source
+            "SELECT id, kind, state, src_backend, src_stable_id, src_display_path, dst_backend, dst_display_path, error_message, installed_path, replay_source
              FROM persisted_tasks WHERE job_id = ?1",
         )?;
 
@@ -744,11 +721,9 @@ impl JobStoreRepository {
             let id: i64 = row.get(0)?;
             let kind_str: String = row.get(1)?;
             let state_str: String = row.get(2)?;
-            let bytes_total: i64 = row.get(9)?;
-            let bytes_completed: i64 = row.get(10)?;
 
             Ok(PersistedTask {
-                replay_source: row.get(13)?,
+                replay_source: row.get(10)?,
                 id: TaskId(id as u64),
                 job_id: job_id.clone(),
                 kind: str_to_task_kind(&kind_str),
@@ -757,12 +732,9 @@ impl JobStoreRepository {
                 src_stable_id: row.get(4)?,
                 src_display_path: row.get(5)?,
                 dst_backend: row.get(6)?,
-                dst_stable_id: row.get(7)?,
-                dst_display_path: row.get(8)?,
-                bytes_total: bytes_total as u64,
-                bytes_completed: bytes_completed as u64,
-                error_message: row.get(11)?,
-                installed_path: row.get(12)?,
+                dst_display_path: row.get(7)?,
+                error_message: row.get(8)?,
+                installed_path: row.get(9)?,
             })
         })?;
 

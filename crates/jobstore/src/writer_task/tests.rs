@@ -20,27 +20,25 @@ fn sample_job() -> PersistedJob {
             src_stable_id: Some("src".into()),
             src_display_path: Some("/tmp/src".into()),
             dst_backend: Some("local".into()),
-            dst_stable_id: Some("dst".into()),
             dst_display_path: Some("/tmp/dst".into()),
             installed_path: None,
-            bytes_total: 1024,
-            bytes_completed: 0,
             error_message: None,
         }],
     }
 }
 
-fn progress(bytes_completed: u64) -> WriteCommand {
-    WriteCommand::UpdateTaskProgress {
-        task_id: TaskId(7),
-        bytes_completed,
+fn running(sequence: u64) -> WriteCommand {
+    WriteCommand::UpdateJobState {
+        job_id: JobId(1),
+        state: JobState::Running,
+        updated_at: sequence.to_string(),
     }
 }
 
 #[test]
 fn only_replace_updates_between_barriers() {
     let job = |state| WriteCommand::UpdateJobState {
-        job_id: JobId(1),
+        job_id: JobId(2),
         state,
         updated_at: String::new(),
     };
@@ -56,14 +54,14 @@ fn only_replace_updates_between_barriers() {
         job(JobState::Canceled),
     ] {
         let batch = [
-            progress(1),
+            running(1),
             job(JobState::Queued),
-            progress(2),
+            running(2),
             job(JobState::Running),
             barrier,
-            progress(3),
+            running(3),
             job(JobState::Paused),
-            progress(4),
+            running(4),
         ];
         assert_eq!(
             batch_keep_mask(&batch),
@@ -100,7 +98,7 @@ fn invalid_batch_policies_are_rejected() {
 fn batch_collection_caps_continuously_available_commands() {
     let (tx, rx) = mpsc::sync_channel(16);
     for value in 0..16 {
-        tx.send(progress(value)).unwrap();
+        tx.send(running(value)).unwrap();
     }
     let policy = WriterBatchPolicy {
         window: Duration::from_millis(10),
@@ -124,10 +122,10 @@ fn batch_collection_stops_at_shutdown_or_disconnect() {
     for shutdown_first in [false, true] {
         let (tx, rx) = mpsc::sync_channel(3);
         if !shutdown_first {
-            tx.send(progress(1)).unwrap();
+            tx.send(running(1)).unwrap();
         }
         tx.send(WriteCommand::Shutdown).unwrap();
-        tx.send(progress(2)).unwrap();
+        tx.send(running(2)).unwrap();
         let (batch, shutdown) = collect_batch(rx.recv().unwrap(), &rx, policy);
         assert!(shutdown);
         assert_eq!(batch.len(), if shutdown_first { 1 } else { 2 });
@@ -136,8 +134,8 @@ fn batch_collection_stops_at_shutdown_or_disconnect() {
     }
 
     let (tx, rx) = mpsc::sync_channel(2);
-    tx.send(progress(1)).unwrap();
-    tx.send(progress(2)).unwrap();
+    tx.send(running(1)).unwrap();
+    tx.send(running(2)).unwrap();
     drop(tx);
     let (batch, shutdown) = collect_batch(rx.recv().unwrap(), &rx, policy);
     assert!(shutdown);
@@ -163,12 +161,12 @@ fn flush_is_acknowledged_before_sustained_producer_finishes() {
     let (done_tx, done_rx) = mpsc::channel();
     let producer = thread::spawn(move || {
         let start = Instant::now();
-        tx.send(progress(1)).unwrap();
+        tx.send(running(1)).unwrap();
         tx.send(WriteCommand::Flush { ack: ack_tx }).unwrap();
         let mut value = 1;
         while start.elapsed() < Duration::from_millis(1500) {
             value += 1;
-            tx.send(progress(value)).unwrap();
+            tx.send(running(value)).unwrap();
             thread::sleep(Duration::from_millis(1));
         }
         done_tx.send(()).unwrap();
@@ -178,13 +176,13 @@ fn flush_is_acknowledged_before_sustained_producer_finishes() {
     let ack = ack_rx.recv_timeout(Duration::from_millis(500));
     let still_sending = matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
     // Join even on failure so no producer outlives the test or its database.
-    let final_progress = producer.join().unwrap();
+    let last_update = producer.join().unwrap();
     ack.expect("flush ack within 500 ms of a 1500 ms producer run")
         .expect("successful flush");
     assert!(still_sending, "flush must not wait for producer idle");
     store.flush().unwrap();
     let loaded = store.load_job(&JobId(1)).unwrap().unwrap();
-    assert_eq!(loaded.tasks[0].bytes_completed, final_progress);
+    assert_eq!(loaded.updated_at, last_update.to_string());
 }
 
 #[test]
@@ -303,15 +301,15 @@ fn volatile_jobs_are_isolated() {
         let job = sample_job();
         store.save_job(&job).expect("save job");
         store
-            .update_task_progress(&TaskId(7), 512)
-            .expect("update progress");
+            .update_task_state(&TaskId(7), &TaskState::Completed, None)
+            .expect("complete task");
         store.flush().expect("flush writer");
 
         let loaded = store
             .load_job(&JobId(1))
             .expect("load job")
             .expect("job should exist");
-        assert_eq!(loaded.tasks[0].bytes_completed, 512);
+        assert_eq!(loaded.tasks[0].state, TaskState::Completed);
     }
     let other = JobStore::open_in_memory().unwrap();
     assert!(other.load_all_incomplete_jobs().unwrap().is_empty());

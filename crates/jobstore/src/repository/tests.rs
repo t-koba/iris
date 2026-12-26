@@ -19,11 +19,8 @@ fn make_test_job() -> PersistedJob {
                 src_stable_id: Some("inode-100".to_string()),
                 src_display_path: Some("/src/a.jpg".to_string()),
                 dst_backend: Some("nas-1".to_string()),
-                dst_stable_id: Some("inode-200".to_string()),
                 dst_display_path: Some("/dst/a.jpg".to_string()),
                 installed_path: None,
-                bytes_total: 1024,
-                bytes_completed: 1024,
                 error_message: None,
             },
             PersistedTask {
@@ -36,11 +33,8 @@ fn make_test_job() -> PersistedJob {
                 src_stable_id: Some("inode-100".to_string()),
                 src_display_path: Some("/src/a.jpg".to_string()),
                 dst_backend: Some("nas-1".to_string()),
-                dst_stable_id: Some("inode-200".to_string()),
                 dst_display_path: Some("/dst/a.jpg".to_string()),
                 installed_path: None,
-                bytes_total: 0,
-                bytes_completed: 0,
                 error_message: None,
             },
         ],
@@ -391,17 +385,6 @@ fn test_load_incomplete_jobs() {
     let incomplete = repo.load_all_incomplete_jobs().unwrap();
     assert_eq!(incomplete.len(), 1);
     assert_eq!(incomplete[0].id, JobId(1));
-}
-
-#[test]
-fn test_update_task_progress() {
-    let repo = JobStoreRepository::open_in_memory().unwrap();
-    let job = make_test_job();
-    repo.save_job(&job).unwrap();
-
-    repo.update_task_progress(&TaskId(1), 512).unwrap();
-    let loaded = repo.load_job(&JobId(1)).unwrap().unwrap();
-    assert_eq!(loaded.tasks[0].bytes_completed, 512);
 }
 
 #[test]

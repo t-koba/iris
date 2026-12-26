@@ -37,12 +37,9 @@ CREATE TABLE IF NOT EXISTS persisted_tasks (
     src_stable_id   TEXT,
     src_display_path TEXT,
     dst_backend     TEXT,
-    dst_stable_id   TEXT,
     dst_display_path TEXT,
     installed_path  TEXT,
     replay_source TEXT,
-    bytes_total     INTEGER NOT NULL DEFAULT 0,
-    bytes_completed INTEGER NOT NULL DEFAULT 0,
     error_message   TEXT,
     FOREIGN KEY (job_id) REFERENCES persisted_jobs (id) ON DELETE CASCADE
 );
@@ -102,8 +99,14 @@ pub fn open(path: Option<&Path>, mmap_bytes: u64) -> rusqlite::Result<Connection
         SCHEMA,
         VersionMismatch::Refuse,
     )?;
-    // Additive migrations: rebuilding the store would orphan resumable uploads
-    // and retained originals.
+    // Migrate in place: rebuilding would orphan uploads and retained originals.
+    // Serialize schema checks across windows, including removal of unused samples.
+    let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+    for column in ["dst_stable_id", "bytes_total", "bytes_completed"] {
+        if has_column(&conn, "persisted_tasks", column)? {
+            conn.execute_batch(&format!("ALTER TABLE persisted_tasks DROP COLUMN {column}"))?;
+        }
+    }
     ensure_column(
         &conn,
         "persisted_tasks",
@@ -143,19 +146,23 @@ pub fn open(path: Option<&Path>, mmap_bytes: u64) -> rusqlite::Result<Connection
         "ALTER TABLE persisted_jobs
          ADD COLUMN retained_move INTEGER NOT NULL DEFAULT 0;",
     )?;
+    tx.commit()?;
     Ok(conn)
 }
 
 /// Add a column that older stores lack. Legacy rows keep the column default:
 /// a completed task has no durable proof of which sibling was installed.
 fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> rusqlite::Result<()> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
-        [table, column],
-        |row| row.get(0),
-    )?;
-    if !exists {
+    if !has_column(conn, table, column)? {
         conn.execute_batch(ddl)?;
     }
     Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table, column],
+        |row| row.get(0),
+    )
 }

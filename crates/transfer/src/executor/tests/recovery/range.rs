@@ -647,11 +647,8 @@ async fn completed_range_copy_cleans_journal_and_refuses_final_path_resume() {
                 src_stable_id: Some("test".into()),
                 src_display_path: Some("resume.bin".into()),
                 dst_backend: Some("local".into()),
-                dst_stable_id: Some("test".into()),
                 dst_display_path: Some("resume-copy.bin".into()),
                 installed_path: None,
-                bytes_total: 0,
-                bytes_completed: 0,
                 error_message: None,
             }],
         })

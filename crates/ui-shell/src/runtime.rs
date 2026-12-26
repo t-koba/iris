@@ -772,29 +772,6 @@ fn persisted_task_id(job_id: &JobId, task_index: usize) -> TaskId {
     TaskId(job_id.0 * iris_jobstore::writer_task::TASKS_PER_JOB + task_index as u64 + 1)
 }
 
-/// Bytes of the regular files under `path`, for progress totals. Symlinks are not followed, so a
-/// link back to an ancestor cannot make the walk endless.
-fn path_total_bytes(path: &Path) -> Option<u64> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    if redirecting_directory(path, &metadata) {
-        return None;
-    }
-    if !metadata.is_dir() {
-        return Some(if metadata.is_file() {
-            metadata.len()
-        } else {
-            0
-        });
-    }
-
-    let mut total = 0u64;
-    for entry in std::fs::read_dir(path).ok()? {
-        let entry = entry.ok()?;
-        total = total.saturating_add(path_total_bytes(&entry.path())?);
-    }
-    Some(total)
-}
-
 /// Checks a local directory copy before its source is deleted; runs on the blocking pool because
 /// it walks both trees and may hash every file.
 async fn verify_directory_mirror(

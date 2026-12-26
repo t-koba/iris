@@ -172,14 +172,8 @@ impl AppRuntime {
                     src_stable_id: Some(item.source.key.stable_id.0.clone()),
                     src_display_path: Some(item.source.display_path.clone()),
                     dst_backend: Some(destination_backend.0),
-                    dst_stable_id: std::fs::metadata(&item.destination_path)
-                        .ok()
-                        .map(|_| self.stable_id_for_path(Path::new(&item.destination_path)).0),
                     dst_display_path: Some(item.destination_path.clone()),
                     installed_path: None,
-                    bytes_total: path_total_bytes(Path::new(&item.source.display_path))
-                        .unwrap_or(0),
-                    bytes_completed: 0,
                     error_message: None,
                 })
             })
@@ -517,7 +511,6 @@ impl AppRuntime {
         match progress {
             ItemProgress::Transferring(bytes) => {
                 tracker.task_bytes.insert(task_id.clone(), bytes);
-                let _ = self.job_store.update_task_progress(task_id, bytes);
             }
             ItemProgress::Finished { committed } => {
                 tracker.task_bytes.remove(task_id);

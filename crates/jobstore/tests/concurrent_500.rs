@@ -24,11 +24,8 @@ fn sample_job(task_count: u64) -> PersistedJob {
                 src_stable_id: Some(format!("src-{index}")),
                 src_display_path: Some(format!("/src/{index}")),
                 dst_backend: Some("local".into()),
-                dst_stable_id: Some(format!("dst-{index}")),
                 dst_display_path: Some(format!("/dst/{index}")),
                 installed_path: None,
-                bytes_total: 1024,
-                bytes_completed: 0,
                 error_message: None,
             })
             .collect(),
@@ -36,7 +33,7 @@ fn sample_job(task_count: u64) -> PersistedJob {
 }
 
 #[test]
-fn concurrent_500_progress_updates_keep_reads_responsive() {
+fn concurrent_500_task_updates_keep_reads_responsive() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(JobStore::open(&temp.path().join("jobs.sqlite3")).expect("open store"));
     store.save_job(&sample_job(500)).expect("save job");
@@ -49,8 +46,8 @@ fn concurrent_500_progress_updates_keep_reads_responsive() {
         handles.push(thread::spawn(move || {
             barrier.wait();
             store
-                .update_task_progress(&TaskId(index + 1), index + 1)
-                .expect("update task progress");
+                .update_task_state(&TaskId(index + 1), &TaskState::Completed, None)
+                .expect("complete task");
         }));
     }
 
@@ -72,19 +69,19 @@ fn concurrent_500_progress_updates_keep_reads_responsive() {
         handle.join().expect("writer thread");
     }
 
-    thread::sleep(Duration::from_millis(100));
+    store.flush().expect("commit all updates");
 
     let loaded = store
         .load_job(&JobId(1))
         .expect("load persisted job")
         .expect("job should exist");
-    let progressed = loaded
+    let completed = loaded
         .tasks
         .iter()
-        .filter(|task| task.bytes_completed > 0)
+        .filter(|task| task.state == TaskState::Completed)
         .count();
 
-    assert_eq!(progressed, 500);
+    assert_eq!(completed, 500);
     assert!(
         max_read_latency < Duration::from_millis(250),
         "read-side latency regressed to {:?}",

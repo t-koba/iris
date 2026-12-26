@@ -63,7 +63,7 @@ impl JobStoreRepository {
         identity: &str,
     ) -> Result<(), JobStoreError> {
         // The file may be installed immediately after this acknowledgement.
-        // Unlike ordinary progress rows, this proof must survive a power loss.
+        // Unlike ordinary job state, this proof must survive a power loss.
         let result = self.full_sync(|| {
             Ok(self.conn.execute(
                 "UPDATE persisted_range_sessions SET file_identity = ?1

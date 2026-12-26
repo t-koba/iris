@@ -106,8 +106,6 @@ pub fn start_pending_file_operation_with_undo_action(
         max_in_flight,
     ));
 
-    // Persisting walks the sources to record their sizes, which can take long for big folders
-    // or network shares; do it off the UI thread and start the transfers when it is stored.
     Task::perform(
         async move {
             let persisted_job_id = job_id.clone();

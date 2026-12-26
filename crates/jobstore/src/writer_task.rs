@@ -64,10 +64,6 @@ enum WriteCommand {
         job: PersistedJob,
         ack: mpsc::Sender<Result<(), JobStoreError>>,
     },
-    UpdateTaskProgress {
-        task_id: TaskId,
-        bytes_completed: u64,
-    },
     UpdateTaskState {
         task_id: TaskId,
         state: TaskState,
@@ -333,15 +329,6 @@ impl JobStore {
         }
     }
 
-    pub fn update_task_progress(
-        &self,
-        task_id: &TaskId,
-        bytes_completed: u64,
-    ) -> Result<(), JobStoreError> {
-        self.writer
-            .update_task_progress(task_id.clone(), bytes_completed)
-    }
-
     pub fn update_task_state(
         &self,
         task_id: &TaskId,
@@ -558,17 +545,6 @@ impl JobStoreWriterTask {
         self.send_with_ack(|ack| WriteCommand::SaveJob { job, ack })
     }
 
-    fn update_task_progress(
-        &self,
-        task_id: TaskId,
-        bytes_completed: u64,
-    ) -> Result<(), JobStoreError> {
-        self.send(WriteCommand::UpdateTaskProgress {
-            task_id,
-            bytes_completed,
-        })
-    }
-
     fn update_task_state(
         &self,
         task_id: TaskId,
@@ -682,7 +658,6 @@ fn collect_batch(
 fn batch_keep_mask(batch: &[WriteCommand]) -> Vec<bool> {
     #[derive(Hash, PartialEq, Eq)]
     enum Key<'a> {
-        Progress(&'a TaskId),
         Job(&'a JobId),
         Chunk(&'a JobId, u64, u64),
     }
@@ -691,7 +666,6 @@ fn batch_keep_mask(batch: &[WriteCommand]) -> Vec<bool> {
     let mut keep = vec![true; batch.len()];
     for (command, retain) in batch.iter().zip(&mut keep).rev() {
         let key = match command {
-            WriteCommand::UpdateTaskProgress { task_id, .. } => Key::Progress(task_id),
             WriteCommand::UpdateJobState { job_id, state, .. }
                 if !matches!(state, JobState::Completed | JobState::Canceled) =>
             {
@@ -755,10 +729,6 @@ fn apply_command(
         WriteCommand::SaveJob { job, ack } => {
             send_repository_result(ack, repository.save_job(&job))
         }
-        WriteCommand::UpdateTaskProgress {
-            task_id,
-            bytes_completed,
-        } => repository.update_task_progress(&task_id, bytes_completed),
         WriteCommand::UpdateTaskState {
             task_id,
             state,
