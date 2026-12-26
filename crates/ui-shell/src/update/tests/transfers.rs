@@ -175,6 +175,40 @@ async fn unguarded_remote_copy_is_not_journaled_and_completion_explains_why() {
 }
 
 #[tokio::test]
+async fn retained_move_explains_recovery_instead_of_recording_undo() {
+    let mut state = AppState::default();
+    let job_id = running_transfer(&mut state, 1, 1);
+    let pending = state.pending_operation.as_mut().unwrap();
+    pending.is_move = true;
+    pending.retained_move = true;
+    pending.undo_action = Some(PendingUndoAction::RecordTransfer);
+    let _ = process_pending_operation(&mut state);
+    let task = update(
+        &mut state,
+        Message::PendingItemCompleted(
+            job_id,
+            0,
+            0,
+            Ok(crate::messages::PendingItemResult {
+                bytes_completed: 5,
+                applied: true,
+                installed_path: Some("/dst/0".into()),
+                undoable: false,
+                exact_move: None,
+                install_receipt: None,
+                drive_overwrite_undo_recorded: false,
+            }),
+        ),
+    );
+    drain_completion_tasks(task, &mut state).await;
+    assert!(state.undo_journal.peek_undo().is_none());
+    assert_eq!(
+        state.notifications.last().unwrap().message,
+        tr("file-operation-completed-retained-move-body")
+    );
+}
+
+#[tokio::test]
 async fn drive_overwrite_receipt_does_not_report_copy_undo_unavailable() {
     let mut state = AppState::default();
     let job_id = running_transfer(&mut state, 1, 1);

@@ -2,7 +2,6 @@ use super::*;
 use crate::i18n::{tr, tr_with};
 use crate::state::PendingUndoAction;
 use crate::undo::UndoableOp;
-use crate::update::undo_ops::is_remote_undo_path;
 
 pub fn start_pending_file_operation(
     state: &mut AppState,
@@ -341,16 +340,9 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
     let Some(pending) = state.pending_operation.take() else {
         return Task::none();
     };
-    let copy_undo_unavailable = !pending.is_move
-        && (pending.copy_undo_unavailable
-            || pending.applied_items().any(|(index, item)| {
-                !pending.drive_overwrite_receipts.contains(&index)
-                    && !item.undoable
-                    && item
-                        .installed_path
-                        .as_deref()
-                        .is_some_and(|path| is_remote_undo_path(Path::new(path)))
-            }));
+    let undo_unavailable = pending
+        .applied_items()
+        .any(|(index, item)| !item.undoable && !pending.drive_overwrite_receipts.contains(&index));
     let mut completion_tasks = vec![Task::done(Message::Refresh)];
     match &pending.undo_action {
         Some(PendingUndoAction::RecordTransfer) => {
@@ -419,10 +411,16 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
     }
     app_runtime().complete_job(&pending.job_id);
     completion_tasks.push(retire_uploads(&pending.job_id));
-    let completion_body = if copy_undo_unavailable {
-        tr("file-operation-completed-copy-undo-unavailable-body")
-    } else {
+    let completion_body = if !undo_unavailable
+        || matches!(pending.undo_action, Some(PendingUndoAction::PushRedo(_)))
+    {
         tr("file-operation-completed-body")
+    } else if pending.retained_move {
+        tr("file-operation-completed-retained-move-body")
+    } else if pending.is_move {
+        tr("file-operation-completed-move-undo-unavailable-body")
+    } else {
+        tr("file-operation-completed-copy-undo-unavailable-body")
     };
     state.add_notification(
         NotificationSeverity::Info,

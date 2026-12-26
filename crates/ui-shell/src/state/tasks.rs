@@ -257,8 +257,6 @@ pub struct PendingFileOperation {
     /// Exact native moves confirmed in this session, indexed by task.
     pub(crate) exact_moves: HashMap<usize, Box<iris_core_domain::types::operation::ExactMove>>,
     pub(crate) install_receipts: HashMap<usize, crate::undo::InstallReceipt>,
-    /// A copy completed without enough evidence to reverse it safely.
-    pub(crate) copy_undo_unavailable: bool,
     /// Applied items whose copy overwrite has a separate Drive restore receipt.
     pub(crate) drive_overwrite_receipts: BTreeSet<usize>,
     /// Exact Drive IDs shown in a conflict, kept across in-session retries.
@@ -294,7 +292,6 @@ impl PendingFileOperation {
             failure_titles: HashMap::new(),
             exact_moves: HashMap::new(),
             install_receipts: HashMap::new(),
-            copy_undo_unavailable: false,
             drive_overwrite_receipts: BTreeSet::new(),
             drive_targets: HashMap::new(),
             drive_move_retries: HashMap::new(),

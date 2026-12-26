@@ -21,7 +21,7 @@ Verify the matching `.sha256` file before installation. Read the OS warnings at 
 This is Iris's first public release. **Keep backups of irreplaceable data** and try operations on disposable copies first. Available operations vary by connection.
 
 - **Deletion:** Check the paths and whether deletion is permanent before confirming. If Trash becomes unavailable, Iris stops rather than deleting permanently. For large selections Iris previews only the first five paths.
-- **Moves:** For copy-then-delete moves, Iris checks the destination before deleting the source. S3 moves cannot be undone and require a non-null version ID on standard AWS endpoints.
+- **Moves:** Iris tells you when Undo is unavailable and where to find retained originals on Windows. For copy-then-delete moves, Iris checks the destination before deleting the source. S3 moves cannot be undone and require a non-null version ID on standard AWS endpoints.
 - **Overwrites:** Overwrite applies only to the conflict shown unless you choose Overwrite all. A file that appears after a free-name check is not an approved overwrite. Iris compares file sizes and modification times independently. Missing sizes no longer appear as zero. Allow extra space for the previous contents on local disks and NFS. On Linux and macOS, overwrites need a private staging folder. On Unix NFS mounts, copying to a new name requires hard links; Iris refuses renames it cannot protect. Custom S3 endpoints need confirmed conditional writes for new files. If recovery fails, check the backup location in the error before retrying.
 - **Links:** Iris copies local symbolic links as links or refuses them rather than uploading their targets. Folder merges and overwrites do not follow local destination links. On macOS, restoring from Trash leaves any new entry at the original path untouched, even a broken link.
 - **Interrupted transfers:** After restarting, reconnect the drive or account (same drive letter on Windows), then choose **Resume** in **Jobs**. Undo covers only files transferred after resuming. Wait for each Undo or Redo to finish. On Linux, undoing a file copy requires a user-owned Trash on the same filesystem.
@@ -56,7 +56,7 @@ Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読�
 初めての公開リリースです。**重要なデータはバックアップ**し、まず不要なコピーで操作を試してください。接続先によって利用できる操作が異なります。
 
 - **削除:** 確認画面でパスと完全削除かどうかを確認してください。ゴミ箱が利用できなくなっても、完全削除に切り替えず停止します。多数選択した場合、表示されるパスは先頭の 5 件のみです。
-- **移動:** コピー後に元を削除する場合、削除前にコピー先を検証します。S3 の移動は元に戻せません。標準 AWS エンドポイントでは null ではないバージョン ID が必要です。
+- **移動:** 取り消せない移動や Windows で保持した原本の復元方法を完了時にお知らせします。 コピー後に元を削除する場合、削除前にコピー先を検証します。S3 の移動は元に戻せません。標準 AWS エンドポイントでは null ではないバージョン ID が必要です。
 - **上書き:** 「すべて上書き」を選ばない限り、上書きは表示中の競合だけに適用されます。空いていた名前に転送開始前にファイルが作られても、自動では上書きしません。サイズと更新日時を別々に比較し、サイズが不明なときは 0 と表示しません。Linux・macOS の NFS で新規コピーにはハードリンクが必要で、上書きを防げない名前変更は行いません。カスタム S3 で新規作成するには条件付き書き込みの対応確認が必要です。ローカルディスクと NFS では元の内容を保存する空き容量が必要です。Linux と macOS では所有者専用の一時フォルダーも必要です。復元に失敗したら、再試行前にエラーに表示されたバックアップ先を確認してください。
 - **リンク:** ローカルのシンボリックリンクはリンクとしてコピーできない場合、リンク先をアップロードせずエラーにします。フォルダーの統合や上書きでは転送先のローカルリンクをたどりません。macOS ではゴミ箱から戻す際、元の場所に同名の項目があれば、リンク切れでも置き換えません。
 - **中断した転送:** 再起動後、ドライブやアカウントに再接続し（Windows では元のドライブ文字を使用）、ジョブから再開してください。元に戻せるのは再開後に転送したファイルだけです。取り消しややり直しは完了を待ってから次の操作を行ってください。Linux でファイルのコピーを取り消すには同じファイルシステム上に本人専用のゴミ箱が必要です。
