@@ -27,14 +27,20 @@ This is Iris's first public release. **Keep backups of irreplaceable data** and 
 
 ### Transfers and recovery
 
-If a stream to local storage exceeds its declared size, Iris stops the write instead of waiting for the source to close. When a transfer finishes, Iris refreshes affected folders in both panes. **Jobs** shows transfer progress. At “Finishing…”, Iris has read all the bytes but may still be saving or checking the copy. Reads and transfers pause at safe checkpoints. A move can finish verification while paused, but waits before removing the original. On Linux and macOS, Iris keeps the original if it detects changes to the copy during the final save or before moving the original to Trash. Cancel doesn’t roll back completed files. If a move stops, **check both locations** before retrying.
+**If a move stops, check both locations before retrying.** Cancel leaves completed files in place. Iris refreshes affected folders in both panes.
 
-After restarting, reconnect the drive or account (same drive letter on Windows), then choose **Resume** in **Jobs**. Undo covers only files transferred after resuming. Wait for each Undo or Redo to finish. On Linux, undoing a file copy requires a user-owned Trash on the same filesystem.
+- **Jobs:** “Finishing…” means Iris may still be saving or checking the copy. Pause takes effect at a safe checkpoint. A paused move waits for Resume before removing the original.
+- **After restarting:** Reconnect the drive or account (same drive letter on Windows), then choose **Jobs → Resume**. Undo covers only files transferred after resuming. Let each Undo or Redo finish before starting another.
+- **Linux and macOS:** When moving a regular file to a new name on another disk, Iris saves and verifies the copy before sending the original to Trash. It keeps the original if it detects a change to the copy. Overwrites need a private staging folder. New files on NFS require hard links. On Linux, undoing a copy requires a user-owned Trash on the same filesystem.
+- **Windows:** Confirm each file separately when moving between NTFS and a mapped share. Use recovery, not Undo: restore local originals via **Jobs → View Move records**. On the share, rename the `.iris-recovery` file back to its original name.
 
-Select an SFTP location again to reconnect if the server closes the SFTP session or the SSH connection. Setup times out after 30 seconds. Whole-file SFTP downloads can request several blocks at once. For mounted SMB/NFS shares, enable SSH transfers **only if both paths refer to the same files and changes are visible in both directions**. Eligible copies and moves use SFTP in either direction. Uploads check that SSH can see the temporary file on the share before reading your data. If the SSH server lacks write synchronization, Moves use the mount. If synchronization fails after upload, Iris stops and keeps the original. On Linux and macOS, Iris verifies downloads for Moves against the data it read from the share. It uses the mount if it cannot open the original over SSH through a temporary hard link. When moving to a share over SSH, Iris reads back the uploaded file over the network while checking it against the original.
+### SFTP and mounted shares
 
-- **Linux and macOS:** For regular files on local disks, Iris checks that both paths are on the same filesystem before choosing a direct rename. Moving a regular file to a new name on another disk verifies and saves the copy before sending the original to Trash. Overwrites require a private staging folder. New files on NFS require hard links.
-- **Windows:** Confirm each file separately when moving between NTFS and a mapped share. Retained originals use recovery, not Undo. Restore a local original via **Jobs → View Move records**. On the share, rename the `.iris-recovery` file back to its original name.
+Direct SFTP browsing is read-only. If disconnected, select the location again. Connection setup times out after 30 seconds.
+
+For mounted SMB/NFS shares, **enable SSH transfers only if both paths refer to the same files and changes are visible in both directions**. Eligible copies and moves use SFTP in either direction. Iris checks the temporary upload file through both paths before sending your data.
+
+Moving to a share can involve reading the upload back over the network. If the SSH server lacks write synchronization, Iris uses the mount instead. If synchronization fails after upload, Iris keeps the original. Moving from a share uses the mount if SSH can’t open a temporary hard link to the original.
 
 ## Tested environments
 
@@ -71,14 +77,20 @@ Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読�
 
 #### 転送と復旧
 
-ローカルへの書き込み中に受信データが申告サイズを超えると、受信終了を待たずに書き込みを中止します。転送終了時に両ペインで該当フォルダーの表示を更新します。進捗は「ジョブ」で確認できます。「完了処理中…」では、読み取りが終わってもコピーの保存や照合が続いていることがあります。読み取りや転送は安全に中断できる時点で一時停止します。移動中は照合が終わっても、再開するまで元ファイルの削除を待ちます。Linux と macOS では移動先のコピーの保存中や元ファイルをゴミ箱に入れる前にコピーの変更を検出すると、元ファイルを残します。キャンセルしても転送済みのファイルは残ります。移動が中断した場合は再試行の前に**移動元と移動先の両方を確認**してください。
+**移動が中断したら、再試行の前に移動元と移動先の両方を確認してください。** キャンセルしても転送済みのファイルは残ります。転送終了時には両ペインで該当フォルダーの表示を更新します。
 
-再起動後はドライブやアカウントに再接続し（Windows では同じドライブ文字）、「ジョブ」で「再開」を選びます。元に戻せるのは再開後の転送分だけです。「元に戻す」「やり直す」は 1 回ずつ完了を待ってください。Linux でコピーを元に戻すには、同じファイルシステム上に自分が所有するゴミ箱が必要です。
-
-SFTP セッションまたは SSH 接続が切れたら SFTP 接続先を再選択して再接続できます。接続の待ち時間は 30 秒です。SFTP でファイル全体を読み込むときは複数のブロックを並行して要求できます。マウントした SMB/NFS 共有では、**両方のパスが同じファイルを指し、変更が双方向に反映される場合に限り** SSH 転送を有効にしてください。条件を満たすコピーや移動は双方向に SFTP を使います。アップロードでは原本を読み込む前に、共有上の一時ファイルが SSH からも見えることを確認します。SSH サーバーが書き込みの同期に対応しない場合、共有への移動にはマウントを使います。転送後の同期に失敗した場合は移動を中止し、原本を残します。Linux と macOS では共有から移動する際、保存したファイルを共有から読み取ったデータと照合します。一時ハードリンクを SSH から開けない場合はマウントを使います。SSH 経由で共有へ移動するときは、転送したファイルをネットワーク経由で読み戻しながら元ファイルと照合します。
-
-- **Linux・macOS:** ローカルディスク上の通常ファイルは、同一ファイルシステム上と確認できた場合に直接の名前変更を選びます。通常ファイルを別のディスクの新しい名前に移動する場合は、コピーを照合・保存してから原本をゴミ箱に移します。上書きには非公開の作業フォルダー、NFS での新規作成にはハードリンクが必要です。
+- **ジョブ:** 「完了処理中…」ではコピーの保存や照合が続いていることがあります。一時停止は安全に中断できる時点で有効になります。移動を一時停止した場合は再開するまで元ファイルを削除しません。
+- **再起動後:** ドライブやアカウントに再接続し（Windows では同じドライブ文字）、「ジョブ」で「再開」を選びます。元に戻せるのは再開後の転送分だけです。「元に戻す」「やり直す」は 1 回ずつ完了を待ってください。
+- **Linux・macOS:** 通常ファイルを別のディスクの新しい名前に移動するときは、コピーを保存・照合してから原本をゴミ箱に移します。コピーの変更を検出すると原本を残します。上書きには非公開の作業フォルダー、NFS での新規作成にはハードリンクが必要です。Linux でコピーを元に戻すには、同じファイルシステム上に自分が所有するゴミ箱が必要です。
 - **Windows:** NTFS と共有ドライブの間で移動するときはファイルごとに確認します。保持した原本は「元に戻す」ではなく、ローカルなら「ジョブ」→「移動記録を表示」から復元します。共有上では `.iris-recovery` の付いたファイルを元の名前に戻してください。
+
+#### SFTP とマウントした共有
+
+SFTP への直接接続は読み取り専用です。切断されたら接続先を選び直してください。接続の待ち時間は 30 秒です。
+
+マウントした SMB/NFS 共有では、**両方のパスが同じファイルを指し、変更が双方向に反映される場合に限り** SSH 転送を有効にしてください。条件を満たすコピーや移動は双方向に SFTP を使います。アップロード前に両方のパスから一時ファイルを確認します。
+
+共有へ移動するときは、照合のためにネットワーク経由でファイルを読み戻すことがあります。SSH サーバーが書き込みの同期に対応しない場合はマウントを使い、転送後の同期に失敗した場合は原本を残します。共有からの移動で原本への一時ハードリンクを SSH から開けない場合はマウントを使います。
 
 ### テスト済み環境
 
