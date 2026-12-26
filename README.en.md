@@ -25,6 +25,11 @@ of photos, RAW images, video, and PDFs.
   silently download cloud files; use a built-in remote connection for supported services.
 - **Filters:** fuzzy name matching, type, size, date, camera and lens, GPS bounds on a map, PDF
   text, and recursive subfolder search.
+- When copying over a local file, Iris needs read and write access and temporary space for
+  both versions. It updates the existing file in place to keep permissions, and tries to
+  restore the original bytes on write failure. This is not atomic. If recovery fails, check
+  the reported `.iris-write-…/original` in the destination folder before retrying. A crash may
+  leave incomplete files. Do not edit the destination during transfer. Network mounts differ.
 - **File operations:** copy and move (move is copy, verify, then delete the source),
   pause/resume/cancel, resume after restart for jobs saved to disk, conflict handling, undo, and redo.
   S3 file moves are supported only on standard AWS endpoints when the source has a nonempty, non-`null`

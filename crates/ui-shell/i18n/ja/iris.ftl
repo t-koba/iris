@@ -282,6 +282,7 @@ backend-error-storage-full = ストレージの空き容量がありません。
 backend-error-unsupported = このバックエンドはその操作に対応していません。
 backend-error-drive-source-move-unsupported = Google Drive API には元ファイルのリビジョンを条件にして削除する方法が文書化されていないため、Iris は別のバックエンドへの安全な Move を実行できません。項目を Copy してから明示的に削除するか、同じ Drive 内で移動してください。
 backend-error-drive-existing-target-move-unsupported = 既存の Google Drive ファイルへの Move を安全に完了できませんでした。既存の保存先は変更されていません。続行するには項目をコピーし、保存先を確認してから、必要な場合に限り元の項目を手動で削除してください。
+backend-error-recovery-file = 再試行する前に転送先を確認してください。転送先フォルダーに復旧用ファイルが残っています:
 backend-error-unsafe-merge = 転送先にリンク、ジャンクション、またはフォルダー以外の項目があるため、フォルダーを統合できません。
 backend-error-link-unsupported = シンボリックリンクまたはジャンクションを転送できません。リンク先の内容はコピーしていません。
 backend-error-cross-backend-move-unsupported = 異なるバックエンドへコピーした後、コピー元が変更された可能性があるため、Iris はコピー元を安全に削除できません。項目をコピーして保存先を確認したうえで、必要なら元の項目を手動で削除してください。

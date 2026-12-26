@@ -364,9 +364,10 @@ impl BackendAdapter for LocalFsAdapter {
         reject_pinned_path_operation(dst)?;
         let dst_path = self.resolve(dst)?;
         self.check_conflict_support(&on_conflict)?;
+        let mode = on_conflict.clone();
         // Range sessions always stage, including overwrite, so their ownership contract holds.
         let staging = tokio::task::spawn_blocking(move || {
-            let target = WriteDestination::new(&dst_path, &ConflictResolution::Fail)?;
+            let target = WriteDestination::new_streamed(&dst_path, &mode, true)?;
             // On Windows `new_staged` exclusively precreates the empty payload
             // file so the private DACL exists before any payload bytes; reopen
             // the bound handle without creation and verify its identity before
@@ -478,13 +479,19 @@ impl BackendAdapter for LocalFsAdapter {
 
         self.check_conflict_support(&options.on_conflict)?;
         Self::early_conflict(&dst_path, &dst.display_path, &options.on_conflict)?;
+        let stage_overwrite = !self.network_mount;
         let can_clone = self.can_clone;
         let copy_display = dst.display_path.clone();
         // The worker owns staging until copying and installation finish, even if the caller
         // cancels its future. No detached copy can outlive cleanup and recreate its paths.
         let (installed, id) = tokio::task::spawn_blocking(move || {
             Self::early_conflict(&dst_path, &copy_display, &options.on_conflict)?;
-            let target = WriteDestination::new(&dst_path, &options.on_conflict)?;
+            let target =
+                WriteDestination::new_streamed(&dst_path, &options.on_conflict, stage_overwrite)?;
+            if matches!(options.on_conflict, ConflictResolution::Overwrite) {
+                ensure_distinct_files(&src_path, &dst_path)
+                    .map_err(|error| BackendError::Internal(Box::new(error)))?;
+            }
             let install = |target: WriteDestination| {
                 let id = target.install_id(&options.on_conflict);
                 target

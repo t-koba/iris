@@ -510,6 +510,7 @@ pub(crate) struct BackendErrorGuidance {
     drive_existing_target_move_unsupported: String,
     link_unsupported: String,
     unsafe_merge: String,
+    recovery_file: String,
     cross_backend_move_unsupported: String,
     conflict: String,
     internal: String,
@@ -535,6 +536,7 @@ impl BackendErrorGuidance {
             drive_existing_target_move_unsupported: tr(
                 "backend-error-drive-existing-target-move-unsupported",
             ),
+            recovery_file: tr("backend-error-recovery-file"),
             unsafe_merge: tr("backend-error-unsafe-merge"),
             link_unsupported: tr("backend-error-link-unsupported"),
             cross_backend_move_unsupported: tr("backend-error-cross-backend-move-unsupported"),
@@ -574,7 +576,13 @@ impl BackendErrorGuidance {
             }
             BackendError::Unsupported { .. } => &self.unsupported,
             BackendError::Conflict { .. } => &self.conflict,
-            BackendError::Internal(_) => &self.internal,
+            BackendError::Internal(inner) => {
+                if let Some(file) = inner.downcast_ref::<iris_backends::localfs::BackupRemaining>()
+                {
+                    return format!("{} {}", self.recovery_file, file.0);
+                }
+                &self.internal
+            }
         }
         .clone()
     }
@@ -639,6 +647,9 @@ fn relay_transfer_error(error: BackendError, guidance: &BackendErrorGuidance) ->
     // BackendError's Display prefixes Internal errors, while the job driver recognizes
     // this bare cancellation marker. Normalize only the adapter's exact representation.
     if let BackendError::Internal(inner) = &error {
+        if inner.is::<iris_backends::localfs::BackupRemaining>() {
+            return guidance.format_backend(error);
+        }
         if inner.downcast_ref::<std::io::Error>().is_some_and(|error| {
             error.kind() == std::io::ErrorKind::Interrupted
                 && error.to_string() == "transfer canceled"

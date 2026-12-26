@@ -3,6 +3,8 @@ use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
 use iris_core_domain::types::options::ConflictResolution;
 use iris_platform_integration::path::numbered_sibling_path;
+use std::fs::File;
+use std::io::{self, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -372,10 +374,10 @@ fn commit_staged_overwrite(
         // then update the verified object in place. A disappeared or replaced
         // target fails closed without creating a parent-DACL file or touching
         // the racer.
-        return copy_staged_into_verified(src, dst, expected_id);
+        return copy_staged_into_place(src, dst, Some(expected_id));
     }
     match std::fs::symlink_metadata(dst) {
-        Ok(_) => copy_staged_into_place(src, dst),
+        Ok(_) => copy_staged_into_place(src, dst, None),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let install = rename_no_replace(src, dst);
             match install {
@@ -384,7 +386,7 @@ fn commit_staged_overwrite(
                     if error.kind() == std::io::ErrorKind::AlreadyExists || is_occupied(dst) =>
                 {
                     // Never replace a racer with the stage file's inherited metadata.
-                    copy_staged_into_place(src, dst)
+                    copy_staged_into_place(src, dst, None)
                 }
                 Err(error) => Err(BackendError::Internal(Box::new(error))),
             }
@@ -407,7 +409,7 @@ fn commit_staged_overwrite(
         // then update the verified object in place. A disappeared or replaced
         // target fails closed without creating a parent-DACL file or touching
         // the racer.
-        return copy_staged_into_verified(src, dst, expected_id);
+        return copy_staged_into_place(src, dst, Some(expected_id));
     }
     let (stage_id, parent_id) = match (expected_stage, expected_parent) {
         (Some(stage), Some(parent)) => (stage, parent),
@@ -419,7 +421,7 @@ fn commit_staged_overwrite(
         }
     };
     match std::fs::symlink_metadata(dst) {
-        Ok(_) => copy_staged_into_place(src, dst),
+        Ok(_) => copy_staged_into_place(src, dst, None),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let install = crate::common::finalize_staged_absent(
                 src,
@@ -433,7 +435,7 @@ fn commit_staged_overwrite(
                     if error.kind() == std::io::ErrorKind::AlreadyExists || is_occupied(dst) =>
                 {
                     // Never replace a racer with the stage file's inherited metadata.
-                    copy_staged_into_place(src, dst)
+                    copy_staged_into_place(src, dst, None)
                 }
                 Err(error) => Err(BackendError::Internal(Box::new(error))),
             }
@@ -617,96 +619,89 @@ fn stable_id_from_opened_target(
     }
 }
 
-/// Copy staged bytes into the exact destination object selected at staging
-/// time. The destination is reopened no-follow and its handle identity is
-/// compared on that same handle before any truncation. Disappearance or a
-/// changed identity fails closed without creating a new file or modifying the
-/// replacement.
-fn copy_staged_into_verified(
+fn copy_staged_into_place(
     src: &Path,
     dst: &Path,
-    expected: &StableId,
+    expected: Option<&StableId>,
 ) -> Result<(), BackendError> {
-    let mut staged = std::fs::File::open(src).map_err(|e| BackendError::Internal(Box::new(e)))?;
-    let mut target = iris_platform_integration::copy::open_destination_nofollow(dst, false)
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-    let metadata = target
-        .metadata()
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-    #[cfg(windows)]
-    let is_regular = {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        metadata.is_file()
-            && metadata.file_attributes()
-                & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
-                == 0
-    };
-    #[cfg(not(windows))]
-    let is_regular = metadata.is_file();
-    if !is_regular {
-        return Err(BackendError::Internal(Box::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "staged overwrite destination is not a regular file: {}",
-                dst.display()
-            ),
-        ))));
+    let mut staged = File::open(src).map_err(internal)?;
+    let mut target =
+        iris_platform_integration::copy::open_for_replacement(dst).map_err(internal)?;
+    if let Some(id) = expected {
+        if stable_id_from_opened_target(dst, &target)? != *id {
+            return Err(internal(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged overwrite destination identity changed",
+            )));
+        }
     }
-    let actual = stable_id_from_opened_target(dst, &target)?;
-    if actual != *expected {
-        return Err(BackendError::Internal(Box::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "staged overwrite destination identity changed: {}",
-                dst.display()
-            ),
-        ))));
-    }
-    target
-        .set_len(0)
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-    std::io::copy(&mut staged, &mut target).map_err(|e| BackendError::Internal(Box::new(e)))?;
-    Ok(())
+    // Serialize cooperating writers across the entire backup and commit.
+    target.try_lock().map_err(|e| internal(e.into()))?;
+    let size = staged.metadata().map_err(internal)?.len();
+    replace_contents(&mut target, &src.with_file_name("original"), |file| {
+        write_exact_contents(&mut staged, file, size)
+    })
 }
 
-/// Copy staged bytes into the existing destination file object.
-///
-/// Open the existing destination without following a newly substituted link,
-/// validate the opened handle as a regular file, and only then truncate and copy.
-/// Staging keeps the target file's mode, ACLs, xattrs and other security
-/// metadata attached to its file object; it does not make the final in-place
-/// commit atomic, so an I/O error during commit can leave partial new contents.
-fn copy_staged_into_place(src: &Path, dst: &Path) -> Result<(), BackendError> {
-    let mut staged = std::fs::File::open(src).map_err(|e| BackendError::Internal(Box::new(e)))?;
-    let mut target = iris_platform_integration::copy::open_destination_nofollow(dst, false)
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-    let metadata = target
-        .metadata()
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-    #[cfg(windows)]
-    let is_regular = {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-    };
-    #[cfg(not(windows))]
-    let is_regular = metadata.is_file();
-    if !is_regular {
-        return Err(BackendError::Internal(Box::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "staged overwrite destination is not a regular file: {}",
-                dst.display()
-            ),
-        ))));
+fn internal(error: io::Error) -> BackendError {
+    match error.kind() {
+        io::ErrorKind::StorageFull => BackendError::StorageFull,
+        _ => BackendError::Internal(Box::new(error)),
     }
-    target
-        .set_len(0)
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-    std::io::copy(&mut staged, &mut target).map_err(|e| BackendError::Internal(Box::new(e)))?;
-    Ok(())
+}
+
+fn write_exact_contents(input: &mut File, output: &mut File, size: u64) -> io::Result<()> {
+    output.rewind()?;
+    if io::copy(input, output)? != size {
+        return Err(io::Error::other("file size changed during replacement"));
+    }
+    output.set_len(size)?;
+    output.sync_all()
+}
+
+/// The backup is inside the private staging directory. Never rename over the
+/// destination: its identity, ACLs and other file-object metadata must survive.
+fn replace_contents(
+    target: &mut File,
+    backup_path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), BackendError> {
+    let meta = target.metadata().map_err(internal)?;
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut original = options
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(backup_path)
+        .map_err(internal)?;
+    let result = match write_exact_contents(target, &mut original, meta.len()) {
+        Err(error) => Err(internal(error)),
+        Ok(()) => match write(target) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if original
+                    .rewind()
+                    .and_then(|_| write_exact_contents(&mut original, target, meta.len()))
+                    .is_err()
+                {
+                    // Drop only removes the staged payload and an empty directory.
+                    return Err(backup_remaining(backup_path));
+                }
+                if let Ok(time) = meta.modified() {
+                    let _ = target.set_modified(time);
+                }
+                Err(internal(error))
+            }
+        },
+    };
+    drop(original);
+    std::fs::remove_file(backup_path).map_err(|_| backup_remaining(backup_path))?;
+    result
 }
 
 pub(super) fn install_with_conflict(
@@ -775,4 +770,45 @@ pub(super) fn install_with_conflict_using(
             }
         }
     }
+}
+
+#[derive(Debug)]
+pub struct BackupRemaining(pub String);
+
+impl std::fmt::Display for BackupRemaining {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Check destination and recovery file in its folder: {}",
+            self.0
+        )
+    }
+}
+impl std::error::Error for BackupRemaining {}
+
+fn backup_remaining(path: &Path) -> BackendError {
+    let relative = path
+        .ancestors()
+        .nth(2)
+        .and_then(|base| path.strip_prefix(base).ok())
+        .unwrap_or(path);
+    BackendError::Internal(Box::new(BackupRemaining(relative.display().to_string())))
+}
+
+#[test]
+fn failed_commit_restores_the_original_after_partial_progress() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live");
+    let backup = dir.path().join("original");
+    std::fs::write(&path, b"old").unwrap();
+    let mut file = File::options().read(true).write(true).open(&path).unwrap();
+    let result = replace_contents(&mut file, &backup, |file| {
+        file.rewind()?;
+        file.write_all(b"longer but incomplete")?;
+        Err(io::ErrorKind::StorageFull.into())
+    });
+    assert!(matches!(result, Err(BackendError::StorageFull)));
+    assert_eq!(std::fs::read(path).unwrap(), b"old");
+    assert!(!backup.exists());
 }

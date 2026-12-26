@@ -191,7 +191,15 @@ fn copy_open_handles_after_preflight(
 /// before inspecting the actual handle. Never block waiting for a FIFO reader.
 pub fn open_destination_nofollow(dst: &Path, create: bool) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(create);
+    open_regular(dst, options.write(true).create(create))
+}
+
+/// Open an existing file for same-handle backup and replacement.
+pub fn open_for_replacement(dst: &Path) -> io::Result<std::fs::File> {
+    open_regular(dst, std::fs::OpenOptions::new().read(true).write(true))
+}
+
+fn open_regular(dst: &Path, options: &mut std::fs::OpenOptions) -> io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use rustix::fs::OFlags;
