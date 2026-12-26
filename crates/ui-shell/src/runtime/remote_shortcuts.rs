@@ -115,7 +115,16 @@ impl AppRuntime {
             _ => return None,
         };
         mapping.validate().ok()?;
-        let meta = tokio::fs::symlink_metadata(path).await.ok()?;
+        // Verified Moves already hold the selected inode. A second mount
+        // lookup could describe a replacement, not the file behind the alias.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let pinned = verification.map(|guard| guard.metadata());
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let pinned = None;
+        let meta = match pinned {
+            Some(meta) => meta,
+            None => &tokio::fs::symlink_metadata(path).await.ok()?,
+        };
         if !meta.is_file() {
             return None;
         }
