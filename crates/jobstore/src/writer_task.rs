@@ -169,12 +169,11 @@ impl JobSlots {
                 Err(TryLockError::Error(error)) => return Err(error.into()),
             }
         }
-        if slots.is_empty() || !candidates.is_empty() {
+        let (Some((&slot, _)), true) = (slots.first_key_value(), candidates.is_empty()) else {
             return Err(std::io::Error::other("no usable journal slot").into());
-        }
+        };
         // Cleanup-only rows are not in the UI's job list. Reserve their IDs
         // from a fresh read after the slot lock excludes other writers.
-        let slot = *slots.first_key_value().unwrap().0;
         let mut allocated_through = slot * SLOT_SIZE;
         for (id, finished) in repo.job_ids()? {
             let owner = id.0 / SLOT_SIZE;
