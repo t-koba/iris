@@ -1,4 +1,3 @@
-#[cfg(any(feature = "video", all(feature = "pdf", not(target_os = "macos"))))]
 use crate::io::binary_reader::{RemoteRangeReader, RemoteWindowSource};
 use crate::pipeline_memory::{
     read_full_with_prefix_with_budget, should_fallback_to_temp_file, BufferedInput,
@@ -298,66 +297,32 @@ impl ThumbnailPipeline {
                     operation: "raw embedded preview missing",
                 })
             }
-            Some(MediaFormat::Pdf) => {
-                #[cfg(all(feature = "pdf", not(target_os = "macos")))]
-                if let Some(len) =
-                    current_range_size(backend.as_ref(), object, source_size, cancel_token).await?
-                {
-                    let max_dimension = hint.max_dimension;
-                    let thumbnail = with_remote_range_reader(
-                        backend,
-                        object,
-                        len,
-                        cancel_token,
-                        move |reader, path, _| {
-                            pdf::render_first_page_from_reader(reader, path, max_dimension)
-                        },
-                    )
-                    .await?;
-                    return local_thumbnail_result(
-                        thumbnail,
-                        "pdf thumbnail generation failed",
-                        cancel_token,
-                    );
-                }
-                generate_from_downloaded_temp_path(
-                    backend.as_ref(),
-                    object,
-                    hint,
-                    content_type,
-                    cancel_token,
-                )
-                .await
-            }
-            Some(MediaFormat::Video) => {
-                if !video::supports_video_thumbnails() {
+            Some(kind @ (MediaFormat::Pdf | MediaFormat::Video)) => {
+                if kind == MediaFormat::Video && !video::supports_video_thumbnails() {
                     return Err(BackendError::Unsupported {
                         operation: "video thumbnail generation without video feature",
                     });
                 }
-                #[cfg(feature = "video")]
                 if let Some(len) =
-                    current_range_size(backend.as_ref(), object, source_size, cancel_token).await?
+                    media_range_size(kind, backend.as_ref(), object, source_size, cancel_token)
+                        .await?
                 {
-                    let max_dimension = hint.max_dimension;
-                    let thumbnail = with_remote_range_reader(
+                    let result = remote_media(
                         backend,
                         object,
                         len,
+                        kind,
+                        Some(hint.max_dimension),
                         cancel_token,
-                        move |reader, path, token| {
-                            video::extract_video_thumbnail_from_reader(
-                                reader,
-                                path,
-                                max_dimension,
-                                token,
-                            )
-                        },
                     )
                     .await?;
                     return local_thumbnail_result(
-                        thumbnail,
-                        "video thumbnail generation failed",
+                        result.1,
+                        if kind == MediaFormat::Pdf {
+                            "pdf thumbnail generation failed"
+                        } else {
+                            "video thumbnail generation failed"
+                        },
                         cancel_token,
                     );
                 }
@@ -376,68 +341,52 @@ impl ThumbnailPipeline {
         }
     }
 
-    /// Probes remote PDF page count using only bounded range reads, with no download fallback.
-    #[cfg(all(feature = "pdf", not(target_os = "macos")))]
+    /// Metadata probes never download the full object as a fallback.
     pub async fn extract_pdf_page_count(
         backend: Arc<dyn BackendAdapter>,
         object: &ObjectRef,
         source_size: SourceSize,
         cancel_token: &CancellationToken,
     ) -> Result<Option<u32>, BackendError> {
-        ensure_not_cancelled(cancel_token)?;
-        let Some(len) =
-            current_range_size(backend.as_ref(), object, source_size, cancel_token).await?
-        else {
-            return Ok(None);
-        };
-        with_remote_range_reader(backend, object, len, cancel_token, |reader, _, _| {
-            pdf::page_count_from_reader(reader)
-        })
-        .await
+        Ok(
+            Self::probe(MediaFormat::Pdf, backend, object, source_size, cancel_token)
+                .await?
+                .and_then(|n| n.try_into().ok()),
+        )
     }
 
-    #[cfg(any(not(feature = "pdf"), target_os = "macos"))]
-    pub async fn extract_pdf_page_count(
-        _backend: Arc<dyn BackendAdapter>,
-        _object: &ObjectRef,
-        _source_size: SourceSize,
-        _cancel_token: &CancellationToken,
-    ) -> Result<Option<u32>, BackendError> {
-        Ok(None)
-    }
-
-    /// Probes remote video duration using only bounded range reads, with no download fallback.
-    #[cfg(feature = "video")]
     pub async fn extract_video_duration(
         backend: Arc<dyn BackendAdapter>,
         object: &ObjectRef,
         source_size: SourceSize,
         cancel_token: &CancellationToken,
     ) -> Result<Option<u64>, BackendError> {
-        ensure_not_cancelled(cancel_token)?;
-        let Some(len) =
-            current_range_size(backend.as_ref(), object, source_size, cancel_token).await?
-        else {
-            return Ok(None);
-        };
-        with_remote_range_reader(
+        Self::probe(
+            MediaFormat::Video,
             backend,
             object,
-            len,
+            source_size,
             cancel_token,
-            video::extract_video_duration_from_reader,
         )
         .await
     }
 
-    #[cfg(not(feature = "video"))]
-    pub async fn extract_video_duration(
-        _backend: Arc<dyn BackendAdapter>,
-        _object: &ObjectRef,
-        _source_size: SourceSize,
-        _cancel_token: &CancellationToken,
+    async fn probe(
+        kind: MediaFormat,
+        backend: Arc<dyn BackendAdapter>,
+        object: &ObjectRef,
+        source_size: SourceSize,
+        cancel_token: &CancellationToken,
     ) -> Result<Option<u64>, BackendError> {
-        Ok(None)
+        ensure_not_cancelled(cancel_token)?;
+        let Some(len) =
+            media_range_size(kind, backend.as_ref(), object, source_size, cancel_token).await?
+        else {
+            return Ok(None);
+        };
+        Ok(remote_media(backend, object, len, kind, None, cancel_token)
+            .await?
+            .0)
     }
 
     pub fn generate_from_path(
@@ -725,14 +674,17 @@ async fn stream_to_temp_file(
     Ok(temp_file)
 }
 
-#[cfg(any(feature = "video", all(feature = "pdf", not(target_os = "macos"))))]
-async fn current_range_size(
+async fn media_range_size(
+    kind: MediaFormat,
     backend: &dyn BackendAdapter,
     object: &ObjectRef,
     source_size: SourceSize,
     cancel_token: &CancellationToken,
 ) -> Result<Option<u64>, BackendError> {
-    if !backend.capabilities().can_range_read {
+    let supported =
+        (kind == MediaFormat::Pdf && pdf::supports_pdf_thumbnails() && !cfg!(target_os = "macos"))
+            || (kind == MediaFormat::Video && video::supports_video_thumbnails());
+    if !supported || !backend.capabilities().can_range_read {
         return Ok(None);
     }
     Ok(match source_size {
@@ -755,19 +707,78 @@ async fn current_range_size(
     })
 }
 
-#[cfg(any(feature = "video", all(feature = "pdf", not(target_os = "macos"))))]
-async fn with_remote_range_reader<T: Send + 'static>(
+pub type MediaResult = (Option<u64>, Option<ThumbnailResult>);
+
+/// The desktop installs its worker before starting the runtime. Standalone
+/// library users decode directly. Never retry worker failures in the parent.
+pub type RemoteMediaDecoder = fn(
+    MediaFormat,
+    &Path,
+    Option<u32>,
+    &CancellationToken,
+    Option<&RemoteWindowSource>,
+) -> MediaResult;
+static REMOTE_MEDIA_DECODER: std::sync::OnceLock<RemoteMediaDecoder> = std::sync::OnceLock::new();
+pub fn install_remote_media_decoder(decoder: RemoteMediaDecoder) {
+    REMOTE_MEDIA_DECODER
+        .set(decoder)
+        .expect("media decoder already installed");
+}
+
+async fn remote_media(
     backend: Arc<dyn BackendAdapter>,
     object: &ObjectRef,
     len: u64,
-    cancel_token: &CancellationToken,
-    decode: impl FnOnce(RemoteRangeReader, &Path, CancellationToken) -> T + Send + 'static,
-) -> Result<T, BackendError> {
+    kind: MediaFormat,
+    size: Option<u32>,
+    cancel: &CancellationToken,
+) -> Result<MediaResult, BackendError> {
     let path = object.display_path.clone();
-    RemoteWindowSource::decode(backend, object, len, cancel_token, move |source, token| {
-        decode(RemoteRangeReader::new(source), Path::new(&path), token)
+    RemoteWindowSource::decode(backend, object, len, cancel, move |source, token| {
+        if let Some(worker) = REMOTE_MEDIA_DECODER.get() {
+            worker(kind, Path::new(&path), size, &token, Some(&source))
+        } else {
+            decode_media_reader(
+                kind,
+                Path::new(&path),
+                size,
+                token,
+                RemoteRangeReader::new(source),
+            )
+        }
     })
     .await
+}
+
+pub fn decode_media_reader(
+    kind: MediaFormat,
+    path: &Path,
+    size: Option<u32>,
+    token: CancellationToken,
+    reader: RemoteRangeReader,
+) -> MediaResult {
+    match (kind, size) {
+        #[cfg(feature = "video")]
+        (MediaFormat::Video, Some(edge)) => (
+            None,
+            video::extract_video_thumbnail_from_reader(reader, path, edge, token),
+        ),
+        #[cfg(feature = "video")]
+        (MediaFormat::Video, None) => (
+            video::extract_video_duration_from_reader(reader, path, token),
+            None,
+        ),
+        #[cfg(all(feature = "pdf", not(target_os = "macos")))]
+        (MediaFormat::Pdf, Some(edge)) => {
+            (None, pdf::render_first_page_from_reader(reader, path, edge))
+        }
+        #[cfg(all(feature = "pdf", not(target_os = "macos")))]
+        (MediaFormat::Pdf, None) => (pdf::page_count_from_reader(reader).map(u64::from), None),
+        _ => {
+            let _ = (path, reader, token);
+            (None, None)
+        }
+    }
 }
 
 async fn generate_from_downloaded_temp_path(
@@ -797,6 +808,23 @@ async fn generate_from_temp_file(
     tokio::task::spawn_blocking(move || {
         // The decoder owns the file, so cancelling its awaiter cannot remove the path
         // while blocking work still needs it. Unwinding also drops this owner.
+        if let (Some(worker), Some(kind @ (MediaFormat::Pdf | MediaFormat::Video))) = (
+            REMOTE_MEDIA_DECODER.get(),
+            classify_for_local_path(temp_file.path(), content_type.as_deref()),
+        ) {
+            return local_thumbnail_result(
+                worker(
+                    kind,
+                    temp_file.path(),
+                    Some(hint.max_dimension),
+                    &cancel_token,
+                    None,
+                )
+                .1,
+                "media thumbnail generation failed",
+                &cancel_token,
+            );
+        }
         ThumbnailPipeline::generate_from_path(
             temp_file.path(),
             &hint,

@@ -213,39 +213,31 @@ impl RemoteWindowSource {
         Ok(data)
     }
 
-    // Callers bound the buffer to the bytes available from `offset`.
-    fn read_windowed(&self, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
-        while !buf.is_empty() {
-            ensure_not_cancelled(&self.cancel_token, &self.object.display_path)?;
-            let start = (offset % WINDOW_BYTES as u64) as usize;
-            let window = self.window(offset - start as u64)?;
-            let count = buf.len().min(window.len() - start);
-            buf[..count].copy_from_slice(&window[start..start + count]);
-            buf = &mut buf[count..];
-            offset += count as u64;
-        }
-        Ok(())
+    fn read_windowed(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        read_windows(
+            &self.cache,
+            self.len,
+            offset,
+            buf,
+            |start, len| self.fetch(start, len),
+            || ensure_not_cancelled(&self.cancel_token, &self.object.display_path),
+        )
     }
 
-    fn window(&self, start: u64) -> io::Result<Arc<[u8]>> {
-        let cached = self
-            .cache
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(start);
-        if let Some(bytes) = cached {
-            return Ok(bytes);
+    /// A worker chooses only the aligned offset, never the object or byte count.
+    pub async fn fetch_window(&self, offset: u64) -> io::Result<Vec<u8>> {
+        if offset >= self.len || !offset.is_multiple_of(WINDOW_BYTES as u64) {
+            return Err(io::Error::other("invalid media window"));
         }
-        let len = (self.len - start).min(WINDOW_BYTES as u64) as usize;
-        let bytes = Arc::<[u8]>::from(self.fetch(start, len)?);
-        self.cache
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(start, bytes.clone());
-        Ok(bytes)
+        let len = (self.len - offset).min(WINDOW_BYTES as u64) as usize;
+        self.record_error(self.fetch_async(offset, len).await)
     }
 
     fn fetch(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.runtime_handle.block_on(self.fetch_async(offset, len))
+    }
+
+    async fn fetch_async(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         let path = &self.object.display_path;
         let fetch = async {
             let handle = self
@@ -292,13 +284,11 @@ impl RemoteWindowSource {
             }
             Ok(buf)
         };
-        self.runtime_handle.block_on(async {
-            tokio::select! {
-                biased;
-                _ = self.cancel_token.cancelled() => Err(cancellation_error(path)),
-                result = fetch => result,
-            }
-        })
+        tokio::select! {
+            biased;
+            _ = self.cancel_token.cancelled() => Err(cancellation_error(path)),
+            result = fetch => result,
+        }
     }
 }
 
@@ -327,43 +317,94 @@ fn ensure_not_cancelled(cancel_token: &CancellationToken, path: &str) -> io::Res
     }
 }
 
+fn read_windows(
+    cache: &Mutex<WindowCache>,
+    len: u64,
+    mut offset: u64,
+    mut buf: &mut [u8],
+    fetch: impl Fn(u64, usize) -> io::Result<Vec<u8>>,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        check()?;
+        let start = (offset % WINDOW_BYTES as u64) as usize;
+        let base = offset - start as u64;
+        let cached = cache.lock().unwrap_or_else(|e| e.into_inner()).get(base);
+        let window = match cached {
+            Some(bytes) => bytes,
+            None => {
+                let count = (len - base).min(WINDOW_BYTES as u64) as usize;
+                let bytes = Arc::<[u8]>::from(fetch(base, count)?);
+                if bytes.len() != count {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(base, bytes.clone());
+                bytes
+            }
+        };
+        let count = buf.len().min(window.len() - start);
+        buf[..count].copy_from_slice(&window[start..start + count]);
+        buf = &mut buf[count..];
+        offset += count as u64;
+    }
+    Ok(())
+}
+
+type ReadAt = dyn Fn(u64, &mut [u8]) -> io::Result<()> + Send + Sync;
+
 /// `Read + Seek` over a remote source, for decoders that expect a file.
 pub struct RemoteRangeReader {
-    source: Arc<RemoteWindowSource>,
+    read_at: Box<ReadAt>,
+    len: u64,
     position: u64,
 }
 
 impl RemoteRangeReader {
     pub fn new(source: Arc<RemoteWindowSource>) -> Self {
         Self {
-            source,
+            len: source.len,
             position: 0,
+            read_at: Box::new(move |offset, buf| {
+                source.record_error(source.read_windowed(offset, buf))
+            }),
+        }
+    }
+
+    pub fn from_windows(
+        len: u64,
+        fetch: impl Fn(u64, usize) -> io::Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        let cache = Mutex::default();
+        Self {
+            len,
+            position: 0,
+            read_at: Box::new(move |offset, buf| {
+                read_windows(&cache, len, offset, buf, &fetch, || Ok(()))
+            }),
         }
     }
 }
 
 impl Read for RemoteRangeReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() || self.position >= self.source.len {
+        if buf.is_empty() || self.position >= self.len {
             return Ok(0);
         }
-        let available = (self.source.len - self.position).min(buf.len() as u64) as usize;
+        let available = (self.len - self.position).min(buf.len() as u64) as usize;
         // PDFium's callback issues a single Read, not read_exact. Fill the requested buffer
         // across windows rather than returning a short read or issuing one oversized request.
-        self.source
-            .record_error(
-                self.source
-                    .read_windowed(self.position, &mut buf[..available]),
-            )
-            .map_err(|error| {
-                // read_exact retries Interrupted forever. Preserve cancellation in
-                // take_error(), but signal a terminal read failure to the decoder.
-                if error.kind() == io::ErrorKind::Interrupted {
-                    io::Error::other(error)
-                } else {
-                    error
-                }
-            })?;
+        (self.read_at)(self.position, &mut buf[..available]).map_err(|error| {
+            // read_exact retries Interrupted forever. Preserve cancellation in
+            // take_error(), but signal a terminal read failure to the decoder.
+            if error.kind() == io::ErrorKind::Interrupted {
+                io::Error::other(error)
+            } else {
+                error
+            }
+        })?;
         self.position += available as u64;
         Ok(available)
     }
@@ -377,7 +418,7 @@ impl Seek for RemoteRangeReader {
                 return Ok(position);
             }
             SeekFrom::Current(delta) => (self.position, delta),
-            SeekFrom::End(delta) => (self.source.len, delta),
+            SeekFrom::End(delta) => (self.len, delta),
         };
         self.position = base.checked_add_signed(delta).ok_or_else(|| {
             io::Error::new(

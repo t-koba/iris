@@ -273,7 +273,8 @@ async fn remote_pdf_ranges_use_one_stat_and_the_current_length() {
         } else {
             SourceSize::Cached
         };
-        let current_size = current_range_size(
+        let current_size = media_range_size(
+            MediaFormat::Pdf,
             backend.as_ref(),
             &object,
             source_size,
