@@ -170,12 +170,13 @@ class FuzzCompatibilityPatches(unittest.TestCase):
         self.assertEqual(len(matches), 1, f"expected one locked {name} {version or ''} package")
         return matches[0]
 
-    def test_manifest_has_all_three_patches(self):
+    def test_manifest_has_required_patches(self):
         patches = tomllib.loads(read(fuzz_manifest))["patch"]["crates-io"]
         self.assertEqual(
             patches,
             {
                 "block": {"path": "../../../crates/block-compat"},
+                "dispatch": {"path": "../../../crates/dispatch-compat"},
                 "lru": {"path": "../../../crates/lru-compat"},
                 "paste": {"path": "../../../crates/paste-compat"},
             },

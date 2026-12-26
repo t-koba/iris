@@ -25,6 +25,7 @@ members = [
     "crates/paste-compat",
     "crates/lru-compat",
     "crates/block-compat",
+    "crates/dispatch-compat",
     "crates/jpegxr",
     "crates/platform-integration",
     "crates/catalog",
@@ -179,6 +180,8 @@ features = [
 # still use; the released block2 0.6.2 crate supplies only the runtime FFI
 # symbols. No third-party fork is pinned.
 block = { path = "crates/block-compat" }
+# objc2-foundation 0.2.2 uses only synchronous main queue dispatch.
+dispatch = { path = "crates/dispatch-compat" }
 # RUSTSEC-2026-0253: lru 0.16 has a use-after-free in pop_lru, which the
 # cryoglyph text atlas calls. Iris-owned facade re-exports the fixed lru 0.18.5
 # under the 0.16 version unmodified cryoglyph 0.1.0 requires, so no third-party

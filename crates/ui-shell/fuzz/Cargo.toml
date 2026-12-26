@@ -13,6 +13,8 @@ cargo-fuzz = true
 # Use the same Iris-owned block 0.1.6 ABI glue as the root workspace, with
 # released block2 supplying the runtime FFI symbols.
 block = { path = "../../../crates/block-compat" }
+# objc2-foundation 0.2.2 uses only synchronous main queue dispatch.
+dispatch = { path = "../../../crates/dispatch-compat" }
 # RUSTSEC-2026-0253: use the same Iris-owned lru facade as the root workspace,
 # so the detached fuzz build also resolves cryoglyph against fixed lru 0.18.5.
 lru = { path = "../../../crates/lru-compat" }

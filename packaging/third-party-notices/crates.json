@@ -868,6 +868,22 @@
       "license_id": "MIT",
       "declared_expression": "MIT",
       "source_note": ""
+    },
+    {
+      "package": "dispatch2",
+      "version": "0.3.1",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "8852b424193ca41602281b3d7540d7c8ed51e49a",
+      "registry_checksum": "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-APACHE.txt",
+      "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
     }
   ],
   "public_dedications": [
@@ -926,19 +942,6 @@
       "license_id": "MIT",
       "declared_expression": "MIT",
       "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "dispatch",
-      "version": "0.2.0",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "http://github.com/SSheldon/rust-dispatch",
-      "package_commit": "82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748",
-      "registry_checksum": "bd0c93bb4b0c6d9b77f4435b0ae98c24d17f1c45b2ff844c6151a07256ca923b",
-      "license_id": "MIT",
-      "declared_expression": "MIT",
-      "reason": "The pinned package source has no license file or version-bound copyright notice; Cargo authors are not copyright evidence."
     },
     {
       "package": "objc-sys",
