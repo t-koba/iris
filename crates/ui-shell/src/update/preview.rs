@@ -10,7 +10,6 @@ use iris_core_domain::types::object::{ObjectKey, ObjectRef};
 use iris_core_domain::types::thumbnail::{
     ImageFormat, ThumbnailHint, ThumbnailResult, ThumbnailSource,
 };
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use tokio_util::sync::CancellationToken;
@@ -173,12 +172,13 @@ pub fn start_preview_load(state: &mut AppState, version: u64) -> Task<Message> {
     replace_preview_task(state, load)
 }
 
+#[cfg(test)]
 fn preview_load_future(
     object_ref: ObjectRef,
     mode: PreviewLoadMode,
     cached_thumbnail: Option<iced_image::Handle>,
     size: Option<u64>,
-) -> impl Future<Output = Option<PreviewData>> + Send {
+) -> impl std::future::Future<Output = Option<PreviewData>> + Send {
     // Resolve the fallback on the UI thread before the preview future can be polled.
     let unknown_file_type = crate::i18n::tr("preview-unknown-file-type");
     load_preview_data(
