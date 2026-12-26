@@ -122,6 +122,13 @@ fn validate_rows(keys: &[u64], offsets: &[f32]) {
 }
 
 #[derive(Debug)]
+struct ListTouch {
+    id: touch::Finger,
+    position: Point,
+    scrolling: bool,
+}
+
+#[derive(Debug)]
 struct VirtualTreeState {
     keys: Vec<u64>,
     offset_y: f32,
@@ -129,7 +136,7 @@ struct VirtualTreeState {
     total_height: f32,
     built_offset_y: f32,
     built_viewport_height: f32,
-    last_touch_y: Option<f32>,
+    touch: Option<ListTouch>,
     scrollbar_drag_offset: Option<f32>,
 }
 
@@ -269,7 +276,7 @@ where
             total_height: self.total_height,
             built_offset_y: self.initial_offset_y,
             built_viewport_height: self.initial_viewport_height,
-            last_touch_y: None,
+            touch: None,
             scrollbar_drag_offset: None,
         })
     }
@@ -371,9 +378,38 @@ where
         let state = tree.state.downcast_mut::<VirtualTreeState>();
         if matches!(event, Event::Window(iced::window::Event::Unfocused)) {
             state.scrollbar_drag_offset = None;
-            state.last_touch_y = None;
+            state.touch = None;
         }
         let visible = bounds.intersection(viewport).unwrap_or_default();
+        // Register the gesture before a row can capture the press. Only a tap
+        // should reach its release handler, even if a swipe hits the list edge.
+        match *event {
+            Event::Touch(touch::Event::FingerPressed { id, position }) => {
+                if state.touch.is_some() || !visible.contains(position) || shell.is_event_captured()
+                {
+                    return;
+                }
+                state.touch = Some(ListTouch {
+                    id,
+                    position,
+                    scrolling: false,
+                });
+            }
+            Event::Touch(
+                touch::Event::FingerLifted { id, position }
+                | touch::Event::FingerLost { id, position },
+            ) => {
+                let Some(active) = state.touch.take_if(|active| active.id == id) else {
+                    return;
+                };
+                if active.scrolling
+                    || active.position.distance(position) >= crate::input::dnd::DRAG_THRESHOLD_PX
+                {
+                    return;
+                }
+            }
+            _ => {}
+        }
         let scrollbar = scrollbar_geometry(bounds, state);
         let child_cursor = row_cursor(
             cursor,
@@ -449,23 +485,22 @@ where
                         shell.capture_event();
                     }
                 }
-                Event::Touch(touch::Event::FingerPressed { position, .. })
-                    if bounds.contains(*position) =>
-                {
-                    state.last_touch_y = Some(position.y);
-                }
-                Event::Touch(touch::Event::FingerMoved { position, .. }) => {
-                    if let Some(previous_y) = state.last_touch_y.replace(position.y) {
-                        changed = state.set_offset(state.offset_y + previous_y - position.y);
-                        if changed {
-                            shell.capture_event();
-                        }
+                Event::Touch(touch::Event::FingerMoved { id, position }) => {
+                    let Some(active) = state.touch.as_mut().filter(|active| active.id == *id)
+                    else {
+                        return;
+                    };
+                    if !active.scrolling
+                        && active.position.distance(*position)
+                            < crate::input::dnd::DRAG_THRESHOLD_PX
+                    {
+                        return;
                     }
-                }
-                Event::Touch(
-                    touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. },
-                ) => {
-                    state.last_touch_y = None;
+                    active.scrolling = true;
+                    let delta = active.position.y - position.y;
+                    active.position = *position;
+                    changed = state.set_offset(state.offset_y + delta);
+                    shell.capture_event();
                 }
                 _ => {}
             }
@@ -616,13 +651,14 @@ mod tests {
     // Iced supplies its headless renderer only in debug builds.
     #[cfg(debug_assertions)]
     #[test]
-    fn scrollbar_drag_does_not_press_the_row_underneath() {
+    fn list_distinguishes_scroll_gestures_from_row_clicks() {
         let mut list =
             VirtualList::<_, iced::Theme, ()>::lazy(Id::unique(), 0., 100., 500., |_, _| {
                 let row = iced::widget::mouse_area(
                     iced::widget::Space::new().width(Length::Fill).height(100),
                 )
-                .on_press("row");
+                .on_press("row")
+                .on_release("tap");
                 vec![(1, 0., row.into())]
             })
             .on_scroll(|_, _| "scroll");
@@ -650,6 +686,22 @@ mod tests {
             );
             messages
         };
+        let finger = touch::Finger(1);
+        let mut touch = |id, y, phase: fn(touch::Finger, Point) -> touch::Event| {
+            send(Event::Touch(phase(id, Point::new(50., y))), 50., y)
+        };
+        let down = |id, position| touch::Event::FingerPressed { id, position };
+        let motion = |id, position| touch::Event::FingerMoved { id, position };
+        let up = |id, position| touch::Event::FingerLifted { id, position };
+        // Movement from a swipe started in a different pane is not ours.
+        assert!(touch(finger, 80., motion).is_empty());
+        assert!(touch(finger, 60., motion).is_empty());
+        assert_eq!(touch(finger, 60., down), ["row"]);
+        assert!(touch(touch::Finger(2), 20., motion).is_empty());
+        assert_eq!(touch(finger, 40., motion), ["scroll"]);
+        assert!(touch(finger, 40., up).is_empty());
+        assert_eq!(touch(finger, 40., down), ["row"]);
+        assert_eq!(touch(finger, 41., up), ["tap"]);
         let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
         assert!(send(press.clone(), 95., 10.).is_empty());
         let motion = |y| {
@@ -672,7 +724,7 @@ mod tests {
             total_height: 1_000.0,
             built_offset_y: 0.0,
             built_viewport_height: 300.0,
-            last_touch_y: None,
+            touch: None,
             scrollbar_drag_offset: None,
         };
 
