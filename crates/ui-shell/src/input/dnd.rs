@@ -37,6 +37,16 @@ pub enum DndState {
     },
 }
 
+/// The OS reports one path per event. Freeze the user's intent before
+/// waiting for the remaining paths, not when the debounce timer fires.
+#[derive(Clone, Debug)]
+pub struct ExternalDrop {
+    pub paths: Vec<std::path::PathBuf>,
+    pub target: DndTarget,
+    pub directory: Result<Option<std::path::PathBuf>, String>,
+    pub modifiers: iced::keyboard::Modifiers,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DndOperation {
     /// Ctrl/Option held.

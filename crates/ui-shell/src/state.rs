@@ -6,14 +6,13 @@ mod settings;
 mod tasks;
 
 use crate::config::{PaneTabConfig, SavedSftpLocation, ShortcutOverride, ThemeChoice};
-use crate::input::dnd::{DndState, DndTarget};
+use crate::input::dnd::{DndState, ExternalDrop};
 use crate::remote_transport::RemoteTransportMapping;
 use crate::undo::UndoJournal;
 use iced::keyboard::Modifiers;
 use iris_core_domain::types::object::ObjectKey;
 use iris_thumb_preview::scheduler::ThumbnailScheduler;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -202,8 +201,7 @@ pub struct AppState {
     pub keyboard_modifiers: Modifiers,
     pub dnd_state: DndState,
     pub tab_drag_state: Option<TabDragState>,
-    pub pending_external_drop_paths: Vec<PathBuf>,
-    pub pending_external_drop_target: Option<DndTarget>,
+    pub pending_external_drop: Option<ExternalDrop>,
     pub pending_external_drop_token: u64,
 
     pub window_width: f32,
@@ -345,8 +343,7 @@ impl Default for AppState {
             keyboard_modifiers: Modifiers::default(),
             dnd_state: DndState::default(),
             tab_drag_state: None,
-            pending_external_drop_paths: Vec::new(),
-            pending_external_drop_target: None,
+            pending_external_drop: None,
             pending_external_drop_token: 0,
             window_width: 1280.0,
             window_height: 800.0,

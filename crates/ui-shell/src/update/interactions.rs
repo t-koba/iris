@@ -75,8 +75,7 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::DragEnd => {
             state.dnd_state = DndState::Idle;
-            state.pending_external_drop_paths.clear();
-            state.pending_external_drop_target = None;
+            state.pending_external_drop = None;
         }
         Message::WindowEvent(_window_id, event) => match event {
             window::Event::Opened { position, size } => {
@@ -135,19 +134,24 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 }
             }
             window::Event::FileDropped(path) => {
-                if !state
-                    .pending_external_drop_paths
-                    .iter()
-                    .any(|existing| existing == &path)
-                {
-                    state.pending_external_drop_paths.push(path);
+                if let Some(drop) = &mut state.pending_external_drop {
+                    drop.paths.push(path);
+                } else {
+                    let target = state
+                        .dnd_state
+                        .target()
+                        .cloned()
+                        .or_else(|| external_dnd_target(state))
+                        .unwrap_or(DndTarget::PaneDirectory {
+                            pane: state.active_pane,
+                        });
+                    state.pending_external_drop = Some(crate::input::dnd::ExternalDrop {
+                        paths: vec![path],
+                        directory: dnd_target_directory(state, &target),
+                        target,
+                        modifiers: state.keyboard_modifiers,
+                    });
                 }
-
-                state.pending_external_drop_target = state
-                    .dnd_state
-                    .target()
-                    .cloned()
-                    .or_else(|| external_dnd_target(state));
                 state.pending_external_drop_token =
                     state.pending_external_drop_token.wrapping_add(1);
                 let token = state.pending_external_drop_token;
@@ -163,7 +167,7 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             }
             window::Event::FilesHoveredLeft
                 if matches!(state.dnd_state, DndState::ExternalDragging { .. })
-                    && state.pending_external_drop_paths.is_empty() =>
+                    && state.pending_external_drop.is_none() =>
             {
                 state.dnd_state = DndState::Idle;
             }
@@ -177,15 +181,10 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 return Task::none();
             }
 
-            let source_paths = std::mem::take(&mut state.pending_external_drop_paths);
-            let target = state
-                .pending_external_drop_target
-                .take()
-                .or_else(|| state.dnd_state.target().cloned())
-                .or_else(|| external_dnd_target(state));
-            state.dnd_state = DndState::Idle;
-
-            return perform_external_drop(state, source_paths, target);
+            if let Some(drop) = state.pending_external_drop.take() {
+                state.dnd_state = DndState::Idle;
+                return perform_external_drop(state, drop);
+            }
         }
         Message::KeyPressed(key, modifiers) => {
             state.keyboard_modifiers = modifiers;

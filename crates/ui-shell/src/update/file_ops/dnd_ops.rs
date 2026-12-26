@@ -89,24 +89,25 @@ pub fn perform_dnd_drop(state: &mut AppState) -> Task<Message> {
 
 pub fn perform_external_drop(
     state: &mut AppState,
-    source_paths: Vec<PathBuf>,
-    target: Option<DndTarget>,
+    drop: crate::input::dnd::ExternalDrop,
 ) -> Task<Message> {
-    let target = target.unwrap_or(DndTarget::PaneDirectory {
-        pane: state.active_pane,
-    });
-    let target_dir = match dnd_target_directory(state, &target) {
+    let target_dir = match drop.directory {
         Ok(Some(path)) => path,
         Ok(None) => return Task::none(),
         Err(error) => return Task::done(Message::OpenObjectCompleted(Err(error))),
     };
-
-    if source_paths.is_empty() {
+    // A refresh can remove a folder or navigation can replace a pane.
+    if !matches!(dnd_target_directory(state, &drop.target), Ok(Some(path)) if path == target_dir) {
         return Task::none();
     }
-
+    let mut seen = std::collections::HashSet::new();
+    let source_paths: Vec<_> = drop
+        .paths
+        .iter()
+        .filter(|path| seen.insert(*path))
+        .collect();
     let operation =
-        app_runtime().dnd_operation_for_paths(&source_paths, &target_dir, state.keyboard_modifiers);
+        app_runtime().dnd_operation_for_paths(&source_paths, &target_dir, drop.modifiers);
 
     if matches!(operation, DndOperation::Link) {
         warn(state, "dnd-link-unsupported");
@@ -122,19 +123,19 @@ pub fn perform_external_drop(
         // External drags carry only paths, not the identity of a selected Drive item.
         if is_move
             && crate::runtime::is_google_drive_backend_id(
-                &app_runtime().backend_id_for_path(&source_path),
+                &app_runtime().backend_id_for_path(source_path),
             )
         {
             failed += 1;
             continue;
         }
         let is_dir = source_path.is_dir();
-        if is_pointless_drop(&source_path, is_dir, &target_dir, is_move) {
+        if is_pointless_drop(source_path, is_dir, &target_dir, is_move) {
             skipped += 1;
             continue;
         }
 
-        let source = match app_runtime().object_ref_for_drop_path(&source_path) {
+        let source = match app_runtime().object_ref_for_drop_path(source_path) {
             Ok(source) => source,
             Err(_) => {
                 failed += 1;
@@ -164,7 +165,10 @@ pub fn perform_external_drop(
     start_pending_file_operation(state, items, is_move)
 }
 
-fn dnd_target_directory(state: &AppState, target: &DndTarget) -> Result<Option<PathBuf>, String> {
+pub(in crate::update) fn dnd_target_directory(
+    state: &AppState,
+    target: &DndTarget,
+) -> Result<Option<PathBuf>, String> {
     let directory = match target {
         DndTarget::PaneDirectory { pane } => state.pane_checked(*pane).and_then(|pane| {
             let current_path = pane.current_path.as_str();
@@ -205,25 +209,44 @@ fn warn(state: &mut AppState, key: &str) {
     );
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[test]
-fn drop_preserves_the_exact_folder_and_filename() {
+fn external_drop_keeps_copy_modifier_and_exact_target_until_commit() {
+    use crate::update::interactions::handle;
+    use iced::{keyboard::Modifiers, window};
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("photo\\");
-    let folder = temp.path().join("album ");
+    let name = if cfg!(unix) { "photo\\" } else { "photo" };
+    let source = temp.path().join(name);
+    let folder = temp
+        .path()
+        .join(if cfg!(unix) { "album " } else { "album" });
     std::fs::write(&source, b"image").unwrap();
     std::fs::create_dir(&folder).unwrap();
     let mut state = AppState::default();
     state.pane_mut(0).current_path = folder.to_str().unwrap().to_owned();
-    let _ = perform_external_drop(
-        &mut state,
-        vec![source],
-        Some(DndTarget::PaneDirectory { pane: 0 }),
-    );
+    let copy = if cfg!(target_os = "macos") {
+        Modifiers::ALT
+    } else {
+        Modifiers::CTRL
+    };
+    let window = window::Id::unique();
+    let dropped = || Message::WindowEvent(window, window::Event::FileDropped(source.clone()));
+    let _ = handle(&mut state, Message::ModifiersChanged(copy));
+    let _ = handle(&mut state, dropped());
+    let first = state.pending_external_drop_token;
+    let _ = handle(&mut state, Message::ModifiersChanged(Modifiers::default()));
+    state.active_pane = 1;
+    let _ = handle(&mut state, dropped());
+    let _ = handle(&mut state, Message::CommitExternalDrop(first));
+    assert!(state.pending_operation.is_none());
+    let last = state.pending_external_drop_token;
+    let _ = handle(&mut state, Message::CommitExternalDrop(last));
     let pending = state.pending_operation.unwrap();
+    assert!(!pending.is_move);
+    assert_eq!(pending.items.len(), 1);
     assert_eq!(
         Path::new(&pending.items[0].destination_path),
-        folder.join("photo\\")
+        folder.join(name)
     );
 }
 
