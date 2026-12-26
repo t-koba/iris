@@ -1,6 +1,5 @@
 use crate::format::{format_size, truncate_with_ellipsis};
 use crate::i18n::{tr, tr_with};
-use crate::input::dnd::DndState;
 use crate::messages::{AppMenuCommand, Message, NavigationMessage, PaneMessage, SidebarMessage};
 use crate::runtime::app_runtime;
 use crate::state::{AppState, ClipboardContent, SortKey, SortOrder, ViewMode};
@@ -412,30 +411,12 @@ pub(super) fn view_status_bar(
         Some(ClipboardContent::Cut(entries)) => parts.push(format!("CUT:{}", entries.len())),
         None => {}
     }
-    match &state.dnd_state {
-        DndState::Pressed { sources, .. } | DndState::Dragging { sources, .. } => {
-            let mut label = format!("DnD:{}", sources.len());
-            if let Some(operation) = current_dnd_operation(state) {
-                label.push_str(match operation {
-                    crate::input::dnd::DndOperation::Copy => " copy",
-                    crate::input::dnd::DndOperation::Move => " move",
-                    crate::input::dnd::DndOperation::Link => " link",
-                });
-            }
-            parts.push(label);
+    // External drags can arrive before a pointer position is available.
+    // Only resolve the action here when there is no cursor preview.
+    if state.mouse_position.is_none() && state.active_dialog.is_none() {
+        if let Some(operation) = current_dnd_operation(state) {
+            parts.push(super::layout::dnd_operation_label(operation));
         }
-        DndState::ExternalDragging { source_paths, .. } => {
-            let mut label = format!("DnD:{}", source_paths.len());
-            if let Some(operation) = current_dnd_operation(state) {
-                label.push_str(match operation {
-                    crate::input::dnd::DndOperation::Copy => " copy",
-                    crate::input::dnd::DndOperation::Move => " move",
-                    crate::input::dnd::DndOperation::Link => " link",
-                });
-            }
-            parts.push(label);
-        }
-        DndState::Idle => {}
     }
 
     let left = text(parts.join(" | ")).size(11).color(muted);

@@ -435,7 +435,7 @@ dnd-link-unsupported-title = Link creation is not supported
 dnd-link-unsupported-body = Link/alias/shortcut drag and drop is not implemented on this OS yet.
 dnd-operation-copy = Copy
 dnd-operation-move = Move
-dnd-operation-link = Link
+dnd-operation-link = Link unavailable
 dnd-ghost-title-fallback = Dragged items
 dnd-ghost-items =
     { $count ->

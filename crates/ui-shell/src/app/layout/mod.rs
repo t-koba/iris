@@ -75,7 +75,7 @@ fn view_content(state: &AppState) -> Element<'_, Message> {
     } else {
         main
     };
-    let main = if drag_ghost_data(state).is_some() && state.active_dialog.is_none() {
+    let main = if state.active_dialog.is_none() {
         view_with_drag_ghost(state, main)
     } else {
         main
@@ -216,18 +216,17 @@ const DND_GHOST_HEIGHT: f32 = 52.0;
 #[derive(Clone, Debug)]
 struct DragGhostData {
     title: String,
-    operation: String,
-    count_label: String,
+    detail: String,
 }
 
 fn view_with_drag_ghost<'a>(
     state: &'a AppState,
     main: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let Some(data) = drag_ghost_data(state) else {
+    let Some(position) = state.mouse_position else {
         return main;
     };
-    let Some(position) = state.mouse_position else {
+    let Some(data) = drag_ghost_data(state) else {
         return main;
     };
     let x = (position.x + 14.0).clamp(0.0, (state.window_width - DND_GHOST_WIDTH).max(0.0));
@@ -276,17 +275,18 @@ fn drag_ghost_data(state: &AppState) -> Option<DragGhostData> {
         return None;
     }
 
-    let operation = current_dnd_operation(state)
-        .map(dnd_operation_label)
-        .unwrap_or_else(|| tr("dnd-operation-move"));
+    let count = tr_with("dnd-ghost-items", &[("count", count.into())]);
+    let detail = match current_dnd_operation(state) {
+        Some(operation) => format!("{} · {count}", dnd_operation_label(operation)),
+        None => count,
+    };
     Some(DragGhostData {
         title: truncate_with_ellipsis(&title, 28),
-        operation,
-        count_label: tr_with("dnd-ghost-items", &[("count", count.into())]),
+        detail,
     })
 }
 
-fn dnd_operation_label(operation: DndOperation) -> String {
+pub(super) fn dnd_operation_label(operation: DndOperation) -> String {
     match operation {
         DndOperation::Copy => tr("dnd-operation-copy"),
         DndOperation::Move => tr("dnd-operation-move"),
@@ -331,27 +331,13 @@ impl canvas::Program<Message> for DragGhostCanvas {
             ..canvas::Text::default()
         });
         frame.fill_text(canvas::Text {
-            content: self.data.operation.clone(),
+            content: self.data.detail.clone(),
             position: Point::new(12.0, 38.0),
             color: Color::from_rgb8(174, 184, 198),
             size: iced::Pixels(10.0),
             ..canvas::Text::default()
         });
 
-        let badge_width = 58.0;
-        let badge_origin = Point::new(DND_GHOST_WIDTH - badge_width - 10.0, 12.0);
-        frame.fill_rectangle(
-            badge_origin,
-            Size::new(badge_width, 24.0),
-            Color::from_rgb8(61, 111, 214),
-        );
-        frame.fill_text(canvas::Text {
-            content: self.data.count_label.clone(),
-            position: Point::new(badge_origin.x + 8.0, badge_origin.y + 16.0),
-            color: Color::WHITE,
-            size: iced::Pixels(10.0),
-            ..canvas::Text::default()
-        });
         vec![frame.into_geometry()]
     }
 }
@@ -718,6 +704,9 @@ mod tests {
         let data = drag_ghost_data(&state).expect("drag ghost");
 
         assert_eq!(data.title, "alpha.txt");
-        assert!(data.count_label.contains('2'));
+        assert_eq!(
+            data.detail,
+            tr_with("dnd-ghost-items", &[("count", 2.into())])
+        );
     }
 }

@@ -1,6 +1,6 @@
 # Iris — first public release
 
-Iris is a cross-platform file manager for local disks, network shares (SMB/NFS), read-only SFTP, S3, pCloud, Google Drive, OneDrive and HTTPS WebDAV. Use two panes and tabs to compare folders, or drag files onto a folder to copy or move them.
+Iris is a cross-platform file manager for local disks, network shares (SMB/NFS), read-only SFTP, S3, pCloud, Google Drive, OneDrive and HTTPS WebDAV. Use two panes and tabs to compare folders, or drag files over a folder to see whether dropping them will copy or move them.
 
 Preview photos, embedded RAW images, videos and PDFs. Iris skips automatic previews for files marked online-only. On Linux, Iris can share local thumbnails with the desktop if you allow unencrypted caching.
 
@@ -44,7 +44,7 @@ Release-package startup checks passed on Ubuntu 24.04 LTS (x86_64), macOS 26.7.3
 
 ## 日本語
 
-Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読み取り専用の SFTP、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV を扱えるファイルマネージャーです。2 ペインとタブでフォルダーを見比べたり、ファイルをフォルダーにドラッグしてコピーや移動をしたりできます。
+Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読み取り専用の SFTP、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV を扱えるファイルマネージャーです。2 ペインとタブでフォルダーを見比べたり、ファイルをフォルダーにドラッグして、ドロップする前にコピーか移動かを確認したりできます。
 
 写真、RAW の埋め込み画像、動画、PDF をプレビューできます。オンライン専用と判定したファイルは自動プレビューの対象外です。Linux では暗号化せずに保存できる設定のとき、ローカルファイルのサムネイルをデスクトップと共有できます。
 
