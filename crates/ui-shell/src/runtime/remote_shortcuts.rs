@@ -1,62 +1,138 @@
 use super::*;
-use crate::remote_transport::{SftpClient, SftpConnectionOptions};
+use crate::remote_transport::{RemoteTransportMapping, SftpClient, SftpConnectionOptions};
 
 pub(super) struct MappedSession {
     options: SftpConnectionOptions,
     setup: tokio::sync::OnceCell<Option<SftpClient>>,
 }
 
+struct Upload {
+    mapping: RemoteTransportMapping,
+    client: SftpClient,
+    cancel: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl iris_backends::localfs::adapter::StageTransport for Upload {
+    async fn try_write(
+        &self,
+        path: &Path,
+        stage: &mut tokio::fs::File,
+        reader: std::pin::Pin<&mut (dyn tokio::io::AsyncRead + Send)>,
+        length: u64,
+    ) -> std::io::Result<bool> {
+        let Some(remote) = self.mapping.remote_path_for(path) else {
+            return Ok(false);
+        };
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(std::io::ErrorKind::Interrupted.into()),
+            result = self.client.try_upload_stage(&remote, stage, reader, length) => result,
+        }
+    }
+}
+
+pub(super) struct MappedCopy {
+    pub source: iris_core_domain::types::read_handle::ReadHandle,
+    pub modified: SystemTime,
+    pub upload: Option<LocalFsAdapter>,
+}
+
 impl AppRuntime {
-    /// Only replace the read side. The normal relay still owns cancellation,
-    /// destination conflicts, staged installation, and the receipt used for Undo.
-    pub(super) async fn mapped_download(
+    /// Substitute only the data path. Conflicts, installation and receipts
+    /// stay with the same per-file relay and mounted filesystem policy.
+    pub(super) async fn mapped_copy(
         &self,
         job: &JobId,
         cancel: &CancellationToken,
-        src: &Path,
+        source: &ResolvedBackend,
+        src: &ObjectRef,
+        destination: &ResolvedBackend,
         dst: &Path,
-    ) -> Option<(iris_core_domain::types::read_handle::ReadHandle, SystemTime)> {
-        let (None, Some(mapping)) = self.lookup_transport_mappings(dst, src) else {
-            return None;
+    ) -> Option<MappedCopy> {
+        let path = Path::new(&src.display_path);
+        let (upload, download) = self.lookup_transport_mappings(dst, path);
+        let (mapping, uploading) = match (upload, download) {
+            (Some(mapping), None) if source.kind == VolumeKind::Local => (mapping, true),
+            (None, Some(mapping)) if destination.kind == VolumeKind::Local => (mapping, false),
+            _ => return None,
         };
         mapping.validate().ok()?;
-        let remote = mapping.remote_path_for(src)?;
-        let meta = tokio::fs::symlink_metadata(src).await.ok()?;
+        let meta = tokio::fs::symlink_metadata(path).await.ok()?;
         if !meta.is_file() {
             return None;
         }
         let modified = meta.modified().ok()?;
-        let options = SftpConnectionOptions::from(&mapping);
+        let client = self.mapped_client(job, cancel, &mapping).await?;
+        let (handle, upload) = if uploading {
+            let object = self.source_object_ref(src, source).ok()?;
+            let handle = source.adapter.read(&object, None).await.ok()?;
+            let root = destination.root_path.clone();
+            let id = destination.backend_id.clone();
+            let adapter = if destination.kind == VolumeKind::Nfs {
+                LocalFsAdapter::nfs_mount(root, id)
+            } else {
+                tokio::task::spawn_blocking(move || LocalFsAdapter::new(root, id))
+                    .await
+                    .ok()?
+            };
+            (
+                handle,
+                Some(adapter.with_stage_transport(Upload {
+                    mapping,
+                    client,
+                    cancel: cancel.clone(),
+                })),
+            )
+        } else {
+            let remote = mapping.remote_path_for(path)?;
+            (
+                client
+                    .open_mapped_read(&remote, meta.len(), modified)
+                    .await?,
+                None,
+            )
+        };
+        Some(MappedCopy {
+            source: handle,
+            modified,
+            upload,
+        })
+    }
+
+    async fn mapped_client(
+        &self,
+        job: &JobId,
+        cancel: &CancellationToken,
+        mapping: &RemoteTransportMapping,
+    ) -> Option<SftpClient> {
+        let options = SftpConnectionOptions::from(mapping);
         let session = {
             let mut jobs = self.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
             // Don't recreate a session after cancellation cleared the job.
             if cancel.is_cancelled() {
                 return None;
             }
-            let downloads = &mut jobs.entry(job.0).or_default().downloads;
-            match downloads.get(&mapping.id) {
+            let sessions = &mut jobs.entry(job.0).or_default().mapped_sessions;
+            match sessions.get(&mapping.id) {
                 Some(session) if session.options == options => session.clone(),
                 _ => {
                     let session = Arc::new(MappedSession {
                         options,
                         setup: Default::default(),
                     });
-                    downloads.insert(mapping.id, session.clone());
+                    sessions.insert(mapping.id.clone(), session.clone());
                     session
                 }
             }
         };
         // Concurrent items share even a failed login. A file-specific mismatch
         // below falls back independently without disabling the connection.
-        let client = session
+        session
             .setup
             .get_or_init(|| async { SftpClient::connect(&session.options).await.ok() })
             .await
-            .as_ref()?;
-        let handle = client
-            .open_mapped_read(&remote, meta.len(), modified)
-            .await?;
-        Some((handle, modified))
+            .clone()
     }
 
     pub(crate) fn has_remote_destination_transport_mapping(&self, destination: &Path) -> bool {

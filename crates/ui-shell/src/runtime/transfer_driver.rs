@@ -804,16 +804,16 @@ impl AppRuntime {
         // Never substitute the source of a destructive operation. A failed
         // lookup can use the mount; once a destination write starts it cannot
         // be retried through a different route on an ambiguous outcome.
-        let download = if !is_move
+        let mapped = if !is_move
             && !same_backend
             && matches!(src_resolved.kind, VolumeKind::Nfs | VolumeKind::Local)
-            && dst_resolved.kind == VolumeKind::Local
+            && matches!(dst_resolved.kind, VolumeKind::Nfs | VolumeKind::Local)
         {
             let cancel = control.cancel_token();
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err("transfer canceled".into()),
-                handle = self.mapped_download(context.job_id, &cancel, src_path, dst) => handle,
+                handle = self.mapped_copy(context.job_id, &cancel, &src_resolved, src, &dst_resolved, dst) => handle,
             }
         } else {
             None
@@ -838,11 +838,15 @@ impl AppRuntime {
                 },
             )
             .await
-        } else if let Some((handle, modified)) = download {
+        } else if let Some(mapped) = mapped {
+            let writer: &dyn BackendAdapter = match &mapped.upload {
+                Some(adapter) => adapter,
+                None => dst_resolved.adapter.as_ref(),
+            };
             iris_transfer::executor::client_relay_copy_from_handle(
-                handle,
-                Some(modified),
-                dst_resolved.adapter.as_ref(),
+                mapped.source,
+                Some(mapped.modified),
+                writer,
                 &dst_ref,
                 progress_tx,
                 relay_conflict,

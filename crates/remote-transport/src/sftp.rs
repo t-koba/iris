@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::Handle as RuntimeHandle;
 mod adapter;
 mod connection;
+mod upload;
 
 pub use adapter::SftpAdapter;
 pub use connection::SftpConnectionOptions;
@@ -24,11 +25,13 @@ pub use russh_sftp::protocol::{FileAttributes as SftpMetadata, StatusCode as Sft
 // SFTP v3 recommends support for packets carrying 32 KiB reads/writes.
 const SFTP_READ_CHUNK_BYTES: usize = 32 * 1024;
 
+const TRANSFER_WINDOW: usize = 8;
+
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Reusable read-only SFTP connection. Cursors and readers keep it alive independently.
+/// Reusable SFTP connection. Cursors and readers keep it alive independently.
 #[derive(Clone)]
-pub struct SftpClient(Arc<SftpReadSession>);
+pub struct SftpClient(Arc<SftpSession>);
 
 fn validate_sftp_path(path: &str) -> Result<(), SftpError> {
     if path.contains('\0') || path.contains('\u{FFFD}') {
@@ -39,7 +42,7 @@ fn validate_sftp_path(path: &str) -> Result<(), SftpError> {
     Ok(())
 }
 
-struct SftpReadSession {
+struct SftpSession {
     raw: RawSftpSession,
     _ssh: Option<SshHandle>,
     runtime: RuntimeHandle,
@@ -85,7 +88,7 @@ impl SftpClient {
             )));
         }
         raw.set_timeout(KEEPALIVE_SECS);
-        Ok(Self(Arc::new(SftpReadSession {
+        Ok(Self(Arc::new(SftpSession {
             raw,
             _ssh: ssh,
             runtime: RuntimeHandle::current(),
@@ -135,7 +138,7 @@ impl SftpClient {
         {
             return None;
         }
-        let handle = Arc::new(self.open_handle(path, false).await.ok()?);
+        let handle = Arc::new(self.open_handle(path, Some(OpenFlags::READ)).await.ok()?);
         // Keep a channel window in flight without spawning detached readers.
         // Each range owns its short replies; buffered emits in offset order.
         let offsets = (0..size).step_by(connection::SSH_MAX_PACKET_BYTES);
@@ -144,7 +147,7 @@ impl SftpClient {
                 let handle = Arc::clone(&handle);
                 async move { handle.transfer_chunk(offset, size).await.map(Cursor::new) }
             })
-            .buffered(8);
+            .buffered(TRANSFER_WINDOW);
         Some(iris_core_domain::types::read_handle::ReadHandle {
             stream: Box::pin(StreamReader::new(chunks)),
             content_length: Some(size),
@@ -156,7 +159,7 @@ impl SftpClient {
     pub async fn open_dir(&self, path: &str) -> Result<SftpDirCursor, SftpError> {
         validate_sftp_path(path)?;
         Ok(SftpDirCursor {
-            handle: self.open_handle(path, true).await?,
+            handle: self.open_handle(path, None).await?,
             pending: None,
             entries: Default::default(),
         })
@@ -172,7 +175,7 @@ impl SftpClient {
         length: Option<u64>,
     ) -> Result<impl AsyncRead + Unpin + Send + 'static, SftpError> {
         validate_sftp_path(path)?;
-        let handle = self.open_handle(path, false).await?;
+        let handle = self.open_handle(path, Some(OpenFlags::READ)).await?;
         let chunks = stream::try_unfold(
             (handle, offset, length),
             |(handle, offset, remaining)| async move {
@@ -200,21 +203,26 @@ impl SftpClient {
     }
 
     // Keep awaiting OPEN after caller cancellation so a late handle is still closed.
-    async fn open_handle(&self, path: &str, directory: bool) -> Result<SftpReadHandle, SftpError> {
+    async fn open_handle(
+        &self,
+        path: &str,
+        flags: Option<OpenFlags>,
+    ) -> Result<SftpHandle, SftpError> {
         let session = Arc::clone(&self.0);
         let path = path.to_owned();
         self.0
             .runtime
             .spawn(async move {
-                let reply = if directory {
-                    session.raw.opendir(path).await?
-                } else {
-                    session
-                        .raw
-                        .open(path, OpenFlags::READ, FileAttributes::empty())
-                        .await?
+                let reply = match flags {
+                    Some(flags) => {
+                        session
+                            .raw
+                            .open(path, flags, FileAttributes::empty())
+                            .await?
+                    }
+                    None => session.raw.opendir(path).await?,
                 };
-                Ok(SftpReadHandle {
+                Ok(SftpHandle {
                     id: Some(reply.handle),
                     session,
                 })
@@ -224,12 +232,12 @@ impl SftpClient {
     }
 }
 
-struct SftpReadHandle {
+struct SftpHandle {
     id: Option<String>,
-    session: Arc<SftpReadSession>,
+    session: Arc<SftpSession>,
 }
 
-impl SftpReadHandle {
+impl SftpHandle {
     async fn close(&mut self) -> Result<(), SftpError> {
         if let Some(id) = self.id.take() {
             // raw.close sends before awaiting its reply. Do not retry an
@@ -240,7 +248,7 @@ impl SftpReadHandle {
     }
 }
 
-impl Drop for SftpReadHandle {
+impl Drop for SftpHandle {
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
             let session = Arc::clone(&self.session);
@@ -266,7 +274,7 @@ pub struct SftpDirEntry {
 /// Owns one server directory handle and at most one bounded SFTP reply.
 /// Dropping the cursor schedules a best-effort CLOSE.
 pub struct SftpDirCursor {
-    handle: SftpReadHandle,
+    handle: SftpHandle,
     pending: Option<BoxFuture<'static, Result<Name, SftpError>>>,
     entries: std::vec::IntoIter<russh_sftp::protocol::File>,
 }
@@ -326,7 +334,7 @@ impl SftpDirCursor {
     }
 }
 
-impl SftpReadHandle {
+impl SftpHandle {
     async fn read(&self, offset: u64, length: u32) -> Result<Vec<u8>, SftpError> {
         let id = self.id.as_ref().ok_or(SftpError::UnexpectedPacket)?;
         match self.session.raw.read(id.clone(), offset, length).await {

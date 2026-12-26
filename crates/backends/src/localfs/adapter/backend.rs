@@ -186,7 +186,7 @@ impl BackendAdapter for LocalFsAdapter {
     async fn write_from_reader(
         &self,
         dst: &ObjectRef,
-        reader: Pin<Box<dyn AsyncRead + Send>>,
+        mut reader: Pin<Box<dyn AsyncRead + Send>>,
         content_length: Option<u64>,
         on_conflict: ConflictResolution,
     ) -> Result<WriteOutcome, BackendError> {
@@ -200,6 +200,8 @@ impl BackendAdapter for LocalFsAdapter {
             content_length = content_length,
             "backend.localfs.write_stream"
         );
+        let transport = self.transport.as_ref().zip(content_length);
+        let preallocate = content_length.filter(|_| transport.is_none());
         let open_dst = dst_path.clone();
         let open_mode = on_conflict.clone();
         let open_display = dst.display_path.clone();
@@ -210,7 +212,7 @@ impl BackendAdapter for LocalFsAdapter {
             let target = WriteDestination::new(&open_dst, &open_mode)?;
             let file = target.writer()?;
             crate::common::apply_platform_write_hints(&file);
-            if let Some(len) = content_length {
+            if let Some(len) = preallocate {
                 file.set_len(len)
                     .map_err(|e| BackendError::Internal(Box::new(e)))?;
             }
@@ -218,7 +220,34 @@ impl BackendAdapter for LocalFsAdapter {
         })
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))??;
-        write_stream_to_open_file(file, reader, content_length).await?;
+        if let Some((transport, length)) = transport {
+            let mut stage = fs::File::from_std(file);
+            if transport
+                .try_write(target.path(), &mut stage, reader.as_mut(), length)
+                .await
+                .map_err(|e| BackendError::Internal(Box::new(e)))?
+            {
+                stage
+                    .sync_all()
+                    .await
+                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
+                if stage
+                    .metadata()
+                    .await
+                    .map_err(|e| BackendError::Internal(Box::new(e)))?
+                    .len()
+                    != length
+                {
+                    return Err(BackendError::Internal(Box::new(std::io::Error::other(
+                        "mounted stage length changed",
+                    ))));
+                }
+            } else {
+                write_stream_to_open_file(stage.into_std().await, reader, content_length).await?;
+            }
+        } else {
+            write_stream_to_open_file(file, reader, content_length).await?;
+        }
         let overwrite = matches!(on_conflict, ConflictResolution::Overwrite);
         let staged_id = target.install_id(&on_conflict);
         let install_path = dst_path.clone();

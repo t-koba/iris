@@ -339,7 +339,7 @@ pub struct ConflictMetadata {
 
 #[derive(Default)]
 struct TransferJob {
-    downloads: HashMap<String, Arc<remote_shortcuts::MappedSession>>,
+    mapped_sessions: HashMap<String, Arc<remote_shortcuts::MappedSession>>,
     committed_bytes: u64,
     task_bytes: HashMap<TaskId, u64>,
 }

@@ -66,6 +66,19 @@ pub fn metadata_result(
     }
 }
 
+/// Optional per-operation transport for a private sibling stage. Returning
+/// false requires an untouched reader and an empty, rewound file.
+#[async_trait]
+pub trait StageTransport: Send + Sync {
+    async fn try_write(
+        &self,
+        path: &Path,
+        stage: &mut fs::File,
+        reader: Pin<&mut (dyn AsyncRead + Send)>,
+        length: u64,
+    ) -> std::io::Result<bool>;
+}
+
 /// Local file system adapter, also used for network mounts such as NFS.
 pub struct LocalFsAdapter {
     root: PathBuf,
@@ -73,6 +86,7 @@ pub struct LocalFsAdapter {
     can_clone: bool,
     /// NFS mount: no trash, range writes, reflink or unverified no-replace mutations.
     network_mount: bool,
+    transport: Option<Box<dyn StageTransport>>,
     ticket_counter: AtomicU64,
     list_cursors: Mutex<LocalListCursorRegistry>,
     /// Trusted root identity selected at construction (native volume:file_index
@@ -211,6 +225,7 @@ impl LocalFsAdapter {
             backend_id,
             can_clone: cfg!(any(target_os = "linux", target_os = "macos")),
             network_mount: false,
+            transport: None,
             ticket_counter: AtomicU64::new(1),
             list_cursors: Mutex::new(LocalListCursorRegistry::default()),
             pinned_root_id,
@@ -224,10 +239,16 @@ impl LocalFsAdapter {
             backend_id,
             can_clone: false,
             network_mount: true,
+            transport: None,
             ticket_counter: AtomicU64::new(1),
             list_cursors: Mutex::new(LocalListCursorRegistry::default()),
             pinned_root_id: None,
         }
+    }
+
+    pub fn with_stage_transport(mut self, transport: impl StageTransport + 'static) -> Self {
+        self.transport = Some(Box::new(transport));
+        self
     }
 
     /// Blocking: retain the selected local NTFS destination ancestry through

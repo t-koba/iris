@@ -137,12 +137,17 @@ make_payloads() {
 }
 
 start_sftp() {
+  mkdir "$work_root/stages"
+  local fixture_uid
+  fixture_uid=$(id -u)
+  if [[ "$fixture_uid" == 0 ]]; then fixture_uid=1000; fi
   docker rm -f "$sftp_container" >/dev/null 2>&1 || true
   docker run -d \
     --name "$sftp_container" \
     -p "$sftp_port:22" \
+    -v "$work_root/stages:/home/iris/stages" \
     "$sftp_image" \
-    "iris:iris:1000:1000:upload" >/dev/null
+    "iris:iris:${fixture_uid}:1000:upload" >/dev/null
   wait_for_port 127.0.0.1 "$sftp_port" "SFTP container"
 }
 
@@ -299,17 +304,13 @@ PY
   return 1
 }
 
-read_sftp_fixture() {
-  local source="$1" remote="$2" output="$3"
-  # Use exact SFTP v3 seconds even when the container archive rounds timestamps.
-  find "$source" -type f -exec touch -t 202401011200.00 {} +
-  docker cp "$source" "$sftp_container:/home/iris$remote"
-  docker exec "$sftp_container" chmod -R a+rX "/home/iris$remote"
+roundtrip_sftp_fixture() {
+  local source="$1" output="$2"
   (
     cd "$repo_root"
     IRIS_FIXTURE_USER=iris IRIS_FIXTURE_PASSWORD=iris \
       cargo run -p iris-remote-transport --release --example sftp_perf_transfer -- \
-        "$sftp_port" "$source" "$remote" "$output"
+        "$sftp_port" "$source" "$work_root/stages" "$output"
   )
 }
 
@@ -317,7 +318,7 @@ run_sftp_benchmarks() {
   prepare_known_hosts
   mkdir -p "$work_root/sftp-download"
   for name in large.bin small-files; do
-    read_sftp_fixture "$payload_root/$name" "/upload/$name" "$work_root/sftp-download/$name"
+    roundtrip_sftp_fixture "$payload_root/$name" "$work_root/sftp-download/$name"
   done
   cmp "$payload_root/large.bin" "$work_root/sftp-download/large.bin"
   diff -r "$payload_root/small-files" "$work_root/sftp-download/small-files"
@@ -327,17 +328,16 @@ run_sftp_benchmarks() {
 }
 
 run_sftp_kex_fallback_smokes() {
-  local group kex remote_path download_path
+  local group kex download_path
   local smoke_payload="$payload_root/sftp-kex-smoke.txt"
   mkdir -p "$work_root/sftp-kex-download"
   printf 'Iris SFTP KEX fallback smoke\n' > "$smoke_payload"
 
   for group in 16 18; do
     kex="diffie-hellman-group${group}-sha512"
-    remote_path="/upload/iris-kex-group${group}.txt"
     download_path="$work_root/sftp-kex-download/group${group}.txt"
     prepare_sftp_security_smoke "$kex"
-    read_sftp_fixture "$smoke_payload" "$remote_path" "$download_path"
+    roundtrip_sftp_fixture "$smoke_payload" "$download_path"
     cmp "$smoke_payload" "$download_path"
   done
 }
