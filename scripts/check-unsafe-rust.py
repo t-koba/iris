@@ -27,6 +27,9 @@ ALLOWED_FILES = frozenset(
         "crates/backends/src/localfs/stable_id.rs",
         "crates/backends/src/localfs/move_pin/windows.rs",
         "crates/backends/src/localfs/windows_handle_tests.rs",
+        # Linux sync_file_range: borrowed descriptor and scalar arguments only;
+        # initiates writeback, never replaces the mandatory final sync.
+        "crates/platform-integration/src/copy.rs",
         "crates/platform-integration/src/mount.rs",
         "crates/thumb-preview/src/image_generic.rs",
         "crates/thumb-preview/src/pdf.rs",
@@ -42,7 +45,8 @@ ALLOWED_FILES = frozenset(
 # reviewed source-token baseline; growth needs explicit review. The Windows WIC
 # decoder owns its COM apartment reference (decode_with_wic), which needs one
 # unsafe call to CoInitializeEx and one to CoUninitialize in its guard's Drop.
-MAX_UNSAFE_TOKENS = 135
+# One sync_file_range call on Linux (copy.rs).
+MAX_UNSAFE_TOKENS = 136
 UNSAFE_TOKEN = re.compile(r"(?<!r#)\bunsafe\b")
 UNSAFE_CODE_ALLOW = re.compile(
     r"#\s*!?\s*\[\s*(?:cfg_attr\s*\([^]]*?\b)?"

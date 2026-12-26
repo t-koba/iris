@@ -1111,6 +1111,7 @@ dependencies = [
  "chrono",
  "getrandom 0.4.4",
  "keyring",
+ "libc",
  "notify",
  "objc2",
  "objc2-foundation",

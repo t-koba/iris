@@ -153,6 +153,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(hash) = observed {
                 let start = Instant::now();
+                #[cfg(target_os = "linux")]
+                iris_platform_integration::copy::start_writeback(output.get_ref())?;
                 check_download(hash, &destination)?;
                 phases.verify += start.elapsed();
                 phases.sync(output.get_ref()).await?;

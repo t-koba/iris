@@ -183,6 +183,10 @@ impl VerifiedMove {
         if !readback.is_some_and(|comparison| comparison.matches(&before)) {
             stage.rewind()?;
             let digest = self.downloaded.get();
+            #[cfg(target_os = "linux")]
+            if digest.is_some() {
+                iris_platform_integration::copy::start_writeback(stage)?;
+            }
             let mut hash = digest.map(|_| Context::new(&SHA256));
             let mut bytes = vec![0; 256 * 1024];
             let mut check = if hash.is_none() {

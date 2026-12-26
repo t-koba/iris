@@ -1,6 +1,25 @@
 use crate::file_times::preserve_modified_time_of;
 use std::{io, path::Path};
 
+/// Ask Linux to start writing dirty pages while we read back the stage.
+/// This neither waits for completion nor replaces the final sync_all.
+#[cfg(target_os = "linux")]
+pub fn start_writeback(file: &impl std::os::fd::AsFd) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the borrowed descriptor stays live for the call. Zero offset
+    // and length select the entire file without moving its cursor.
+    let fd = file.as_fd().as_raw_fd();
+    if unsafe { libc::sync_file_range(fd, 0, 0, libc::SYNC_FILE_RANGE_WRITE) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        // Unavailable on some filesystems and in restricted sandboxes.
+        Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM) => Ok(()),
+        _ => Err(error),
+    }
+}
+
 /// Route large macOS and Windows copies through the existing streaming fallback.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const PLATFORM_COPY_SIZE_LIMIT: u64 = 256 * 1024 * 1024;

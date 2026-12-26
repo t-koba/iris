@@ -3454,6 +3454,7 @@ dependencies = [
  "getrandom 0.4.4",
  "iris-test-support",
  "keyring",
+ "libc",
  "notify",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
