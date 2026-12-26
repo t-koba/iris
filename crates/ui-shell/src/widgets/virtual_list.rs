@@ -30,10 +30,10 @@ pub struct VirtualList<'a, Message, Theme = iced::Theme, Renderer = iced::Render
     offsets: Vec<f32>,
     keys: Vec<u64>,
     total_height: f32,
-    id: Option<Id>,
+    id: Id,
     initial_offset_y: f32,
     initial_viewport_height: f32,
-    window_builder: Option<Box<WindowBuilder<'a, Message, Theme, Renderer>>>,
+    window_builder: Box<WindowBuilder<'a, Message, Theme, Renderer>>,
     on_scroll: Option<Box<ScrollHandler<'a, Message>>>,
 }
 
@@ -41,38 +41,6 @@ impl<'a, Message, Theme, Renderer> VirtualList<'a, Message, Theme, Renderer>
 where
     Renderer: iced::advanced::Renderer,
 {
-    // Test-only: product code always builds the list lazily through `lazy`.
-    #[cfg(test)]
-    pub fn new_keyed(
-        children: impl IntoIterator<Item = Row<'a, Message, Theme, Renderer>>,
-        total_height: f32,
-    ) -> Self {
-        let (keys, offsets, elements) = unzip_rows(children);
-        Self::eager(elements, offsets, keys, total_height)
-    }
-
-    #[cfg(test)]
-    fn eager(
-        children: Vec<Element<'a, Message, Theme, Renderer>>,
-        offsets: Vec<f32>,
-        keys: Vec<u64>,
-        total_height: f32,
-    ) -> Self {
-        validate_rows(&keys, &offsets);
-        let maximum_offset = offsets.iter().copied().fold(0.0, f32::max);
-        Self {
-            children,
-            offsets,
-            keys,
-            total_height: total_height.max(maximum_offset).max(0.0),
-            id: None,
-            initial_offset_y: 0.0,
-            initial_viewport_height: 0.0,
-            window_builder: None,
-            on_scroll: None,
-        }
-    }
-
     pub fn lazy(
         id: Id,
         initial_offset_y: f32,
@@ -92,10 +60,10 @@ where
             offsets,
             keys,
             total_height,
-            id: Some(id),
+            id,
             initial_offset_y,
             initial_viewport_height,
-            window_builder: Some(Box::new(window_builder)),
+            window_builder: Box::new(window_builder),
             on_scroll: None,
         }
     }
@@ -106,10 +74,8 @@ where
     }
 
     fn rebuild_window(&mut self, tree: &mut Tree, offset_y: f32, viewport_height: f32) {
-        let Some(builder) = self.window_builder.as_ref() else {
-            return;
-        };
-        let (keys, offsets, children) = unzip_rows(builder(offset_y, viewport_height));
+        let (keys, offsets, children) =
+            unzip_rows((self.window_builder)(offset_y, viewport_height));
         validate_rows(&keys, &offsets);
         self.keys = keys;
         self.offsets = offsets;
@@ -119,10 +85,6 @@ where
         let state = tree.state.downcast_mut::<VirtualTreeState>();
         state.built_offset_y = offset_y;
         state.built_viewport_height = viewport_height;
-    }
-
-    fn is_lazy(&self) -> bool {
-        self.window_builder.is_some()
     }
 }
 
@@ -233,6 +195,24 @@ fn reconcile_children<Message, Theme, Renderer: iced::advanced::Renderer>(
     state.keys = keys.to_vec();
 }
 
+// The scrollbar is painted above the full-width rows. Keep delivering events
+// with an unavailable cursor so previously hovered folders receive their exit.
+fn row_cursor(
+    cursor: mouse::Cursor,
+    visible: Rectangle,
+    scrollbar: Option<(Rectangle, Rectangle)>,
+    grabbed: bool,
+) -> mouse::Cursor {
+    if grabbed
+        || !cursor.is_over(visible)
+        || scrollbar.is_some_and(|(track, _)| cursor.is_over(track))
+    {
+        mouse::Cursor::Unavailable
+    } else {
+        cursor
+    }
+}
+
 fn scrollbar_geometry(
     bounds: Rectangle,
     state: &VirtualTreeState,
@@ -302,11 +282,7 @@ where
     }
 
     fn size(&self) -> Size<Length> {
-        if self.is_lazy() {
-            Size::new(Length::Fill, Length::Fill)
-        } else {
-            Size::new(Length::Fill, Length::Fixed(self.total_height))
-        }
+        Size::new(Length::Fill, Length::Fill)
     }
 
     fn layout(
@@ -315,21 +291,14 @@ where
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        let lazy = self.is_lazy();
-        let size = if lazy {
-            limits.resolve(Length::Fill, Length::Fill, Size::ZERO)
-        } else {
-            Size::new(limits.max().width, self.total_height)
-        };
-
+        let size = limits.resolve(Length::Fill, Length::Fill, Size::ZERO);
         let (offset_y, rebuild) = {
             let state = tree.state.downcast_mut::<VirtualTreeState>();
             state.viewport_height = size.height;
             state.total_height = self.total_height;
             state.clamp_offset();
-            let rebuild = lazy
-                && ((state.built_offset_y - state.offset_y).abs() > f32::EPSILON
-                    || (state.built_viewport_height - size.height).abs() > f32::EPSILON);
+            let rebuild = (state.built_offset_y - state.offset_y).abs() > f32::EPSILON
+                || (state.built_viewport_height - size.height).abs() > f32::EPSILON;
             (state.offset_y, rebuild)
         };
         if rebuild {
@@ -364,7 +333,7 @@ where
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<VirtualTreeState>();
         operation.scrollable(
-            self.id.as_ref(),
+            Some(&self.id),
             bounds,
             Rectangle {
                 height: self.total_height,
@@ -399,7 +368,19 @@ where
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let visible = bounds.intersection(viewport).unwrap_or(bounds);
+        let state = tree.state.downcast_mut::<VirtualTreeState>();
+        if matches!(event, Event::Window(iced::window::Event::Unfocused)) {
+            state.scrollbar_drag_offset = None;
+            state.last_touch_y = None;
+        }
+        let visible = bounds.intersection(viewport).unwrap_or_default();
+        let scrollbar = scrollbar_geometry(bounds, state);
+        let child_cursor = row_cursor(
+            cursor,
+            visible,
+            scrollbar,
+            state.scrollbar_drag_offset.is_some(),
+        );
         for ((child, child_tree), child_layout) in self
             .children
             .iter_mut()
@@ -411,7 +392,7 @@ where
                     child_tree,
                     event,
                     child_layout,
-                    cursor,
+                    child_cursor,
                     renderer,
                     clipboard,
                     shell,
@@ -419,16 +400,15 @@ where
                 );
             }
         }
-        if !self.is_lazy() || shell.is_event_captured() {
+        if shell.is_event_captured() {
             return;
         }
 
         let cursor_position = cursor.position();
-        let cursor_over = cursor_position.is_some_and(|position| bounds.contains(position));
+        let cursor_over = cursor.is_over(visible);
         let mut changed = false;
         {
             let state = tree.state.downcast_mut::<VirtualTreeState>();
-            let scrollbar = scrollbar_geometry(bounds, state);
             match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if cursor_over => {
                     if let (Some(position), Some((track, thumb))) = (cursor_position, scrollbar) {
@@ -510,13 +490,16 @@ where
         renderer: &Renderer,
     ) -> mouse::Interaction {
         let state = tree.state.downcast_ref::<VirtualTreeState>();
-        if let (Some(position), Some((track, _))) = (
-            cursor.position(),
-            scrollbar_geometry(layout.bounds(), state),
-        ) {
-            if track.contains(position) {
-                return mouse::Interaction::Pointer;
-            }
+        if state.scrollbar_drag_offset.is_some() {
+            return mouse::Interaction::Grabbing;
+        }
+        if !cursor.is_over(layout.bounds()) || !cursor.is_over(*viewport) {
+            return mouse::Interaction::default();
+        }
+        if scrollbar_geometry(layout.bounds(), state)
+            .is_some_and(|(track, _)| cursor.is_over(track))
+        {
+            return mouse::Interaction::Pointer;
         }
         self.children
             .iter()
@@ -548,6 +531,14 @@ where
         let Some(visible) = layout.bounds().intersection(viewport) else {
             return;
         };
+        let state = tree.state.downcast_ref::<VirtualTreeState>();
+        let scrollbar = scrollbar_geometry(layout.bounds(), state);
+        let cursor = row_cursor(
+            cursor,
+            visible,
+            scrollbar,
+            state.scrollbar_drag_offset.is_some(),
+        );
         renderer.with_layer(visible, |renderer| {
             for ((child, child_tree), child_layout) in self
                 .children
@@ -568,8 +559,7 @@ where
                 }
             }
 
-            let state = tree.state.downcast_ref::<VirtualTreeState>();
-            if let Some((track, thumb)) = scrollbar_geometry(layout.bounds(), state) {
+            if let Some((track, thumb)) = scrollbar {
                 renderer.fill_quad(
                     renderer::Quad {
                         bounds: track,
@@ -623,26 +613,54 @@ where
 mod tests {
     use super::*;
 
+    // Iced supplies its headless renderer only in debug builds.
+    #[cfg(debug_assertions)]
     #[test]
-    fn keyed_rows_normalize_offsets_and_preserve_virtual_height() {
-        let list = VirtualList::<()>::new_keyed(
-            [
-                (1, f32::NAN, iced::widget::Space::new().into()),
-                (2, 34.0, iced::widget::Space::new().into()),
-            ],
-            68.0,
+    fn scrollbar_drag_does_not_press_the_row_underneath() {
+        let mut list =
+            VirtualList::<_, iced::Theme, ()>::lazy(Id::unique(), 0., 100., 500., |_, _| {
+                let row = iced::widget::mouse_area(
+                    iced::widget::Space::new().width(Length::Fill).height(100),
+                )
+                .on_press("row");
+                vec![(1, 0., row.into())]
+            })
+            .on_scroll(|_, _| "scroll");
+        let mut tree = Tree {
+            tag: list.tag(),
+            state: list.state(),
+            children: list.children(),
+        };
+        let node = list.layout(
+            &mut tree,
+            &(),
+            &layout::Limits::new(Size::ZERO, Size::new(100., 100.)),
         );
-
-        assert_eq!(list.offsets, vec![0.0, 34.0]);
-        assert_eq!(list.total_height, 68.0);
-        assert_eq!(list.keys, vec![1, 2]);
-    }
-
-    #[test]
-    fn virtual_height_never_clips_the_last_offset() {
-        let list =
-            VirtualList::<()>::new_keyed([(1, 128.0, iced::widget::Space::new().into())], 10.0);
-        assert_eq!(list.total_height, 128.0);
+        let mut send = |event, x, y| {
+            let mut messages = vec![];
+            list.update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(x, y)),
+                &(),
+                &mut iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &node.bounds(),
+            );
+            messages
+        };
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        assert!(send(press.clone(), 95., 10.).is_empty());
+        let motion = |y| {
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(50., y),
+            })
+        };
+        assert_eq!(send(motion(45.), 50., 45.), ["scroll"]);
+        send(Event::Window(iced::window::Event::Unfocused), 50., 45.);
+        assert!(send(motion(60.), 50., 60.).is_empty());
+        assert_eq!(send(press, 50., 60.), ["row"]);
     }
 
     #[test]
