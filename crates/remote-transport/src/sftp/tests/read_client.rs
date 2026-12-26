@@ -1,4 +1,7 @@
 use super::*;
+use russh_sftp::protocol::{ExtendedReply, Packet};
+
+const READ_LIMIT: u32 = 10;
 use crate::SshAuthKind;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -92,7 +95,25 @@ impl russh_sftp::server::Handler for ReadServer {
         _: HashMap<String, String>,
     ) -> Result<Version, Self::Error> {
         assert_eq!(version, VERSION);
-        Ok(Version::new())
+        let mut hello = Version::new();
+        hello
+            .extensions
+            .insert("limits@openssh.com".into(), "1".into());
+        Ok(hello)
+    }
+
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        _: Vec<u8>,
+    ) -> Result<Packet, Self::Error> {
+        assert_eq!(request, "limits@openssh.com");
+        let data = [0, u64::from(READ_LIMIT), 0, 0]
+            .into_iter()
+            .flat_map(u64::to_be_bytes)
+            .collect();
+        Ok(Packet::ExtendedReply(ExtendedReply { id, data }))
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
@@ -288,7 +309,7 @@ impl russh_sftp::server::Handler for ReadServer {
         len: u32,
     ) -> Result<Data, Self::Error> {
         assert_eq!(self.handles[&handle], None);
-        assert!((1..=SFTP_READ_CHUNK_BYTES as u32).contains(&len));
+        assert!((1..=READ_LIMIT).contains(&len));
         self.record(Request::Read(offset, len)).await;
         if offset >= CONTENT.len() as u64 {
             return Err(StatusCode::Eof.into());
@@ -562,21 +583,15 @@ async fn read_covers_short_range_and_eof_without_overreading() {
         .unwrap();
     assert_eq!(reader.read(&mut buffer).await.unwrap(), 2);
     assert_eq!(&buffer[..2], b"89");
-    assert_eq!(
-        wire.next().await,
-        Request::Read(8, SFTP_READ_CHUNK_BYTES as u32)
-    );
+    assert_eq!(wire.next().await, Request::Read(8, READ_LIMIT));
     assert_eq!(reader.read(&mut buffer).await.unwrap(), 0);
-    assert_eq!(
-        wire.next().await,
-        Request::Read(10, SFTP_READ_CHUNK_BYTES as u32)
-    );
+    assert_eq!(wire.next().await, Request::Read(10, READ_LIMIT));
     wire.closed(2).await;
 }
 
 #[tokio::test]
 async fn canceled_read_can_resume_with_a_smaller_buffer() {
-    let (client, mut wire) = connect(Some(Request::Read(0, SFTP_READ_CHUNK_BYTES as u32))).await;
+    let (client, mut wire) = connect(Some(Request::Read(0, READ_LIMIT))).await;
     let mut reader = client.open_read("/root/a", 0, None).await.unwrap();
     let mut buffer = [0; 8];
     let mut reading = Box::pin(reader.read(&mut buffer));
@@ -584,7 +599,7 @@ async fn canceled_read_can_resume_with_a_smaller_buffer() {
         _ = &mut reading => panic!("READ replied while paused"),
         request = wire.next() => assert_eq!(
             request,
-            Request::Read(0, SFTP_READ_CHUNK_BYTES as u32)
+            Request::Read(0, READ_LIMIT)
         ),
     }
     drop(reading);

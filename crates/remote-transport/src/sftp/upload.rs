@@ -32,6 +32,14 @@ impl SftpClient {
             return Ok(false);
         }
         let mut challenge = [0; 32];
+        let limits = self.0.limits;
+        let header = DATA_HEADER + 4 + id.as_bytes().len() as u64 + 8;
+        let Some(write_size) = payload_size(limits.packet_len, limits.write_len, header) else {
+            return Ok(false);
+        };
+        if self.0.read_size < challenge.len() {
+            return Ok(false);
+        }
         getrandom::fill(&mut challenge)
             .map_err(|_| std::io::Error::other("cannot bind upload stage"))?;
         stage.write_all(&challenge).await?;
@@ -49,13 +57,13 @@ impl SftpClient {
         // Bounded parallel requests, all acknowledged before CLOSE. No retry
         // through the mount once the source has been consumed.
         let mut writes = stream::FuturesUnordered::new();
-        let mut data = vec![0; length.min(connection::SSH_MAX_PACKET_BYTES as u64) as usize];
+        let mut data = vec![0; length.min(write_size as u64) as usize];
         let mut reader = reader;
-        for offset in (0..length).step_by(connection::SSH_MAX_PACKET_BYTES) {
+        for offset in (0..length).step_by(write_size) {
             if writes.len() == TRANSFER_WINDOW {
                 writes.next().await.expect("full write window")?;
             }
-            let count = (length - offset).min(connection::SSH_MAX_PACKET_BYTES as u64) as usize;
+            let count = (length - offset).min(write_size as u64) as usize;
             reader.read_exact(&mut data[..count]).await?;
             // The session frames the borrowed bytes immediately. Only the
             // acknowledgements remain in flight, not a task per packet.

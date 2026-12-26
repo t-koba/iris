@@ -8,7 +8,7 @@ use std::sync::Arc;
 use futures_util::{stream, StreamExt};
 use tokio_util::io::StreamReader;
 
-use russh_sftp::client::RawSftpSession;
+use russh_sftp::client::{rawsession::Limits, RawSftpSession};
 use russh_sftp::protocol::SftpHandle as HandleId;
 use russh_sftp::protocol::{FileAttributes, Name, OpenFlags, StatusCode, VERSION};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -45,8 +45,23 @@ fn validate_sftp_path(path: &str) -> Result<(), SftpError> {
 
 struct SftpSession {
     raw: RawSftpSession,
+    limits: Limits,
+    read_size: usize,
     ssh: Option<SshHandle>,
     runtime: RuntimeHandle,
+}
+
+// SSH_FXP_DATA carries length, type, request ID and string length. WRITE
+// also carries a length-prefixed handle and a 64-bit offset.
+const DATA_HEADER: u64 = 4 + 1 + 4 + 4;
+
+fn payload_size(packet: Option<u64>, payload: Option<u64>, header: u64) -> Option<usize> {
+    let size = packet
+        .unwrap_or(u64::MAX)
+        .saturating_sub(header)
+        .min(payload.unwrap_or(u64::MAX))
+        .min(connection::SSH_MAX_PACKET_BYTES as u64);
+    (size != 0).then_some(size as usize)
 }
 
 impl SftpClient {
@@ -86,16 +101,32 @@ impl SftpClient {
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         ssh: Option<SshHandle>,
     ) -> Result<Self, SftpError> {
-        let raw = RawSftpSession::new(stream);
-        let version = raw.init().await?.version;
+        let mut raw = RawSftpSession::new(stream);
+        let hello = raw.init().await?;
+        let version = hello.version;
         if version != VERSION {
             return Err(SftpError::UnexpectedBehavior(format!(
                 "unsupported SFTP version {version}"
             )));
         }
+        let limits = if hello
+            .extensions
+            .get(russh_sftp::extensions::LIMITS)
+            .is_some_and(|v| v == "1")
+        {
+            let limits = Limits::from(raw.limits().await?);
+            raw.set_limits(limits);
+            limits
+        } else {
+            Limits::default()
+        };
+        let read_size = payload_size(limits.packet_len, limits.read_len, DATA_HEADER)
+            .ok_or_else(|| SftpError::Limited("no room for SFTP data".into()))?;
         raw.set_timeout(KEEPALIVE_SECS);
         Ok(Self(Arc::new(SftpSession {
             raw,
+            limits,
+            read_size,
             ssh,
             runtime: RuntimeHandle::current(),
         })))
@@ -188,7 +219,7 @@ impl SftpClient {
             |(handle, offset, remaining)| async move {
                 let length = remaining
                     .unwrap_or(u64::MAX)
-                    .min(SFTP_READ_CHUNK_BYTES as u64);
+                    .min(handle.session.read_size.min(SFTP_READ_CHUNK_BYTES) as u64);
                 if length == 0 {
                     return Ok::<_, io::Error>(None);
                 }
@@ -363,7 +394,7 @@ impl SftpHandle {
         self: Arc<Self>,
         size: u64,
     ) -> impl futures_util::Stream<Item = io::Result<Vec<u8>>> {
-        let offsets = (0..size).step_by(connection::SSH_MAX_PACKET_BYTES);
+        let offsets = (0..size).step_by(self.session.read_size);
         stream::iter(offsets.chain([size]))
             .map(move |offset| {
                 let handle = Arc::clone(&self);
@@ -378,7 +409,7 @@ impl SftpHandle {
     }
 
     async fn transfer_chunk(&self, offset: u64, size: u64) -> io::Result<Vec<u8>> {
-        let length = (size - offset).min(connection::SSH_MAX_PACKET_BYTES as u64) as usize;
+        let length = (size - offset).min(self.session.read_size as u64) as usize;
         // The last request checks EOF, including for an initially empty file.
         let mut data = self.read(offset, length.max(1) as u32).await?;
         if data.len() > length {
