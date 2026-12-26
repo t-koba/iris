@@ -275,7 +275,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.license_path.unlink()
         (package_root / ".cargo_vcs_info.json").write_text(
             json.dumps({"git": {"sha1": commit}, "path_in_vcs": "alpha"}), encoding="utf-8")
-        self.package.update(repository=repository, license="Apache-2.0/MIT")
+        self.package.update(repository=repository, license="Apache-2.0  OR  MIT")
         source_commit = "c" * 40
         config = {"schema": 2, "clarifications": [{
             "package": "alpha", "version": "1.0.0", "declared_expression": "Apache-2.0 OR MIT",
@@ -331,7 +331,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         (self.package_root / ".cargo_vcs_info.json").write_text(
             json.dumps({"git": {"sha1": "b" * 40}}), encoding="utf-8")
         self.package["repository"] = "https://github.com/example/alpha"
-        self.package["license"] = "Apache-2.0/MIT"
+        self.package["license"] = "Apache-2.0 OR MIT"
         self.crate_config.write_text(json.dumps({"schema": 2, "clarifications": [{
             "package": "alpha", "version": "1.0.0", "declared_expression": "Apache-2.0 OR MIT",
             "license_id": "Apache-2.0", "targets": [target], "repository": self.package["repository"],

@@ -162,9 +162,7 @@ def verify_resolution_package(row: dict, catalog: dict,
     package = matches[0]
     require(package.get("repository") == row["repository"],
             f"Cargo license resolution repository changed: {row['package']} {row['version']}")
-    policy = json.loads(POLICY.read_text(encoding="utf-8"))
-    expression = policy["legacy_cargo_license_aliases"].get(package.get("license") or "",
-                                                              package.get("license") or "")
+    expression = package.get("license") or ""
     require(row["declared_expression"] == expression
             and row["license_id"] in re.findall(r"[A-Za-z0-9][A-Za-z0-9.+-]*", expression),
             f"Cargo license resolution differs from package declaration: {row['package']} {row['version']}")
@@ -482,7 +480,11 @@ def cargo_about_catalog(data: dict) -> dict:
         require(package.get("source") is None or isinstance(package.get("source"), str),
                 f"invalid cargo-about package source: {name} {version}")
         seen.add(package_id)
-        packages.append(package)
+        # cargo-about replaces '/' with ' OR ' even in spaced legacy
+        # declarations. Preserve tokens, not the extra separator whitespace.
+        expression = package.get("license") or ""
+        require(isinstance(expression, str), f"invalid Cargo license: {name} {version}")
+        packages.append(dict(package, license=" ".join(expression.split())))
     return {"packages": packages}
 
 
@@ -603,7 +605,6 @@ def parse_about_data(data: dict, target: str, tree_output: str) -> tuple[list[di
                     f"cargo-about package identity differs from its catalog: {name} {version}")
             if package_id in runtime_ids:
                 expression = known.get("license") or ""
-                expression = policy["legacy_cargo_license_aliases"].get(expression, expression)
                 require(expression,
                         f"Cargo license metadata is missing for {name} {version}")
                 reported[package_id] = {

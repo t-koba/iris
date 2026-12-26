@@ -473,8 +473,8 @@ def cargo_notices(record, graph, policy, platform):
                     "Cargo package license text attribution is incomplete")
             raw_expression = graph_packages[package_id].get("license") or ""
             expression = policy["legacy_cargo_license_aliases"].get(raw_expression, raw_expression)
-            require(package["declared_license"] == expression,
-                    "Cargo notice package declaration differs from resolved metadata")
+            require(package["declared_license"] == " ".join(expression.split()),
+                    f"Cargo notice package declaration differs from resolved metadata: {package['name']} {package['version']}")
             identifiers = set(re.findall(r"[A-Za-z0-9][A-Za-z0-9.+-]*", expression))
             for license_id in package["license_ids"]:
                 if " WITH " in license_id:
