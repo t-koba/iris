@@ -475,6 +475,7 @@ pub(crate) fn test_jobs_runtime() -> Option<Arc<AppRuntime>> {
 
 impl AppRuntime {
     fn shutdown(&self) {
+        let _ = self.job_store.flush();
         self.drive_overwrites.shutdown();
         if let Some(cache) = &self.session_cache {
             cache.shutdown();
@@ -787,7 +788,7 @@ async fn sum_transferred_bytes(items: &[PendingFileItem]) -> u64 {
 }
 
 fn persisted_task_id(job_id: &JobId, task_index: usize) -> TaskId {
-    TaskId(job_id.0.saturating_mul(1_000_000) + task_index as u64 + 1)
+    TaskId(job_id.0 * iris_jobstore::writer_task::TASKS_PER_JOB + task_index as u64 + 1)
 }
 
 /// Bytes of the regular files under `path`, for progress totals. Symlinks are not followed, so a

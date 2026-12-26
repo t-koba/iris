@@ -425,7 +425,20 @@ impl JobStoreRepository {
         Ok(Some(job))
     }
 
+    pub(crate) fn job_ids(&self) -> Result<Vec<JobId>, JobStoreError> {
+        let mut stmt = self.conn.prepare("SELECT id FROM persisted_jobs")?;
+        let ids = stmt.query_map([], |row| row.get(0).map(JobId))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
     pub fn load_all_incomplete_jobs(&self) -> Result<Vec<PersistedJob>, JobStoreError> {
+        self.load_incomplete_jobs(|_| true)
+    }
+
+    pub(crate) fn load_incomplete_jobs(
+        &self,
+        include: impl Fn(&JobId) -> bool,
+    ) -> Result<Vec<PersistedJob>, JobStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, state, created_at, updated_at, description, retained_move
              FROM persisted_jobs",
@@ -448,6 +461,9 @@ impl JobStoreRepository {
         let mut jobs = Vec::new();
         for row in job_rows {
             let mut job = row?;
+            if !include(&job.id) {
+                continue;
+            }
             job.tasks = self.load_tasks(&job.id)?;
             jobs.push(job);
         }

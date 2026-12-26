@@ -258,6 +258,7 @@ pub struct AppState {
     // An unanswered clear can outlive the inspector, including canceled loads.
     pub(crate) move_flush_required: bool,
     pub(crate) move_inspection: MoveInspection,
+    pub(crate) restoring_jobs: bool,
     pub jobs: Vec<JobDisplayInfo>,
 
     pub pending_operation: Option<PendingFileOperation>,
@@ -377,6 +378,7 @@ impl Default for AppState {
             context_menu: None,
             move_flush_required: false,
             move_inspection: MoveInspection::Closed,
+            restoring_jobs: false,
             jobs: Vec::new(),
             pending_operation: None,
             #[cfg(windows)]
@@ -429,7 +431,8 @@ impl AppState {
         {
             return true;
         }
-        self.replay_in_progress
+        self.restoring_jobs
+            || self.replay_in_progress
             || self
                 .pending_operation
                 .as_ref()

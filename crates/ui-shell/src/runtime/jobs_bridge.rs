@@ -103,6 +103,13 @@ impl AppRuntime {
         }
     }
 
+    pub(crate) fn next_job_id<'a>(&self, jobs: impl Iterator<Item = &'a JobId>) -> Option<JobId> {
+        if self.job_store_error().is_some() {
+            return None;
+        }
+        self.job_store.next_job_id(jobs)
+    }
+
     pub fn persist_pending_job(
         &self,
         job_id: &JobId,
@@ -113,6 +120,9 @@ impl AppRuntime {
     ) -> Result<(), String> {
         if let Some(error) = self.job_store_error() {
             return Err(error);
+        }
+        if items.len() as u64 > iris_jobstore::writer_task::TASKS_PER_JOB {
+            return Err("transfer exceeds the journal task id range".into());
         }
         // Do not persist a lossy source and restore it later as an unmarked Unicode alias.
         for item in items {
@@ -638,6 +648,54 @@ mod tests {
         assert!(last.recovery.contains("second"));
         assert!(!last.has_next);
         assert!(move_record_after(&JobStore::open_in_memory().unwrap(), None, true).is_err());
+    }
+
+    #[test]
+    fn windows_recover_only_abandoned_jobs_and_allocate_disjoint_transfers() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = AppRuntime::initialize_in(temp.path());
+        let second = AppRuntime::initialize_in(temp.path());
+        let a = first.next_job_id(std::iter::empty()).unwrap();
+        let b = second.next_job_id(std::iter::empty()).unwrap();
+        assert_ne!(a, b);
+        first
+            .persist_pending_job(
+                &a,
+                "first",
+                &[transfer_item(&temp, "first", false)],
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(second.restore_jobs().unwrap().is_empty());
+        second
+            .persist_pending_job(
+                &b,
+                "second",
+                &[transfer_item(&temp, "second", false)],
+                false,
+                false,
+            )
+            .unwrap();
+        drop(second);
+        let third = AppRuntime::initialize_in(temp.path());
+        let recovered = third.restore_jobs().unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].id, b);
+        assert_ne!(
+            third
+                .next_job_id(recovered.iter().map(|job| &job.id))
+                .unwrap(),
+            b
+        );
+        drop(first);
+        drop(third);
+        let restarted = AppRuntime::initialize_in(temp.path());
+        let mut jobs = restarted.restore_jobs().unwrap();
+        jobs.sort_by_key(|job| job.id.0);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!((&jobs[0].id, jobs[0].description.as_str()), (&a, "first"));
+        assert_eq!((&jobs[1].id, jobs[1].description.as_str()), (&b, "second"));
     }
 
     #[test]

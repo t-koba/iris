@@ -33,9 +33,8 @@ pub(crate) use pending_ops::{
 const JOB_SPEED_SMOOTHING_WINDOW: Duration = Duration::from_secs(3);
 const JOB_SPEED_MIN_SAMPLE_ELAPSED: Duration = Duration::from_millis(400);
 
-pub fn next_job_id(state: &AppState) -> JobId {
-    let next = state.jobs.iter().map(|j| j.id.0).max().unwrap_or(0) + 1;
-    JobId(next)
+pub(crate) fn next_job_id(state: &AppState) -> Option<JobId> {
+    app_runtime().next_job_id(state.jobs.iter().map(|job| &job.id))
 }
 
 fn pending_transfer_item(source: ObjectRef, destination: PathBuf) -> PendingFileItem {

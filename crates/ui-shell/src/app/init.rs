@@ -17,6 +17,8 @@ pub fn init() -> (AppState, Task<Message>) {
     });
 
     let mut state = AppState::default();
+    // Job ids depend on the incomplete transfers in this window’s journal slots.
+    state.restoring_jobs = true;
     state.launched_with_path = launch_path.is_some();
     state.sidebar_visible = true;
     state.sidebar_groups = init_sidebar_groups();

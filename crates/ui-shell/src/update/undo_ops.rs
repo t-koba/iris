@@ -252,7 +252,7 @@ fn pending_object_ref(path: &Path) -> ObjectRef {
     }
 }
 
-fn undo_failure_task(op: UndoableOp, error: String) -> Task<Message> {
+pub(super) fn undo_failure_task(op: UndoableOp, error: String) -> Task<Message> {
     Task::done(Message::UndoCompleted {
         op,
         redo_op: None,
@@ -261,7 +261,7 @@ fn undo_failure_task(op: UndoableOp, error: String) -> Task<Message> {
     })
 }
 
-fn redo_failure_task(op: UndoableOp, error: String) -> Task<Message> {
+pub(super) fn redo_failure_task(op: UndoableOp, error: String) -> Task<Message> {
     Task::done(Message::RedoCompleted {
         op,
         undo_op: None,

@@ -732,7 +732,7 @@ async fn cancellation_after_destination_write_does_not_restore_replay() {
 
     let mut state = AppState::default();
     let _ = next_job(&mut state, 4_000_000);
-    let planned_job_id = file_ops::next_job_id(&state);
+    let planned_job_id = file_ops::next_job_id(&state).unwrap();
     install_cancel_after_destination_write(&planned_job_id);
     let (job_id, completion) = start_one_item_copy(
         &mut state,
@@ -778,7 +778,7 @@ async fn may_have_written_at_destination_resolution_clears_replay() {
 
     let mut state = AppState::default();
     let _ = next_job(&mut state, 5_000_000);
-    let planned_job_id = file_ops::next_job_id(&state);
+    let planned_job_id = file_ops::next_job_id(&state).unwrap();
     let hook = install_post_resolution_pause(&planned_job_id);
 
     let ((job_id, completion), ()) = tokio::join!(

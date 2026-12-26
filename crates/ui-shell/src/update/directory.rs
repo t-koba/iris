@@ -101,6 +101,7 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
             connections::cloud_backends_loaded(state, items);
         }
         DirectoryMessage::RestoredJobsLoaded(Ok(restored_jobs)) => {
+            state.restoring_jobs = false;
             for restored in restored_jobs {
                 if state.jobs.iter().any(|job| job.id == restored.id) {
                     continue;
@@ -121,6 +122,7 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
             }
         }
         DirectoryMessage::RestoredJobsLoaded(Err(_error)) => {
+            state.restoring_jobs = false;
             state.add_notification(
                 NotificationSeverity::Error,
                 tr("job-recovery-unavailable-title"),

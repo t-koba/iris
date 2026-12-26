@@ -33,19 +33,26 @@ pub fn start_pending_file_operation_with_undo_action(
     if let Some(task) = try_start_retained_move(state, &items, is_move, &undo_action, None) {
         return task;
     }
-    start_pending_file_operation_normal(state, items, is_move, undo_action)
-}
-
-pub(crate) fn start_pending_file_operation_normal(
-    state: &mut AppState,
-    items: Vec<PendingFileItem>,
-    is_move: bool,
-    undo_action: Option<PendingUndoAction>,
-) -> Task<Message> {
-    if items.is_empty() {
-        return Task::none();
-    }
-
+    let Some(job_id) = next_job_id(state) else {
+        let error = tr("job-operation-not-started-body");
+        return match undo_action {
+            Some(PendingUndoAction::PushRedo(op)) => {
+                crate::update::undo_ops::undo_failure_task(op, error)
+            }
+            Some(PendingUndoAction::RecordOp(op)) => {
+                crate::update::undo_ops::redo_failure_task(op, error)
+            }
+            _ => {
+                state.add_notification(
+                    NotificationSeverity::Error,
+                    tr("job-operation-not-started-title"),
+                    error,
+                    vec![NotificationAction::Dismiss],
+                );
+                Task::none()
+            }
+        };
+    };
     let description = if is_move {
         tr_with(
             "file-operation-move-items",
@@ -58,7 +65,6 @@ pub(crate) fn start_pending_file_operation_normal(
         )
     };
 
-    let job_id = next_job_id(state);
     state.jobs.push(JobDisplayInfo {
         id: job_id.clone(),
         description: description.clone(),
@@ -719,7 +725,7 @@ pub(crate) fn try_start_retained_move(
     if !app_runtime().retained_move_applies(&item.source, &item.destination_path, is_move) {
         return None;
     }
-    let job_id = next_job_id(state);
+    let job_id = next_job_id(state)?;
     state.retained_move_preparing = Some(job_id.clone());
     Some(Task::perform(
         crate::runtime::prepare_retained_proposal(job_id.clone(), item.clone()),

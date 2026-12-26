@@ -3,9 +3,10 @@ use crate::repository::{
     PersistedMultipartUpload, PersistedRangeSession,
 };
 use iris_core_domain::types::transfer::{JobId, JobState, TaskId, TaskState};
+use std::collections::BTreeMap;
+use std::fs::{File, TryLockError};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tracing::warn;
@@ -116,9 +117,76 @@ enum WriteCommand {
     Shutdown,
 }
 
+// Job ids pack a window slot and a 32-bit sequence. Leave room for the
+// per-job task numbers in SQLite's signed INTEGER primary key.
+pub const TASKS_PER_JOB: u64 = 1_000_000;
+const SLOT_SIZE: u64 = 1 << 32;
+const SLOT_COUNT: u64 = i64::MAX as u64 / TASKS_PER_JOB / SLOT_SIZE;
+
+#[derive(Default)]
+struct JobSlots(BTreeMap<u64, File>);
+
+impl JobSlots {
+    fn claim(repo: &JobStoreRepository) -> Result<Self, JobStoreError> {
+        let Some(path) = repo.disk_path() else {
+            return Ok(Self::default());
+        };
+        // Discover candidates only. Read jobs from a fresh snapshot after
+        // acquiring ownership, never from before the previous writer exited.
+        let mut candidates = repo
+            .job_ids()?
+            .into_iter()
+            .map(|id| id.0 / SLOT_SIZE)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut slots = BTreeMap::new();
+        for slot in 0..SLOT_COUNT {
+            if !slots.is_empty() && candidates.is_empty() {
+                break;
+            }
+            if !candidates.remove(&slot) && !slots.is_empty() {
+                continue;
+            }
+            // Reuse stable lock names. Unlinking them would let another
+            // process lock a different inode while a window still owns one.
+            let mut name = path.as_os_str().to_owned();
+            name.push(format!(".{slot}.lock"));
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(name)?;
+            match file.try_lock() {
+                Ok(()) => {
+                    slots.insert(slot, file);
+                }
+                Err(TryLockError::WouldBlock) => (),
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+        if slots.is_empty() || !candidates.is_empty() {
+            return Err(std::io::Error::other("no usable journal slot").into());
+        }
+        Ok(Self(slots))
+    }
+
+    fn owns(&self, id: &JobId) -> bool {
+        self.0.is_empty() || self.0.contains_key(&(id.0 / SLOT_SIZE))
+    }
+
+    fn check(&self, id: &JobId) -> Result<(), JobStoreError> {
+        if !self.owns(id) {
+            return Err(std::io::Error::other("job owned by another window").into());
+        }
+        Ok(())
+    }
+}
+
 pub struct JobStore {
     reader_db_path: Option<std::path::PathBuf>,
     writer: JobStoreWriterTask,
+    // Field order: drain and join the writer before releasing ownership.
+    slots: JobSlots,
 }
 
 impl JobStore {
@@ -137,6 +205,7 @@ impl JobStore {
         Ok(Self {
             // Reopen the resolved filename, not a relative path or writer URI.
             reader_db_path: repository.disk_path().map(Path::to_path_buf),
+            slots: JobSlots::claim(&repository)?,
             writer: JobStoreWriterTask::spawn(repository, policy)?,
         })
     }
@@ -151,6 +220,7 @@ impl JobStore {
         policy.validate()?;
         Ok(Self {
             reader_db_path: None,
+            slots: JobSlots::default(),
             writer: JobStoreWriterTask::spawn(JobStoreRepository::open_in_memory()?, policy)?,
         })
     }
@@ -213,17 +283,35 @@ impl JobStore {
         self.with_reader(move |reader| reader.move_recovery_referenced(volume, recovery_parent))
     }
 
+    /// Allocate within the first owned slot. The caller supplies all restored
+    /// and newly issued jobs, including those not yet committed by the writer.
+    pub fn next_job_id<'a>(&self, jobs: impl Iterator<Item = &'a JobId>) -> Option<JobId> {
+        let slot = self.slots.0.keys().next().copied().unwrap_or_default();
+        let last = jobs
+            .map(|id| id.0)
+            .filter(|id| id / SLOT_SIZE == slot)
+            .max()
+            .unwrap_or(slot * SLOT_SIZE);
+        (last + 1 < (slot + 1) * SLOT_SIZE).then_some(JobId(last + 1))
+    }
+
     pub fn save_job(&self, job: &PersistedJob) -> Result<(), JobStoreError> {
+        self.slots.check(&job.id)?;
         self.writer.save_job(job.clone())
     }
 
     pub fn load_job(&self, job_id: &JobId) -> Result<Option<PersistedJob>, JobStoreError> {
+        self.slots.check(job_id)?;
         let job_id = job_id.clone();
         self.with_reader(move |reader| reader.load_job(&job_id))
     }
 
     pub fn load_all_incomplete_jobs(&self) -> Result<Vec<PersistedJob>, JobStoreError> {
-        self.with_reader(JobStoreRepository::load_all_incomplete_jobs)
+        match &self.reader_db_path {
+            Some(path) => JobStoreRepository::open_reader(path)?
+                .load_incomplete_jobs(|id| self.slots.owns(id)),
+            None => self.with_reader(JobStoreRepository::load_all_incomplete_jobs),
+        }
     }
 
     pub fn update_task_progress(
@@ -265,6 +353,7 @@ impl JobStore {
         state: &JobState,
         updated_at: &str,
     ) -> Result<(), JobStoreError> {
+        self.slots.check(job_id)?;
         self.writer
             .update_job_state(job_id.clone(), state.clone(), updated_at.to_string())
     }
@@ -400,7 +489,7 @@ impl JobStore {
 
 struct JobStoreWriterTask {
     tx: SyncSender<WriteCommand>,
-    join_handle: Mutex<Option<JoinHandle<()>>>,
+    join_handle: Option<JoinHandle<()>>,
 }
 
 impl JobStoreWriterTask {
@@ -415,7 +504,7 @@ impl JobStoreWriterTask {
             .map_err(JobStoreError::Io)?;
         Ok(Self {
             tx,
-            join_handle: Mutex::new(Some(join_handle)),
+            join_handle: Some(join_handle),
         })
     }
 
@@ -505,11 +594,9 @@ impl JobStoreWriterTask {
 impl Drop for JobStoreWriterTask {
     fn drop(&mut self) {
         let _ = self.tx.send(WriteCommand::Shutdown);
-        let _ = self
-            .join_handle
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
