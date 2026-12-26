@@ -628,72 +628,21 @@ def windows_vcpkg_timeout_contract():
     )
 
 
-def windows_localfs_move_probes_contract():
-    """Each Windows LocalFS safety probe must run and pass at least one test."""
-    job = ci_job_block("windows-minimal")
-    names = (
-        "Windows LocalFS adapter lifecycle regressions",
-        "Windows LocalFS handle probes",
-        "Windows LocalFS destination content verification regression",
-        "Windows LocalFS pinned Move lifecycle regression",
-        "Windows LocalFS stable-ID rename regression",
-    )
-    move_probe = "conditional_remote_move_to_localfs_destination_verifies_content"
-    mutation_probe = f"{move_probe}_after_same_id_in_place_mutation"
-    move_source = (
-        root / "crates/transfer/src/executor/tests/move_safety.rs"
-    ).read_text(encoding="utf-8")
-    windows_move_source = (
-        root / "crates/transfer/src/executor/tests/move_safety/windows.rs"
-    ).read_text(encoding="utf-8")
-    if (
-        not re.search(r"(?m)^    runs-on: windows-latest$", job)
-        or job.count(move_probe) != 1
-        or move_source.count(f"async fn {move_probe}()") != 1
-        or len(re.findall(rf"async fn {re.escape(mutation_probe)}\s*\(\s*\)", windows_move_source)) != 1
-    ):
-        return False
-    steps = iter(ci_step_blocks(job))
-    for name in names:
-        step = next((s for s in steps if s.startswith(f"      - name: {name}\n")), "")
-        _, _, body = step.partition("\n        shell: bash\n        run: |\n")
-        capture = re.search(r"(?m)^          output=\$\(cargo test .+ 2>&1\) \|\| status=\$\?$", body)
-        if not capture or not in_order(
-            body,
-            "status=0",
-            capture.group().strip(),
-            "printf '%s\\n' \"$output\"",
-            'test "$status" -eq 0',
-            "grep -Eq '^test result: ok\\. [1-9][0-9]* passed; 0 failed;' <<< \"$output\"",
-        ):
-            return False
-    return True
-
-
-def windows_sftp_agent_contract():
-    """Windows CI runs both native named-pipe tests that its exact filters name."""
-    authentication = ci_step_block("Windows SFTP named-pipe authentication", "windows-minimal")
-    bounded = ci_step_block("Windows SFTP named-pipe bounded connection", "windows-minimal")
-    source = (root / "crates/remote-transport/src/sftp/unit_tests/auth.rs").read_text(encoding="utf-8")
-    auth_test = re.search(
-        r"#\[cfg\(windows\)\]\s*#\[tokio::test\]\s*"
-        r"async fn agent_authenticates_over_loopback_with_synthetic_named_pipe_agent\(",
-        source,
-    )
-    busy_test = re.search(
-        r"#\[cfg\(windows\)\]\s*#\[tokio::test\]\s*"
-        r"async fn named_pipe_busy_connect_stays_bounded\(",
-        source,
-    )
-    return (
-        'run: "cargo test -p iris-remote-transport --lib --locked '
-        'sftp::tests::unit_tests::auth::agent_authenticates_over_loopback_with_synthetic_named_pipe_agent '
-        '-- --exact --show-output"' in authentication
-        and 'run: "cargo test -p iris-remote-transport --lib --locked '
-        'sftp::tests::unit_tests::auth::named_pipe_busy_connect_stays_bounded -- --exact --show-output"' in bounded
-        and auth_test is not None
-        and busy_test is not None
-    )
+def windows_transfer_contract():
+    """Require actual passes for native safety probes, including both Move checks."""
+    step = ci_step_block("Windows file and transfer regressions", "windows-minimal")
+    return "\n        if:" not in step and all(token in step for token in (
+        "shell: bash", "set -eo pipefail", 'cargo test -p "$package"',
+        'for filter in "$@"', 'grep -Eq "^test ${pattern}', "exit 1",
+        "check iris-backends", "localfs::adapter::", "localfs::windows_handle_tests::",
+        "stable_id_survives_rename_and_distinguishes_files",
+        "check iris-transfer", "localfs_pinned_move_", "retained_proposal_",
+        "::move_safety::conditional_remote_move_to_localfs_destination_verifies_content ",
+        "::windows::conditional_remote_move_to_localfs_destination_verifies_content_after_same_id_in_place_mutation",
+        "check iris-remote-transport",
+        "::agent_authenticates_over_loopback_with_synthetic_named_pipe_agent",
+        "::named_pipe_busy_connect_stays_bounded",
+    ))
 
 
 def source_safety_scan_contract(workflow=ci):
@@ -1436,8 +1385,7 @@ permissions:
         windows_vcpkg_version_contract(),
     "Windows vcpkg retries are opt-in and limited to download timeouts":
         windows_vcpkg_timeout_contract(),
-    "Windows LocalFS safety probes require passing tests": windows_localfs_move_probes_contract(),
-    "Windows SFTP named-pipe tests execute in windows-minimal": windows_sftp_agent_contract(),
+    "Windows LocalFS and named-pipe probes require passing tests": windows_transfer_contract(),
     "Pinned actionlint findings are baseline-compared without ignored rules": pinned_actionlint_contract(),
     "Product-CI macOS evidence comes from the exact production stage before its audit": (
         in_order(macos_product_step, "./scripts/package-macos-app.sh",

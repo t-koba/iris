@@ -750,55 +750,51 @@ jobs:
       - name: Minimal release build
         run: cargo build --release -p iris-ui-shell --no-default-features --features minimal --locked
 
-      - name: Windows timestamps and Trash path preflight
+      - name: Windows file and transfer regressions
         shell: bash
         run: |
-          cargo test -p iris-platform-integration --lib --locked -- file_times::tests:: trash::exact_items::tests:: | tee "$RUNNER_TEMP/platform-tests.txt"
-          grep -E 'test file_times::tests::.* ok' "$RUNNER_TEMP/platform-tests.txt"
-          grep -E 'test trash::exact_items::tests::.* ok' "$RUNNER_TEMP/platform-tests.txt"
-
-      - name: Windows local filesystem mutation regressions
-        run: "cargo test -p iris-backends --lib common::tests:: --locked"
-
-      - name: Windows LocalFS adapter lifecycle regressions
-        shell: bash
-        run: |
-          status=0
-          output=$(cargo test -p iris-backends --lib --locked -- localfs::adapter:: localfs::staged_write:: --show-output 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 0
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
-          grep 'windows_listing_includes_hidden_metadata_and_defers_junction_targets .* ok' <<< "$output"
-
-      - name: Windows LocalFS handle probes
-        shell: bash
-        run: |
-          status=0
-          output=$(cargo test -p iris-backends --lib --locked localfs::windows_handle_tests:: -- --show-output 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 0
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
-
-      - name: Windows LocalFS destination content verification regression
-        shell: bash
-        run: |
-          status=0
-          output=$(cargo test -p iris-transfer --lib --locked conditional_remote_move_to_localfs_destination_verifies_content -- --show-output 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 0
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
-
-      - name: Windows LocalFS pinned Move lifecycle regression
-        shell: bash
-        run: |
-          status=0
-          output=$(cargo test -p iris-transfer --lib --locked localfs_pinned_move_ -- --show-output 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 0
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
-
-      - name: Windows retained Move proposal regressions
-        run: "cargo test -p iris-transfer --lib --locked retained_proposal_ -- --show-output"
+          set -eo pipefail
+          # Run each crate once. Require a passing result for every filter,
+          # not just a successful cargo exit (which allows zero matches).
+          check() {
+            local package=$1 filter pattern
+            shift
+            local features=()
+            if [[ $package == iris-ui-shell ]]; then
+              features=(--no-default-features --features minimal)
+            fi
+            cargo test -p "$package" --lib --locked "${features[@]}" -- --show-output "$@" | tee "$RUNNER_TEMP/results.txt"
+            for filter in "$@"; do
+              case $filter in
+                *::|*_) pattern=".*${filter}.*" ;;
+                *) pattern=$filter ;;
+              esac
+              grep -Eq "^test ${pattern} \.\.\. ok" "$RUNNER_TEMP/results.txt" || {
+                echo "Missing passing Windows test: $filter" >&2
+                exit 1
+              }
+            done
+          }
+          check iris-platform-integration file_times::tests:: trash::exact_items::tests::
+          check iris-path-service normalize::normalize_tests::normalize_local_path_uses_the_native_separator
+          check iris-backends common::tests:: localfs::adapter:: localfs::staged_write:: localfs::windows_handle_tests:: \
+            localfs::adapter::tests::listing_paths::windows_listing_includes_hidden_metadata_and_defers_junction_targets \
+            localfs::stable_id::tests::stable_id_survives_rename_and_distinguishes_files
+          check iris-transfer localfs_pinned_move_ retained_proposal_ \
+            executor::tests::move_safety::conditional_remote_move_to_localfs_destination_verifies_content \
+            executor::tests::move_safety::windows::conditional_remote_move_to_localfs_destination_verifies_content_after_same_id_in_place_mutation
+          check iris-remote-transport \
+            sftp::tests::unit_tests::auth::agent_authenticates_over_loopback_with_synthetic_named_pipe_agent \
+            tests::windows_offers_the_openssh_agent_authentication_method \
+            sftp::tests::read_client::agent_options_validate_on_windows_without_connecting \
+            sftp::tests::unit_tests::auth::named_pipe_busy_connect_stays_bounded \
+            sftp::tests::read_client::mapped_download_matches_the_mounted_file_before_reading
+          check iris-ui-shell update::jobs::tests:: runtime::cloud_files::tests:: \
+            update::tests::transfers::restarted_transfers_only_undo_fresh_installs \
+            runtime::jobs_bridge::tests::move_inspection_pages_recorded_names_without_files \
+            update::undo_ops::tests::trash_redo_passes_fresh_receipts_to_next_undo \
+            runtime::directory::tests::local_breadcrumbs_start_at_the_drive \
+            runtime::directory::tests::local_breadcrumbs_merges_root_into_the_drive_crumb
 
       - name: Windows retained upload to a mapped SMB drive
         shell: pwsh
@@ -812,75 +808,11 @@ jobs:
               New-SmbMapping -LocalPath 'Q:' -RemotePath "\\localhost\$name" -Persistent $false -ErrorAction Stop | Out-Null
               try {
                 $env:IRIS_TEST_SHARE_DRIVE = 'Q:\'
-                cargo test -p iris-transfer --lib --locked retained_proposal_success_restores_after_restart -- --show-output
-                if ($LASTEXITCODE) { throw 'Mapped upload and restore failed' }
+                cargo test -p iris-transfer --lib --locked retained_proposal_success_restores_after_restart -- --show-output | Tee-Object -Variable results
+                if ($LASTEXITCODE -or !($results -match '^test .*::retained_proposal_success_restores_after_restart \.\.\. ok')) { throw 'Mapped upload and restore failed' }
               } finally { Remove-SmbMapping -LocalPath 'Q:' -Force }
             } finally { Remove-SmbShare -Name $name -Force }
           } finally { Remove-Item $dir.FullName -Recurse -Force }
-
-      - name: Windows retained Jobs regressions
-        shell: bash
-        run: |
-          status=0
-          output=$(cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked update::jobs::tests:: -- --show-output 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 0
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
-
-      - name: Windows LocalFS stable-ID rename regression
-        shell: bash
-        run: |
-          status=0
-          output=$(cargo test -p iris-backends --lib --locked localfs::stable_id::tests::stable_id_survives_rename_and_distinguishes_files -- --exact --show-output 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 0
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
-
-      - name: Windows SFTP named-pipe authentication
-        run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::unit_tests::auth::agent_authenticates_over_loopback_with_synthetic_named_pipe_agent -- --exact --show-output"
-
-      - name: Windows SFTP agent option regressions
-        shell: bash
-        run: |
-          status=0
-          output=$(cargo test -p iris-remote-transport --lib --locked tests::windows_offers_the_openssh_agent_authentication_method -- --exact --show-output 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 0
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
-          status=0
-          output=$(cargo test -p iris-remote-transport --lib --locked sftp::tests::read_client::agent_options_validate_on_windows_without_connecting -- --exact --show-output 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 0
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<< "$output"
-
-      - name: Windows SFTP named-pipe bounded connection
-        run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::unit_tests::auth::named_pipe_busy_connect_stays_bounded -- --exact --show-output"
-
-      - name: Windows SFTP mapped download consistency
-        run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::read_client::mapped_download_matches_the_mounted_file_before_reading -- --exact --show-output"
-
-      - name: Windows Cloud Files transfer and thumbnail regressions
-        run: |
-          cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked runtime::cloud_files::tests -- --show-output
-
-      - name: Windows local path normalization regression
-        shell: bash
-        run: |
-          cargo test -p iris-path-service --lib --locked normalize::normalize_tests::normalize_local_path_uses_the_native_separator -- --exact | tee "$RUNNER_TEMP/path-tests.txt"
-          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/path-tests.txt"
-
-      - name: Windows Move, Trash redo and drive breadcrumb regressions
-        shell: bash
-        run: |
-          tests=(
-            update::tests::transfers::restarted_transfers_only_undo_fresh_installs
-            runtime::jobs_bridge::tests::move_inspection_pages_recorded_names_without_files
-            update::undo_ops::tests::trash_redo_passes_fresh_receipts_to_next_undo
-            runtime::directory::tests::local_breadcrumbs_start_at_the_drive
-            runtime::directory::tests::local_breadcrumbs_merges_root_into_the_drive_crumb
-          )
-          cargo test -p iris-ui-shell --lib --no-default-features --features minimal --locked -- --exact "${tests[@]}" | tee "$RUNNER_TEMP/ui-tests.txt"
-          grep -F "${#tests[@]} passed; 0 failed" "$RUNNER_TEMP/ui-tests.txt"
 
       - name: UI shell integration smoke
         run: cargo test -p iris-ui-shell --test integration_smoke --no-default-features --features minimal --locked
