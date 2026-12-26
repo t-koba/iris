@@ -41,29 +41,58 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
     match message {
         Message::DragStart { pane, index } => {
             let origin = state.mouse_position.unwrap_or(iced::Point::ORIGIN);
-            let sources: Vec<_> = {
-                let pane_state = state.pane(pane);
-                if pane_state.selected_indices.contains(&index) {
-                    pane_state
-                        .selected_indices
-                        .iter()
-                        .filter_map(|&i| pane_state.entry(i).cloned())
-                        .collect()
-                } else {
-                    pane_state.entry(index).cloned().into_iter().collect()
-                }
+            let pane_state = state.pane(pane);
+            let Some(entry) = pane_state.entry(index) else {
+                return Task::none();
             };
-            state.dnd_state = if sources.is_empty() {
-                DndState::Idle
+            let sources = if pane_state.selected_indices.contains(&index) {
+                pane_state
+                    .selected_indices
+                    .iter()
+                    .filter_map(|&i| pane_state.entry(i).cloned())
+                    .collect()
             } else {
-                DndState::Pressed {
-                    sources,
-                    origin,
-                    target: None,
-                }
+                vec![entry.clone()]
+            };
+            state.dnd_state = DndState::Pressed {
+                sources,
+                pressed: (pane, entry.object_ref.key.clone()),
+                origin,
+                target: None,
             };
         }
-        Message::DragHover(target) => state.dnd_state.set_target(Some(target)),
+        Message::EntryReleased { pane, index } => {
+            // A release over the drop target must not click it as well.
+            let DndState::Pressed {
+                pressed: (start, key),
+                ..
+            } = &state.dnd_state
+            else {
+                return Task::none();
+            };
+            let Some(entry) = state.pane(pane).entry(index) else {
+                return Task::none();
+            };
+            if *start != pane || &entry.object_ref.key != key || entry.is_inaccessible {
+                return Task::none();
+            }
+            let action = if entry.is_dir && pane != 0 {
+                PaneMessage::NavigateTo(index)
+            } else {
+                PaneMessage::SelectItem(index)
+            };
+            state.dnd_state = DndState::Idle;
+            return pane::handle_pane_message(state, pane, action);
+        }
+        Message::DragHover(target) => {
+            // The containing pane emits movement after its folder's enter.
+            if !matches!(
+                (&target, state.dnd_state.target()),
+                (DndTarget::PaneDirectory { pane }, Some(DndTarget::Entry { pane: child, .. })) if pane == child
+            ) {
+                state.dnd_state.set_target(Some(target));
+            }
+        }
         Message::DragLeave(target) => {
             // A late leave must not clear the next folder's hover.
             if state.dnd_state.target() == Some(&target) {
@@ -522,6 +551,7 @@ fn handle_mouse_moved(state: &mut AppState, message: Message) -> Task<Message> {
         sources,
         origin,
         target,
+        ..
     } = &mut state.dnd_state
     {
         let dx = position.x - origin.x;

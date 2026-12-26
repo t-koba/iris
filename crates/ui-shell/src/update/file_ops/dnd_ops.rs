@@ -274,10 +274,21 @@ fn drop_acts_on_the_pressed_files_after_the_listing_reorders() {
     let beta_entry = listed_entry(&beta, false);
 
     let mut state = AppState::default();
-    state.pane_mut(0).entries = vec![alpha_entry, beta_entry];
-    state.pane_mut(0).current_path = dest.to_string_lossy().into_owned();
+    let folder = listed_entry(&dest, true);
+    let target = DndTarget::Entry {
+        pane: 0,
+        key: folder.object_ref.key.clone(),
+    };
+    state.pane_mut(0).entries = vec![alpha_entry, beta_entry, folder];
+    state.pane_mut(0).current_path = temp.path().to_string_lossy().into_owned();
     use crate::update::interactions::handle;
-    let _ = handle(&mut state, Message::DragStart { pane: 0, index: 0 });
+    let press = Message::DragStart { pane: 0, index: 0 };
+    let release = Message::EntryReleased { pane: 0, index: 0 };
+    let _ = handle(&mut state, press.clone());
+    let _ = handle(&mut state, release.clone());
+    assert!(state.pane(0).selected_indices.contains(&0));
+    let _ = handle(&mut state, press);
+    let _ = handle(&mut state, Message::DragHover(target));
     let _ = handle(
         &mut state,
         Message::DragHover(DndTarget::PaneDirectory { pane: 0 }),
@@ -289,6 +300,7 @@ fn drop_acts_on_the_pressed_files_after_the_listing_reorders() {
         &mut state,
         Message::DragLeave(DndTarget::PaneDirectory { pane: 1 }),
     );
+    let _ = handle(&mut state, release);
     let _ = handle(&mut state, Message::ResizeEnd);
     assert!(matches!(state.dnd_state, DndState::Idle));
     let pending = state.pending_operation.expect("drop queues a transfer");
@@ -300,30 +312,5 @@ fn drop_acts_on_the_pressed_files_after_the_listing_reorders() {
     assert_eq!(
         Path::new(&pending.items[0].destination_path),
         dest.join("alpha.txt")
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn folder_drop_target_follows_identity_after_the_listing_reorders() {
-    let temp = tempfile::tempdir().unwrap();
-    let first_dir = temp.path().join("first");
-    let second_dir = temp.path().join("second");
-    std::fs::create_dir(&first_dir).unwrap();
-    std::fs::create_dir(&second_dir).unwrap();
-    let first = listed_entry(&first_dir, true);
-    let second = listed_entry(&second_dir, true);
-
-    let mut state = AppState::default();
-    state.pane_mut(0).entries = vec![first.clone(), second];
-    let target = DndTarget::Entry {
-        pane: 0,
-        key: first.object_ref.key.clone(),
-    };
-    state.pane_mut(0).entries.reverse();
-
-    assert_eq!(
-        dnd_target_directory(&state, &target).unwrap(),
-        Some(first_dir)
     );
 }

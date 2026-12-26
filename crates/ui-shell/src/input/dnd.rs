@@ -23,6 +23,7 @@ pub enum DndState {
         /// Entries captured when the press began. A refresh during the drag
         /// must not change which files a drop acts on.
         sources: Vec<ListEntry>,
+        pressed: (usize, ObjectKey),
         origin: Point,
         target: Option<DndTarget>,
     },

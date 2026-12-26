@@ -25,6 +25,9 @@ pub fn subscription(state: &AppState) -> Subscription<Message> {
             iced::event::Event::Mouse(iced::mouse::Event::ButtonReleased(
                 iced::mouse::Button::Left,
             )) => Some(Message::ResizeEnd),
+            iced::event::Event::Touch(
+                iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. },
+            ) => Some(Message::DragEnd),
             iced::event::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
                 Some(Message::MouseMoved(position))
             }

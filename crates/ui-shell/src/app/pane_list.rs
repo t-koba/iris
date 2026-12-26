@@ -279,16 +279,6 @@ fn view_list_entry<'a>(context: ListEntryViewContext<'a, '_>) -> Element<'a, Mes
     } = context;
 
     let pane = state.pane(pane_idx);
-    let is_selected = pane.selected_indices.contains(&index);
-    let is_focused = pane.focused_index == Some(index);
-    let is_drop_target = entry.is_type_known
-        && entry.is_dir
-        && state.dnd_state.target()
-            == Some(&DndTarget::Entry {
-                pane: pane_idx,
-                key: entry.object_ref.key.clone(),
-            });
-
     let icon_element: Element<'_, Message> = if entry.is_inaccessible {
         theme::icon("\u{E899}")
             .size(16)
@@ -347,62 +337,10 @@ fn view_list_entry<'a>(context: ListEntryViewContext<'a, '_>) -> Element<'a, Mes
         return entry_item;
     }
 
-    let style = if is_drop_target {
-        button::success
-    } else if is_selected {
-        button::primary
-    } else if is_focused {
-        button::secondary
-    } else {
-        button::text
-    };
-
-    let press_msg = if entry.is_inaccessible {
-        None
-    } else if entry.is_dir && pane_idx == 0 {
-        Some(Message::Pane(pane_idx, PaneMessage::SelectItem(index)))
-    } else if entry.is_dir {
-        Some(Message::Pane(pane_idx, PaneMessage::NavigateTo(index)))
-    } else {
-        Some(Message::Pane(pane_idx, PaneMessage::SelectItem(index)))
-    };
-
-    let entry_btn = if let Some(message) = press_msg {
-        button(entry_row).on_press(message)
-    } else {
-        button(entry_row)
-    }
-    .width(Length::Fill)
-    .padding([theme::LIST_ROW_PADDING_V, theme::LIST_ROW_PADDING_H])
-    .style(style);
-
-    let entry_area = if entry.is_inaccessible {
-        mouse_area(entry_btn).on_press(Message::SetActivePane(pane_idx))
-    } else {
-        let area = mouse_area(entry_btn).on_press(Message::DragStart {
-            pane: pane_idx,
-            index,
-        });
-        if entry.is_dir {
-            area.on_enter(Message::DragHover(DndTarget::Entry {
-                pane: pane_idx,
-                key: entry.object_ref.key.clone(),
-            }))
-            .on_exit(Message::DragLeave(DndTarget::Entry {
-                pane: pane_idx,
-                key: entry.object_ref.key.clone(),
-            }))
-        } else {
-            area
-        }
-    };
-
-    let entry_item: Element<'_, Message> = entry_area
-        .on_right_press(Message::OpenItemContextMenu {
-            pane: pane_idx,
-            index,
-        })
-        .into();
+    let row = button(entry_row)
+        .width(Length::Fill)
+        .padding([theme::LIST_ROW_PADDING_V, theme::LIST_ROW_PADDING_H]);
+    let entry_item = entry_area(state, pane_idx, index, entry, row);
 
     if visible_position.is_multiple_of(2) {
         container(entry_item)
@@ -412,6 +350,49 @@ fn view_list_entry<'a>(context: ListEntryViewContext<'a, '_>) -> Element<'a, Mes
     } else {
         entry_item
     }
+}
+
+// MouseArea handles its child first. An enabled button would capture the
+// press before DragStart, so use it only for appearance and sizing.
+fn entry_area<'a>(
+    state: &AppState,
+    pane: usize,
+    index: EntryIndex,
+    entry: &ListEntry,
+    cell: iced::widget::Button<'a, Message>,
+) -> Element<'a, Message> {
+    let folder = (entry.is_dir && !entry.is_inaccessible).then(|| DndTarget::Entry {
+        pane,
+        key: entry.object_ref.key.clone(),
+    });
+    let style = if folder.is_some() && state.dnd_state.target() == folder.as_ref() {
+        button::success
+    } else if state.pane(pane).selected_indices.contains(&index) {
+        button::primary
+    } else if state.pane(pane).focused_index == Some(index) {
+        button::secondary
+    } else {
+        button::text
+    };
+    let status = if entry.is_inaccessible {
+        button::Status::Disabled
+    } else {
+        button::Status::Active
+    };
+    let mut area = mouse_area(cell.style(move |theme, _| style(theme, status)))
+        .on_right_press(Message::OpenItemContextMenu { pane, index });
+    if entry.is_inaccessible {
+        return area.on_press(Message::SetActivePane(pane)).into();
+    }
+    if let Some(target) = folder {
+        area = area
+            .on_enter(Message::DragHover(target.clone()))
+            .on_exit(Message::DragLeave(target));
+    }
+    area.on_press(Message::DragStart { pane, index })
+        .on_release(Message::EntryReleased { pane, index })
+        .interaction(iced::mouse::Interaction::Pointer)
+        .into()
 }
 
 fn list_column_length(column: &ListColumnSpec) -> Length {

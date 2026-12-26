@@ -504,6 +504,10 @@ pub enum Message {
         pane: usize,
         index: crate::state::EntryIndex,
     },
+    EntryReleased {
+        pane: usize,
+        index: crate::state::EntryIndex,
+    },
     DragHover(DndTarget),
     DragLeave(DndTarget),
     DragEnd,

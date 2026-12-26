@@ -303,6 +303,7 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         Message::RemoteTransport(message) => remote_transport::handle(state, message),
         Message::Tab(message) => tabs::handle(state, message),
         Message::DragStart { .. }
+        | Message::EntryReleased { .. }
         | Message::DragHover(..)
         | Message::DragLeave(..)
         | Message::DragEnd

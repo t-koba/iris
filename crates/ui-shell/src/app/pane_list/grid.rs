@@ -40,32 +40,6 @@ pub(super) fn build_grid_rows(
                 let Some(entry) = pane.entry(index) else {
                     continue;
                 };
-                let is_selected = pane.selected_indices.contains(&index);
-                let is_focused = pane.focused_index == Some(index);
-                let is_drop_target = entry.is_type_known
-                    && entry.is_dir
-                    && state.dnd_state.target()
-                        == Some(&DndTarget::Entry {
-                            pane: pane_idx,
-                            key: entry.object_ref.key.clone(),
-                        });
-
-                let style = if is_drop_target {
-                    button::success
-                } else if is_selected {
-                    button::primary
-                } else if is_focused {
-                    button::secondary
-                } else {
-                    button::text
-                };
-
-                let press_msg = if pane_idx == 0 {
-                    Message::Pane(pane_idx, PaneMessage::SelectItem(index))
-                } else {
-                    Message::Pane(pane_idx, PaneMessage::NavigateTo(index))
-                };
-
                 let display_name = if entry.name.chars().count() > 16 {
                     truncate_with_ellipsis(&entry.name, 14)
                 } else {
@@ -87,32 +61,11 @@ pub(super) fn build_grid_rows(
                 }
                 let folder_content = folder_content.align_y(iced::Alignment::Center);
 
-                let cell = mouse_area(
-                    button(folder_content)
-                        .on_press(press_msg)
-                        .width(Length::Fixed(folder_cell_est_width))
-                        .height(Length::Fixed(28.0))
-                        .padding([2, 6])
-                        .style(style),
-                )
-                .on_press(Message::DragStart {
-                    pane: pane_idx,
-                    index,
-                })
-                .on_enter(Message::DragHover(DndTarget::Entry {
-                    pane: pane_idx,
-                    key: entry.object_ref.key.clone(),
-                }))
-                .on_exit(Message::DragLeave(DndTarget::Entry {
-                    pane: pane_idx,
-                    key: entry.object_ref.key.clone(),
-                }))
-                .on_right_press(Message::OpenItemContextMenu {
-                    pane: pane_idx,
-                    index,
-                });
-
-                row_widget = row_widget.push(cell);
+                let cell = button(folder_content)
+                    .width(Length::Fixed(folder_cell_est_width))
+                    .height(Length::Fixed(28.0))
+                    .padding([2, 6]);
+                row_widget = row_widget.push(entry_area(state, pane_idx, index, entry, cell));
             }
             rows.push((
                 0x1000_0000_0000_0000 | row_index as u64,
@@ -162,17 +115,6 @@ pub(super) fn build_grid_rows(
             let Some(entry) = pane.entry(index) else {
                 continue;
             };
-            let is_selected = pane.selected_indices.contains(&index);
-            let is_focused = pane.focused_index == Some(index);
-
-            let style = if is_selected {
-                button::primary
-            } else if is_focused {
-                button::secondary
-            } else {
-                button::text
-            };
-
             let thumb_element: Element<'_, Message> = if entry.is_inaccessible {
                 container(theme::icon("\u{E899}").size(36).color(Color {
                     r: 0.55,
@@ -259,27 +201,8 @@ pub(super) fn build_grid_rows(
                     .height(Length::Fixed(theme::GRID_CELL_HEIGHT))
                     .center_x(Length::Fixed(theme::GRID_CELL_WIDTH)),
             )
-            .padding(4)
-            .style(style);
-            let file_btn = if entry.is_inaccessible {
-                file_btn
-            } else {
-                file_btn.on_press(Message::Pane(pane_idx, PaneMessage::SelectItem(index)))
-            };
-            let cell = if entry.is_inaccessible {
-                mouse_area(file_btn).on_press(Message::SetActivePane(pane_idx))
-            } else {
-                mouse_area(file_btn).on_press(Message::DragStart {
-                    pane: pane_idx,
-                    index,
-                })
-            }
-            .on_right_press(Message::OpenItemContextMenu {
-                pane: pane_idx,
-                index,
-            });
-
-            row_widget = row_widget.push(cell);
+            .padding(4);
+            row_widget = row_widget.push(entry_area(state, pane_idx, index, entry, file_btn));
         }
         rows.push((
             0x2000_0000_0000_0000 | row_index as u64,
