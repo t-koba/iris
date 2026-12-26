@@ -72,6 +72,7 @@ Environment:
   IRIS_PERF_SMB_PORT         Host SMB port (default: 1445).
   IRIS_PERF_SMB_MOUNT        Existing SMB mount path to benchmark. If unset,
                              macOS is auto-mounted; Linux prints mount guidance.
+  IRIS_PERF_SFTP_BASELINE    Compare to a trusted dev sftp_perf_transfer binary.
   IRIS_PERF_APP_COPY=1       Run the Linux application copy test instead of SFTP benchmarks.
   IRIS_PERF_SKIP_SMB=1       Run only SFTP benchmarks.
   IRIS_PERF_SKIP_SFTP=1      Run only SMB integration/benchmarks.
@@ -326,6 +327,17 @@ run_sftp_benchmarks() {
       mkdir -p "$XDG_DATA_HOME"
       cargo test --locked -p iris-ui-shell --lib mapped_ssh_container -- --ignored --nocapture | tee "$work_root/app-copy.log"
       grep -q '1 passed' "$work_root/app-copy.log"
+    )
+    return
+  fi
+  if [[ -n "${IRIS_PERF_SFTP_BASELINE:-}" ]]; then
+    (
+      cd "$repo_root"
+      cargo build --locked -p iris-remote-transport --release --example sftp_perf_transfer
+      IRIS_FIXTURE_USER=iris IRIS_FIXTURE_PASSWORD=iris \
+        python3 scripts/compare-sftp.py "$work_root" "$sftp_port" \
+          "${CARGO_TARGET_DIR:-target}/release/examples/sftp_perf_transfer" "$IRIS_PERF_SFTP_BASELINE" \
+          "$bytes" "$small_files" "$small_bytes"
     )
     return
   fi
@@ -735,7 +747,9 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [[ "${IRIS_PERF_APP_COPY:-0}" != 1 || "$skip_smb" != 1 ]]; then make_payloads; fi
+if [[ "$skip_smb" != 1 || ( "${IRIS_PERF_APP_COPY:-0}" != 1 && -z "${IRIS_PERF_SFTP_BASELINE:-}" ) ]]; then
+  make_payloads
+fi
 if [[ "$skip_sftp" != "1" ]]; then
   start_sftp
   run_sftp_benchmarks

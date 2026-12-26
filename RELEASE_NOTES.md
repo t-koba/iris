@@ -25,7 +25,7 @@ This is Iris's first public release. **Keep backups of irreplaceable data** and 
 - **Overwrites:** Allow extra space for the previous contents on local disks and NFS. On Linux and macOS, overwrites need a private staging folder. New files on Unix NFS mounts require hard links. If recovery fails, check the backup location in the error before retrying.
 - **Links:** Iris copies local symbolic links as links or refuses them rather than uploading their targets. Folder merges and overwrites do not follow local destination links.
 - **Interrupted transfers:** After restarting, reconnect the drive or account (same drive letter on Windows), then choose **Resume** in **Jobs**. Undo covers only files transferred after resuming. Wait for each Undo or Redo to finish. On Linux, undoing a file copy requires a user-owned Trash on the same filesystem.
-- **Mounted shares:** Iris can copy files in either direction over SFTP, checking the staged upload through both SSH and the mount before publication. Enable this only if the SSH folder points to the same files. If login fails, Iris copies through the mount. On Linux, moving a file to a new name on another disk verifies the staged bytes through the mount and sends the original to Trash. If Trash fails, check both locations. Canceling before the upload is handed off for installation discards the staged file.
+- **Mounted shares:** Iris sends and receives large files over SFTP with several requests in flight. It checks staged uploads through both SSH and the mount before publication. Enable this only if the SSH folder points to the same files. If login fails, Iris copies through the mount. On Linux, moving a file to a new name on another disk verifies the staged bytes through the mount and sends the original to Trash. If Trash fails, check both locations. Canceling before the upload is handed off for installation discards the staged file.
 
 ## Tested environments
 
@@ -60,7 +60,7 @@ Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読�
 - **上書き:** Linux・macOS の NFS で新規作成するにはハードリンクが必要です。 ローカルディスクと NFS では元の内容を保存する空き容量が必要です。Linux と macOS では所有者専用の一時フォルダーも必要です。復元に失敗したら、再試行前にエラーに表示されたバックアップ先を確認してください。
 - **リンク:** ローカルのシンボリックリンクはリンクとしてコピーできない場合、リンク先をアップロードせずエラーにします。フォルダーの統合や上書きでは転送先のローカルリンクをたどりません。
 - **中断した転送:** 再起動後、ドライブやアカウントに再接続し（Windows では元のドライブ文字を使用）、ジョブから再開してください。元に戻せるのは再開後に転送したファイルだけです。取り消しややり直しは完了を待ってから次の操作を行ってください。Linux でファイルのコピーを取り消すには同じファイルシステム上に本人専用のゴミ箱が必要です。
-- **マウントした共有:** SFTP で双方向にコピーし、アップロードは一時ファイルを SSH とマウントの両方で確認してから公開します。SSH 側が同じファイルを指す場合のみ有効にしてください。ログインに失敗するとマウント経由でコピーします。Linux で別のディスクの新しい名前へ移動するときはマウント経由で全内容を照合し、元ファイルをゴミ箱へ移します。ゴミ箱への移動が失敗した場合は両方の場所を確認してください。アップロードの確定処理に入る前にキャンセルすると、一時ファイルを破棄します。
+- **マウントした共有:** SFTP で大きなファイルの読み書きを並列に処理します。アップロードは一時ファイルを SSH とマウントの両方で確認してから公開します。SSH 側が同じファイルを指す場合のみ有効にしてください。ログインに失敗するとマウント経由でコピーします。Linux で別のディスクの新しい名前へ移動するときはマウント経由で全内容を照合し、元ファイルをゴミ箱へ移します。ゴミ箱への移動が失敗した場合は両方の場所を確認してください。アップロードの確定処理に入る前にキャンセルすると、一時ファイルを破棄します。
 
 ### テスト済み環境
 

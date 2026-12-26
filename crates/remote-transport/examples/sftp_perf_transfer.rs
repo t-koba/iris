@@ -1,6 +1,7 @@
 //! Round-trip fixtures through an SSH server sharing the mounted stage directory.
 use iris_remote_transport::{SftpClient, SftpConnectionOptions, SshAuthKind};
 use std::{env, path::Path, time::Instant};
+use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -12,31 +13,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Path::new(&fixture);
     let mount = Path::new(&mount);
     let output = Path::new(&output);
+    let target = mount.join(output.file_name().ok_or("invalid output")?);
     let mut files = Vec::new();
     if fixture.is_dir() {
         std::fs::create_dir(output)?;
+        std::fs::create_dir(&target)?;
         for entry in std::fs::read_dir(fixture)? {
             let entry = entry?;
             let name = entry.file_name();
-            files.push((entry.path(), mount.join(&name), output.join(name)));
+            files.push((entry.path(), target.join(&name), output.join(name)));
         }
     } else {
-        files.push((
-            fixture.to_owned(),
-            mount.join(output.file_name().ok_or("invalid output")?),
-            output.to_owned(),
-        ));
+        files.push((fixture.to_owned(), target, output.to_owned()));
     }
-    let started = Instant::now();
-    let client = SftpClient::connect(&SftpConnectionOptions {
+    let options = SftpConnectionOptions {
         host: "127.0.0.1".into(),
         port: port.parse()?,
         username: env::var("IRIS_FIXTURE_USER")?,
         auth: SshAuthKind::Password,
         identity_file: String::new(),
         password: env::var("IRIS_FIXTURE_PASSWORD")?,
-    })
-    .await?;
+    };
+    let started = Instant::now();
+    let client = SftpClient::connect(&options).await?;
     let mut bytes = 0;
     for (source, target, _) in &files {
         let length = source.metadata()?.len();
@@ -45,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut writer = tokio::fs::File::create_new(&stage).await?;
         if !client
             .try_upload_stage(
-                &remote(&stage)?,
+                &remote(mount, &stage)?,
                 &mut writer,
                 std::pin::Pin::<&mut tokio::fs::File>::new(&mut input),
                 length,
@@ -60,18 +59,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bytes += length;
     }
     report("Upload", bytes, started);
+    drop(client);
+    // Each direction includes one login, even for the directory workload.
     let started = Instant::now();
+    let client = SftpClient::connect(&options).await?;
     bytes = 0;
     for (_, target, destination) in files {
         let metadata = target.metadata()?;
-        let path = remote(&target)?;
-        let mut handle = client
+        let path = remote(mount, &target)?;
+        let handle = client
             .open_mapped_read(&path, metadata.len(), metadata.modified()?)
             .await
             .ok_or("mapped read unavailable")?;
-        let mut file = tokio::fs::File::create_new(destination).await?;
-        let copied = tokio::io::copy(&mut handle.stream, &mut file).await?;
-        file.sync_all().await?;
+        // Match the local relay's buffers instead of issuing a file write
+        // for every 8 KiB returned by tokio::io::copy.
+        let file = tokio::fs::File::create_new(destination).await?;
+        let mut input = BufReader::with_capacity(1024 * 1024, handle.stream);
+        let mut output = BufWriter::with_capacity(1024 * 1024, file);
+        let copied = tokio::io::copy_buf(&mut input, &mut output).await?;
+        output.flush().await?;
+        output.get_ref().sync_all().await?;
         if copied != metadata.len() {
             return Err("incomplete download".into());
         }
@@ -81,12 +88,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn remote(path: &Path) -> Result<String, &'static str> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
+fn remote(mount: &Path, path: &Path) -> Result<String, &'static str> {
+    let relative = path
+        .strip_prefix(mount)
+        .ok()
+        .and_then(Path::to_str)
         .ok_or("invalid fixture name")?;
-    Ok(format!("/stages/{name}"))
+    Ok(format!(
+        "/stages/{}",
+        relative.replace(std::path::MAIN_SEPARATOR, "/")
+    ))
 }
 
 fn report(direction: &str, bytes: u64, started: Instant) {

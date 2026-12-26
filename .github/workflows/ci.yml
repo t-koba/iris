@@ -577,6 +577,22 @@ jobs:
           fi
           exit "$status"
 
+      - name: Compare mapped SFTP transfer rates with dev
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
+        env:
+          IRIS_PERF_SKIP_SMB: "1"
+          IRIS_PERF_BYTES: "67108864"
+          IRIS_PERF_SMALL_FILES: "32"
+        run: |
+          baseline=c40587278795660e95db2681ce52540499a01c8c
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          git fetch --depth=1 origin "$baseline"
+          git archive "$baseline" | tar -x -C "$scratch"
+          (cd "$scratch" && cargo build --locked --release -p iris-remote-transport --example sftp_perf_transfer --target-dir target)
+          export IRIS_PERF_SFTP_BASELINE="$scratch/target/release/examples/sftp_perf_transfer"
+          bash ./scripts/perf-transfer-containers.sh
+
       - name: SFTP legacy DH and rekey compatibility
         env:
           IRIS_PERF_SKIP_SMB: "1"

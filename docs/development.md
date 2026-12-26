@@ -82,12 +82,16 @@ Docker で SFTP サーバーと Samba を立ち上げ、実際に転送します
 ./scripts/perf-transfer-containers.sh
 ```
 
-SMB のプロトコル版や署名・暗号化の有無は環境変数（`IRIS_PERF_SMB_MIN_PROTOCOL` など）で切り替えます。CI では通常の SFTP 転送に加えて、OpenSSH のテストサーバーで DH group15 と 128 KiB ごとの再鍵を強制した 1 MiB 転送も行います。この短い互換性スモークは次のコマンドで再現できます。
+SMB のプロトコル版や署名・暗号化の有無は環境変数（`IRIS_PERF_SMB_MIN_PROTOCOL` など）で切り替えます。CI では通常の SFTP 転送に加えて、OpenSSH のテストサーバーで DH group14 と 128 KiB ごとの再鍵を強制した 1 MiB 転送も行います。この短い互換性スモークは次のコマンドで再現できます。
 
 ```bash
 IRIS_PERF_SKIP_SMB=1 IRIS_PERF_SFTP_SECURITY_SMOKE=1 IRIS_PERF_BYTES=1048576 \
   IRIS_PERF_SMALL_FILES=1 IRIS_PERF_SMALL_BYTES=1024 ./scripts/perf-transfer-containers.sh
 ```
+
+Linux で `IRIS_PERF_SKIP_SMB=1 IRIS_PERF_APP_COPY=1` を設定すると、実際の転送処理で SSH 経由のコピー・移動、取り消し、競合とキャンセルを確認します。サーバーと共有するのはバインドマウントであり、NFS の属性キャッシュなどは再現しません。
+
+`IRIS_PERF_SFTP_BASELINE` に dev (`c4058727`) の信頼できる `sftp_perf_transfer` リリース実行ファイルの絶対パスを指定すると、同じコンテナで転送速度を比較します。各方向に接続時間を含め、実行順を交互に変えた 4 組の比率の中央値を表示します。これはデータ転送の測定で、移動時の追加照合やゴミ箱処理を含みません。
 
 SMB は 3.1.1（暗号化）、3.0（AES-CCM）、2.1（署名）の 3 通りです。
 
