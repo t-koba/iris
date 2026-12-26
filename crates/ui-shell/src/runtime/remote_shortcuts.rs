@@ -6,6 +6,30 @@ pub(super) struct MappedSession {
     setup: tokio::sync::OnceCell<Option<SftpClient>>,
 }
 
+// Only the connection crosses a per-file consent boundary. The next job
+// still resolves its mapping and checks the login options in mapped_client.
+#[cfg(any(windows, all(test, target_os = "linux")))]
+pub(crate) struct MoveConnection(String, Arc<MappedSession>);
+
+#[cfg(any(windows, all(test, target_os = "linux")))]
+impl AppRuntime {
+    pub(crate) fn take_move_connection(&self, job: &JobId) -> Option<MoveConnection> {
+        let mut jobs = self.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let (id, session) = jobs.get_mut(&job.0)?.mapped_sessions.drain().next()?;
+        session.setup.get()?.as_ref()?;
+        Some(MoveConnection(id, session))
+    }
+
+    pub(crate) fn resume_move_connection(&self, job: &JobId, connection: MoveConnection) {
+        let MoveConnection(id, session) = connection;
+        let mut jobs = self.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.entry(job.0)
+            .or_default()
+            .mapped_sessions
+            .insert(id, session);
+    }
+}
+
 pub(super) struct Upload {
     mapping: RemoteTransportMapping,
     client: SftpClient,
@@ -181,7 +205,16 @@ impl AppRuntime {
             }
             let sessions = &mut jobs.entry(job.0).or_default().mapped_sessions;
             match sessions.get(&mapping.id) {
-                Some(session) if session.options == options => session.clone(),
+                Some(session)
+                    if session.options == options
+                        && !session
+                            .setup
+                            .get()
+                            .and_then(Option::as_ref)
+                            .is_some_and(SftpClient::is_closed) =>
+                {
+                    session.clone()
+                }
                 _ => {
                     let session = Arc::new(MappedSession {
                         options,

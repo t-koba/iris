@@ -376,6 +376,10 @@ fn take_retained_retry_backup_for(
 fn apply_persisted_job(state: &mut AppState, job_id: &JobId) -> Task<Message> {
     if let Some(pending) = &mut state.pending_operation {
         if pending.job_id == *job_id {
+            #[cfg(windows)]
+            if let Some((_, connection)) = state.move_connection.take_if(|(id, _)| id == job_id) {
+                app_runtime().resume_move_connection(job_id, connection);
+            }
             pending.persisted = true;
             return process_pending_operation(state);
         }

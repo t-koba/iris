@@ -44,11 +44,16 @@ fn validate_sftp_path(path: &str) -> Result<(), SftpError> {
 
 struct SftpSession {
     raw: RawSftpSession,
-    _ssh: Option<SshHandle>,
+    ssh: Option<SshHandle>,
     runtime: RuntimeHandle,
 }
 
 impl SftpClient {
+    /// Negative liveness signal only: an idle connection may still fail on its next request.
+    pub fn is_closed(&self) -> bool {
+        self.0.ssh.as_ref().is_some_and(SshHandle::is_closed)
+    }
+
     /// Authenticate and open one SFTP subsystem, using the same known_hosts check as transfers.
     pub async fn connect(options: &SftpConnectionOptions) -> Result<Self, String> {
         Self::connect_with_paths(options, None, None).await
@@ -90,7 +95,7 @@ impl SftpClient {
         raw.set_timeout(KEEPALIVE_SECS);
         Ok(Self(Arc::new(SftpSession {
             raw,
-            _ssh: ssh,
+            ssh,
             runtime: RuntimeHandle::current(),
         })))
     }

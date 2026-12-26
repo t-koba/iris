@@ -264,6 +264,11 @@ pub struct AppState {
     pub jobs: Vec<JobDisplayInfo>,
 
     pub pending_operation: Option<PendingFileOperation>,
+    #[cfg(windows)]
+    pub(crate) move_connection: Option<(
+        iris_core_domain::types::transfer::JobId,
+        crate::runtime::MoveConnection,
+    )>,
     /// Unconfirmed selection tail. Only its current job can advance it.
     #[cfg(windows)]
     pub(crate) mapped_move_tail: Option<(
@@ -392,6 +397,8 @@ impl Default for AppState {
             pending_operation: None,
             #[cfg(windows)]
             mapped_move_tail: None,
+            #[cfg(windows)]
+            move_connection: None,
             #[cfg(windows)]
             retained_move_preparing: None,
             retained_retry_backup: None,

@@ -250,13 +250,9 @@ fn gc_stale_retained_move(state: &mut AppState) {
         .pending_operation
         .as_ref()
         .map(|pending| &pending.job_id);
-    if state
-        .mapped_move_tail
-        .as_ref()
-        .is_some_and(|(id, _)| ![active, preparing, pending].contains(&Some(id)))
-    {
-        state.mapped_move_tail = None;
-    }
+    let stale = |id: &_| ![active, preparing, pending].contains(&Some(id));
+    state.mapped_move_tail.take_if(|(id, _)| stale(id));
+    state.move_connection.take_if(|(id, _)| stale(id));
     crate::runtime::app_runtime().gc_retained_move_proposals(active, preparing, pending);
 }
 

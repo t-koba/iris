@@ -14,6 +14,8 @@ mod negative_cache;
 mod path_routing;
 mod remote_paths;
 mod remote_shortcuts;
+#[cfg(windows)]
+pub(crate) use remote_shortcuts::MoveConnection;
 mod retained_move;
 #[cfg(target_os = "linux")]
 pub(crate) mod shared_thumbnail_cache;

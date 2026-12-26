@@ -404,6 +404,11 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
         job.state = JobState::Completed;
         reset_job_speed(job);
     }
+    #[cfg(windows)]
+    let next = state
+        .mapped_move_tail
+        .take_if(|(id, _)| *id == pending.job_id)
+        .map(|(_, tail)| (tail, app_runtime().take_move_connection(&pending.job_id)));
     app_runtime().complete_job(&pending.job_id);
     completion_tasks.push(retire_uploads(&pending.job_id));
     let completion_body = if !undo_unavailable
@@ -424,11 +429,9 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
         vec![NotificationAction::Dismiss],
     );
     #[cfg(windows)]
-    if let Some((_, tail)) = state
-        .mapped_move_tail
-        .take_if(|(id, _)| *id == pending.job_id)
-    {
+    if let Some((tail, connection)) = next {
         completion_tasks.push(start_next_mapped_move(state, tail));
+        state.move_connection = state.retained_move_preparing.clone().zip(connection);
     }
     Task::batch(completion_tasks)
 }

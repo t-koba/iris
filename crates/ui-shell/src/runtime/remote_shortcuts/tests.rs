@@ -160,7 +160,13 @@ async fn mapped_ssh_container() {
             );
             assert!(uploaded.applied);
             assert_eq!(fs::read(&remote).unwrap(), payload);
-            let downloaded = copy(1, &remote, &download, 1).await.unwrap();
+            // Windows reviews each selected Move under its own job ID.
+            let connection = runtime.take_move_connection(&JobId(1)).unwrap();
+            let previous = Arc::downgrade(&connection.1);
+            runtime.complete_job(&JobId(1));
+            runtime.resume_move_connection(&JobId(9001), connection);
+            let downloaded = copy(9001, &remote, &download, 0).await.unwrap();
+            assert!(previous.upgrade().is_some(), "reconnected between files");
             assert!(
                 !rx.try_recv().unwrap(),
                 "mount fallback instead of SSH download"
@@ -179,7 +185,7 @@ async fn mapped_ssh_container() {
             uploaded.undoable
         })
         .await;
-    runtime.complete_job(&JobId(1));
+    runtime.complete_job(&JobId(9001));
     // Exercise both directions at the last SSH boundary. Remove the isolated
     // destination directory to model loss of the stage before publication.
     let mut job = 10;
