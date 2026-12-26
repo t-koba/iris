@@ -387,10 +387,7 @@ fn commit_staged_overwrite(
                 match install {
                     Ok(()) => return Ok(()),
                     Err(error)
-                        if error.kind() == io::ErrorKind::AlreadyExists || is_occupied(dst) =>
-                    {
-                        ()
-                    }
+                        if error.kind() == io::ErrorKind::AlreadyExists || is_occupied(dst) => {}
                     Err(error) => return Err(internal(error)),
                 }
             }
