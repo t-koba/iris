@@ -16,8 +16,6 @@ use iris_search::stream::{filter_segment_incremental, FilterEvent};
 use iris_search::walker::{walk_local, WalkOptions};
 use iris_thumb_preview::pdf_text::PdfTextLimits;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -163,6 +161,9 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                         FilterEvent::Hits(hits) => {
                             let mut items = Vec::with_capacity(hits.len());
                             for hit in hits {
+                                if cancellation_token.is_cancelled() {
+                                    return;
+                                }
                                 let annotation = recursive_content_annotation(
                                     hit.content_candidate,
                                     hit.record,
@@ -311,52 +312,50 @@ async fn enrich_recursive_records_if_needed(
     pdf_limits: PdfTextLimits,
 ) {
     let needs_pdf_content = model.content && !model.text.trim().is_empty();
-    if !collect_gps_points && !filter_needs_media_metadata(model) && !needs_pdf_content {
+    let needs_images = collect_gps_points || filter_needs_media_metadata(model);
+    if !needs_images && !needs_pdf_content {
         return;
     }
 
-    let semaphore = Arc::new(Semaphore::new(4));
+    // Drain completions as we go so even finished tasks count toward the limit.
     let mut tasks = JoinSet::new();
-    for (index, record) in records.iter_mut().enumerate() {
-        if cancellation_token.is_cancelled() {
-            return;
-        }
-        if record.local_path_is_lossy {
-            continue;
-        }
-        if record.kind != IndexedKind::Image {
-            if record.kind == IndexedKind::Pdf && needs_pdf_content {
-                // Cached signatures may predate these budgets/settings. Even an
-                // empty new scan must replace a stale negative/positive signature.
-                record.content_signature = None;
-                let Ok(permit) = semaphore.clone().acquire_owned().await else {
-                    return;
-                };
-                let path = PathBuf::from(record.path.clone());
-                tasks.spawn_blocking(move || {
-                    let _permit = permit;
-                    let signature = pdf_content_signature(&path, pdf_limits);
-                    (index, None::<MediaMetadata>, signature)
-                });
+    let mut remaining = 0..records.len();
+    loop {
+        while tasks.len() < 4 {
+            let Some(index) = remaining.next() else { break };
+            if cancellation_token.is_cancelled() {
+                return;
             }
-            continue;
+            let record = &mut records[index];
+            if record.local_path_is_lossy {
+                continue;
+            }
+            match record.kind {
+                IndexedKind::Pdf if needs_pdf_content => {
+                    // A stale signature must not survive an empty or failed rescan.
+                    record.content_signature = None;
+                    let path = PathBuf::from(&record.path);
+                    tasks.spawn_blocking(move || {
+                        (index, None, pdf_content_signature(&path, pdf_limits))
+                    });
+                }
+                IndexedKind::Image if needs_images => {
+                    let path = PathBuf::from(&record.path);
+                    tasks.spawn_blocking(move || {
+                        let metadata =
+                            iris_thumb_preview::metadata::extract_image_metadata_from_path(&path);
+                        (index, Some(metadata.media), None)
+                    });
+                }
+                _ => {}
+            }
         }
-        let Ok(permit) = semaphore.clone().acquire_owned().await else {
-            return;
+        let Some(result) = (tokio::select! {
+            _ = cancellation_token.cancelled() => return,
+            result = tasks.join_next() => result,
+        }) else {
+            break;
         };
-        let path = PathBuf::from(record.path.clone());
-        tasks.spawn_blocking(move || {
-            let _permit = permit;
-            let metadata = iris_thumb_preview::metadata::extract_image_metadata_from_path(&path);
-            (index, Some(metadata.media), None::<BloomSignature>)
-        });
-    }
-
-    while let Some(result) = tasks.join_next().await {
-        if cancellation_token.is_cancelled() {
-            tasks.abort_all();
-            return;
-        }
         let Ok((index, media, content_signature)) = result else {
             continue;
         };

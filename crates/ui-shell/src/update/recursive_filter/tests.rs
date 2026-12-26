@@ -257,18 +257,18 @@ async fn recursive_image_lossy_paths_never_read_unicode_siblings() {
         .unwrap()
         .records;
     assert_eq!(records.len(), 2);
-    let model = FilterModel {
-        gps: GpsFilter::Absent,
+    let mut model = FilterModel {
+        content: true,
+        text: "invoice".into(),
         ..FilterModel::default()
     };
-    enrich_recursive_records_if_needed(
-        &mut records,
-        &model,
-        &CancellationToken::new(),
-        false,
-        crate::config::PdfTextSearchSettings::default().limits(),
-    )
-    .await;
+    let limits = crate::config::PdfTextSearchSettings::default().limits();
+    let token = CancellationToken::new();
+    enrich_recursive_records_if_needed(&mut records, &model, &token, false, limits).await;
+    assert!(records.iter().all(|record| record.width.is_none()));
+
+    model.gps = GpsFilter::Absent;
+    enrich_recursive_records_if_needed(&mut records, &model, &token, false, limits).await;
     let lossy = records
         .iter()
         .find(|record| record.local_path_is_lossy)
