@@ -55,37 +55,41 @@ impl AppRuntime {
         Some(backend_id)
     }
 
-    pub(super) fn resolve_backend(&self, path: &Path) -> ResolvedBackend {
-        let registered_backends = self
+    fn registered_route(&self, path: &Path) -> Option<ResolvedBackend> {
+        let backend = self
             .registered_backends
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .clone();
-
-        let mut selected = registered_backends
-            .into_iter()
+            .iter()
             .filter(|backend| path.starts_with(&backend.root_path))
-            .max_by_key(|backend| backend.root_path.as_os_str().len());
+            .max_by_key(|backend| backend.root_path.as_os_str().len())
+            .cloned()?;
+        // A volume may have been ejected since selecting its root.
+        let adapter = self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&backend.backend_id)?;
+        Some(ResolvedBackend {
+            backend_id: backend.backend_id,
+            root_path: backend.root_path,
+            kind: backend.kind,
+            root_stable_id: backend.root_stable_id,
+            adapter,
+        })
+    }
 
-        if let Some(backend) = selected.take() {
-            // The backend may have been unregistered (a volume was ejected) since the list was
-            // copied; fall through to the local file system instead of failing.
-            let adapter = self
-                .registry
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(&backend.backend_id);
-            if let Some(adapter) = adapter {
-                return ResolvedBackend {
-                    backend_id: backend.backend_id,
-                    root_path: backend.root_path,
-                    kind: backend.kind,
-                    root_stable_id: backend.root_stable_id,
-                    adapter,
-                };
-            }
+    /// Classify a drive without constructing an adapter (which opens its root).
+    #[cfg(windows)]
+    pub(super) fn drive_route_id(&self, path: &Path) -> BackendId {
+        self.registered_route(path)
+            .map_or_else(|| local_backend_for_path(path).0, |route| route.backend_id)
+    }
+
+    pub(super) fn resolve_backend(&self, path: &Path) -> ResolvedBackend {
+        if let Some(route) = self.registered_route(path) {
+            return route;
         }
-
         #[cfg(windows)]
         let (backend_id, root_path) = local_backend_for_path(path);
         #[cfg(not(windows))]
@@ -337,7 +341,7 @@ impl AppRuntime {
         backend_id: &BackendId,
         root_path: &Path,
     ) -> Arc<dyn BackendAdapter> {
-        let mut registry = self
+        let registry = self
             .registry
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -345,10 +349,18 @@ impl AppRuntime {
             return adapter;
         }
 
+        drop(registry);
         let adapter = Arc::new(LocalFsAdapter::new(
             root_path.to_path_buf(),
             backend_id.clone(),
         ));
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = registry.get(backend_id) {
+            return existing;
+        }
         registry.register(backend_id.clone(), adapter.clone());
         adapter
     }

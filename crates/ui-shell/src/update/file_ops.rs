@@ -19,8 +19,6 @@ mod dnd_ops;
 mod pending_ops;
 
 pub use dnd_ops::{current_dnd_operation, perform_dnd_drop, perform_external_drop};
-#[cfg(windows)]
-pub(crate) use pending_ops::try_start_retained_move;
 pub use pending_ops::{
     apply_conflict_resolution, cancel_job_state, dismiss_job_decisions, fail_pending_job,
     process_pending_operation, resolve_failed_items, start_pending_file_operation,
@@ -30,6 +28,8 @@ pub(crate) use pending_ops::{
     max_concurrent_transfers_for_items, record_transfer_undo, replay_entry_to_restore,
     restore_replay_entry,
 };
+#[cfg(windows)]
+pub(crate) use pending_ops::{start_ordinary_transfer, try_start_retained_move};
 
 const JOB_SPEED_SMOOTHING_WINDOW: Duration = Duration::from_secs(3);
 const JOB_SPEED_MIN_SAMPLE_ELAPSED: Duration = Duration::from_millis(400);

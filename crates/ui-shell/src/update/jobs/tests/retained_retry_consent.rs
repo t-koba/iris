@@ -157,7 +157,7 @@ async fn retained_retry_consent_ready_accepts_live_failed_pending() {
 
     let _ = crate::update::update(
         &mut state,
-        Message::RetainedMoveReady(new_id.clone(), item, Ok(review), Some(old_id.clone())),
+        Message::RetainedMoveReady(new_id.clone(), item, Ok(Some(review)), Some(old_id.clone())),
     );
 
     // Guard 2 accept: the live failed operation stays installed while the fresh
@@ -212,7 +212,7 @@ async fn retained_retry_consent_ready_rejects_different_pending() {
 
     let _ = crate::update::update(
         &mut state,
-        Message::RetainedMoveReady(new_id.clone(), item, Ok(review), Some(old_id.clone())),
+        Message::RetainedMoveReady(new_id.clone(), item, Ok(Some(review)), Some(old_id.clone())),
     );
 
     // Guard 2 reject: another job owns the lifecycle, so the prompt is stale.
@@ -423,100 +423,13 @@ async fn retained_retry_consent_cancel_keeps_failed_pending_and_releases_proposa
     );
 }
 
-/// Serializes the parallel retained try-start guard tests sharing the `subst`
-/// fixture: the guard is acquired before the free-letter probe and held in the
-/// drive struct until unmap on drop, so two tests can never pick (or unmap)
-/// the same letter concurrently.
-#[cfg(all(windows, test))]
-static SUBST_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// A second drive faked with `subst` for the cross-drive retained entry guard:
-/// backend identity is derived per drive letter, so one drive letter can never
-/// satisfy the distinct-backend gate. The mapping is removed on drop.
-#[cfg(all(windows, test))]
-struct RetainedRetryConsentSubstDrive {
-    letter: char,
-    _guard: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(all(windows, test))]
-impl RetainedRetryConsentSubstDrive {
-    fn map(target: &std::path::Path) -> Self {
-        let guard = SUBST_FIXTURE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // First free data letter, upper block first to avoid low-letter churn;
-        // every `D..=Z` letter is probed via existence (`C` is skipped as the
-        // system drive and never appears in the candidate list).
-        for letter in [
-            'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L',
-            'M', 'N', 'O', 'P', 'Q', 'R',
-        ] {
-            if std::path::Path::new(&format!("{letter}:\\")).exists() {
-                continue;
-            }
-            // Invoke subst.exe directly: wrapping in manually quoted
-            // `cmd /C` arguments mangles the target path.
-            let status = std::process::Command::new("subst")
-                .arg(format!("{letter}:"))
-                .arg(target)
-                .status()
-                .expect("run subst for retained-retry try-start");
-            assert!(
-                status.success(),
-                "subst must map drive {letter}: for retained-retry try-start"
-            );
-            assert!(
-                std::path::Path::new(&format!("{letter}:\\")).exists(),
-                "the subst drive {letter}: is visible for retained-retry try-start"
-            );
-            return Self {
-                letter,
-                _guard: guard,
-            };
-        }
-        panic!("no free drive letter for retained-retry try-start");
-    }
-}
-
-#[cfg(all(windows, test))]
-impl Drop for RetainedRetryConsentSubstDrive {
-    fn drop(&mut self) {
-        let spec = format!("{}:", self.letter);
-        let _ = std::process::Command::new("subst")
-            .args([spec.as_str(), "/D"])
-            .status();
-    }
-}
-
-/// Eligible cross-drive retained item shared by the try-start guard tests: an
-/// existing regular source file with an absent destination on a subst-mapped
-/// second drive, so `retained_move_applies` accepts it and only the guard under
-/// test can reject the start.
-#[cfg(all(windows, test))]
-fn eligible_retained_fixture() -> (
-    tempfile::TempDir,
-    RetainedRetryConsentSubstDrive,
-    crate::state::PendingFileItem,
-) {
+/// Routing needs distinct drive identities but must not access either drive.
+#[cfg(windows)]
+fn retained_candidate() -> crate::state::PendingFileItem {
     use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
-
-    let dir = tempfile::tempdir().expect("create retained-retry try-start tempdir");
-    let source_path = dir.path().join("source.bin");
-    std::fs::write(&source_path, b"retained retry try-start")
-        .expect("write retained-retry try-start source");
-    let drive = RetainedRetryConsentSubstDrive::map(dir.path());
-    let destination = format!("{}:\\moved.bin", drive.letter);
-    // Backend identity mirrors `local_backend_for_path`: one id per drive letter.
-    let src_drive = match source_path.components().next() {
-        Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
-            std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) => {
-                char::from(letter)
-            }
-            _ => panic!("retained-retry try-start source has no drive letter"),
-        },
-        _ => panic!("retained-retry try-start source has no drive prefix"),
-    };
+    let source_path = std::path::Path::new(r"C:\source.bin");
+    let destination = String::from(r"D:\moved.bin");
+    let src_drive = 'C';
     let source = ObjectRef {
         context: None,
         local_path_is_lossy: false,
@@ -527,14 +440,47 @@ fn eligible_retained_fixture() -> (
         parent_stable_id: None,
         display_path: source_path.to_string_lossy().into_owned(),
     };
-    let item = crate::state::PendingFileItem::new(source, destination);
-    (dir, drive, item)
+    crate::state::PendingFileItem::new(source, destination)
+}
+
+#[cfg(windows)]
+#[test]
+fn ordinary_move_fallback_preserves_batch_owner_but_never_replaces_a_retained_retry() {
+    use crate::messages::Message;
+    let mut state = AppState::default();
+    let id = JobId(9_801_609);
+    state.retained_move_preparing = Some(id.clone());
+    state.mapped_move_tail = Some((id.clone(), vec![retained_candidate()].into_iter()));
+    let _ = crate::update::update(
+        &mut state,
+        Message::RetainedMoveReady(id.clone(), retained_candidate(), Ok(None), None),
+    );
+    let pending = state.pending_operation.as_ref().unwrap();
+    assert_eq!(pending.job_id, id);
+    assert!(!pending.retained_move);
+    assert!(state.mapped_move_tail.is_some());
+
+    let mut state = AppState::default();
+    let retry = JobId(9_801_610);
+    state.retained_move_preparing = Some(retry.clone());
+    state.pending_operation = Some(retained_retry_consent_failed_pending(
+        &id,
+        retained_candidate(),
+    ));
+    let _ = crate::update::update(
+        &mut state,
+        Message::RetainedMoveReady(retry, retained_candidate(), Ok(None), Some(id.clone())),
+    );
+    let pending = state.pending_operation.as_ref().unwrap();
+    assert_eq!(pending.job_id, id);
+    assert!(pending.retained_move);
+    assert!(state.active_dialog.is_none());
 }
 
 #[cfg(windows)]
 #[test]
 fn finishing_one_mapped_move_requires_new_consent_for_the_next() {
-    let (_dir, _drive, item) = eligible_retained_fixture();
+    let item = retained_candidate();
     let id = JobId(9_801_605);
     let mut state = AppState::default();
     let mut pending = retained_retry_consent_failed_pending(&id, item.clone());
@@ -552,7 +498,7 @@ fn finishing_one_mapped_move_requires_new_consent_for_the_next() {
 fn retained_retry_consent_try_start_accepts_pending_equal_to_supersedes() {
     use crate::state::PendingUndoAction;
 
-    let (_dir, _drive, item) = eligible_retained_fixture();
+    let item = retained_candidate();
     let old_id = JobId(9_801_601);
     let mut state = AppState::default();
     state.pending_operation = Some(retained_retry_consent_failed_pending(&old_id, item.clone()));
@@ -591,7 +537,7 @@ fn retained_retry_consent_try_start_accepts_pending_equal_to_supersedes() {
 fn retained_retry_consent_try_start_rejects_different_pending() {
     use crate::state::PendingUndoAction;
 
-    let (_dir, _drive, item) = eligible_retained_fixture();
+    let item = retained_candidate();
     let old_id = JobId(9_801_701);
     let other_id = JobId(9_801_702);
     let mut state = AppState::default();

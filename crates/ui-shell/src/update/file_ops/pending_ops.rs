@@ -36,10 +36,7 @@ pub fn start_pending_file_operation_with_undo_action(
         && matches!(undo_action, Some(PendingUndoAction::RecordTransfer))
         && items.iter().all(|item| {
             let runtime = app_runtime();
-            let dest = runtime.backend_id_for_path(Path::new(&item.destination_path));
-            item.source.key.backend_id != dest
-                && item.source.key.backend_id.0.starts_with("local")
-                && dest.0.starts_with("local")
+            runtime.retained_move_candidate(&item.source, &item.destination_path)
                 && (runtime.has_mapped_parent(Path::new(&item.source.display_path))
                     != runtime.has_mapped_parent(Path::new(&item.destination_path)))
         })
@@ -70,6 +67,16 @@ pub fn start_pending_file_operation_with_undo_action(
             }
         };
     };
+    start_ordinary_transfer(state, job_id, items, is_move, undo_action)
+}
+
+pub(crate) fn start_ordinary_transfer(
+    state: &mut AppState,
+    job_id: JobId,
+    items: Vec<PendingFileItem>,
+    is_move: bool,
+    undo_action: Option<PendingUndoAction>,
+) -> Task<Message> {
     let description = if is_move {
         tr_with(
             "file-operation-move-items",
@@ -680,7 +687,7 @@ pub(crate) fn try_start_retained_move(
     supersedes: Option<JobId>,
 ) -> Option<Task<Message>> {
     // Resume, replay and ordinary Undo never use a fresh RecordTransfer Move.
-    if !matches!(undo_action, Some(PendingUndoAction::RecordTransfer)) {
+    if !is_move || !matches!(undo_action, Some(PendingUndoAction::RecordTransfer)) {
         return None;
     }
     if items.len() != 1 {
@@ -700,20 +707,15 @@ pub(crate) fn try_start_retained_move(
     if iris_backends::localfs::move_pin::local_move_pin(&item.source).is_some() {
         return None;
     }
-    if !app_runtime().retained_move_applies(&item.source, &item.destination_path, is_move) {
+    if !app_runtime().retained_move_candidate(&item.source, &item.destination_path) {
         return None;
     }
     let job_id = next_job_id(state)?;
     state.retained_move_preparing = Some(job_id.clone());
     Some(Task::perform(
-        crate::runtime::prepare_retained_proposal(job_id.clone(), item.clone()),
+        crate::runtime::prepare_retained_proposal(job_id, item),
         move |(job_id, item, result)| {
-            Message::RetainedMoveReady(
-                job_id,
-                item,
-                result.map(|review| (review.source, review.destination, review.recovery)),
-                supersedes.clone(),
-            )
+            Message::RetainedMoveReady(job_id, item, result, supersedes.clone())
         },
     ))
 }

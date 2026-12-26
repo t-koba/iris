@@ -562,7 +562,7 @@ pub enum Message {
     RetainedMoveReady(
         JobId,
         PendingFileItem,
-        Result<(String, String, String), String>,
+        Result<Option<crate::runtime::RetainedMoveReview>, String>,
         Option<JobId>,
     ),
     #[cfg(windows)]

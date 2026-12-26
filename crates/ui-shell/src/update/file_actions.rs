@@ -745,7 +745,7 @@ fn handle_retained_move_ready(
     state: &mut AppState,
     job_id: iris_core_domain::types::transfer::JobId,
     item: crate::state::PendingFileItem,
-    result: Result<(String, String, String), String>,
+    result: Result<Option<crate::runtime::RetainedMoveReview>, String>,
     supersedes: Option<iris_core_domain::types::transfer::JobId>,
 ) -> iced::Task<crate::messages::Message> {
     use crate::state::DialogState;
@@ -758,26 +758,25 @@ fn handle_retained_move_ready(
         return iced::Task::none();
     }
     state.retained_move_preparing = None;
+    if state.file_operation_busy(supersedes.as_ref()) || state.active_dialog.is_some() {
+        app_runtime().remove_retained_move_proposal(&job_id);
+        state.add_notification(
+            NotificationSeverity::Error,
+            tr("retained-move-unavailable-title"),
+            tr("retained-move-superseded-body"),
+            vec![NotificationAction::Dismiss],
+        );
+        return iced::Task::none();
+    }
     match result {
-        Ok((source, destination, recovery)) => {
-            // The live failed operation stays installed while the fresh prompt
-            // resolves; only a different job's pending (or any open dialog)
-            // makes this proposal stale.
-            let own_pending = match (&state.pending_operation, &supersedes) {
-                (None, _) => true,
-                (Some(pending), Some(superseded)) => pending.job_id == *superseded,
-                (Some(_), None) => false,
-            };
-            if !own_pending || state.active_dialog.is_some() {
-                app_runtime().remove_retained_move_proposal(&job_id);
-                state.add_notification(
-                    NotificationSeverity::Error,
-                    tr("retained-move-unavailable-title"),
-                    tr("retained-move-superseded-body"),
-                    vec![NotificationAction::Dismiss],
-                );
-                return iced::Task::none();
-            }
+        Ok(None) if supersedes.is_none() => file_ops::start_ordinary_transfer(
+            state,
+            job_id,
+            vec![item],
+            true,
+            Some(crate::state::PendingUndoAction::RecordTransfer),
+        ),
+        Ok(Some((source, destination, recovery))) => {
             state.active_dialog = Some(DialogState::RetainedMoveConfirm {
                 job_id,
                 source,
@@ -788,7 +787,10 @@ fn handle_retained_move_ready(
             });
             iced::Task::none()
         }
-        Err(error) => {
+        unavailable => {
+            let error = unavailable
+                .err()
+                .unwrap_or_else(|| tr("retained-move-expired"));
             // Reservation or pinning failed closed. A retained Move must never
             // silently degrade to ordinary copy-delete, so fail without writes.
             app_runtime().remove_retained_move_proposal(&job_id);
