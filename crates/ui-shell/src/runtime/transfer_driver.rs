@@ -683,7 +683,7 @@ impl AppRuntime {
                         let cancel = control.cancel_token();
                         let mapped = tokio::select! {
                             _ = cancel.cancelled() => None,
-                            mapped = self.mapped_copy(context.job_id, &cancel, &src_resolved, src, &dst_resolved, dst) => mapped,
+                            mapped = self.mapped_copy(context.job_id, &cancel, (&src_resolved, src), &dst_resolved, dst) => mapped,
                         };
                         proposal
                             .confirm(mapped.and_then(|copy| copy.download), control, progress_tx)
@@ -862,14 +862,15 @@ impl AppRuntime {
         } else {
             None
         };
-        // Only the verified filesystem move compares the entire staged payload
-        // against the held source before publication. Other moves never substitute it.
+        // Only verified filesystem moves can bind an SSH stream to the held source.
         let mapped = if filesystem_relay && (!is_move || verified_move) {
             let cancel = control.cancel_token();
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err("transfer canceled".into()),
-                handle = self.mapped_copy(context.job_id, &cancel, &src_resolved, src, &dst_resolved, dst) => handle,
+                handle = self.mapped_copy(context.job_id, &cancel, (&src_resolved, src),
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    verification.as_ref(), &dst_resolved, dst) => handle,
             }
         } else {
             None

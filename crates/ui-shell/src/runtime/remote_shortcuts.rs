@@ -56,8 +56,10 @@ impl AppRuntime {
         &self,
         job: &JobId,
         cancel: &CancellationToken,
-        source: &ResolvedBackend,
-        src: &ObjectRef,
+        (source, src): (&ResolvedBackend, &ObjectRef),
+        #[cfg(any(target_os = "linux", target_os = "macos"))] verification: Option<
+            &Arc<iris_backends::localfs::verified_move::VerifiedMove>,
+        >,
         destination: &ResolvedBackend,
         dst: &Path,
     ) -> Option<MappedCopy> {
@@ -86,9 +88,30 @@ impl AppRuntime {
             )
         } else {
             let remote = mapping.remote_path_for(path)?;
-            let handle = client
-                .open_mapped_read(&remote, meta.len(), modified)
-                .await?;
+            let bound = None;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let bound = if let Some(guard) = verification {
+                guard
+                    .mapped_read(|name| async {
+                        let alias = mapping.remote_path_for(&path.with_file_name(name))?;
+                        client.open_mapped_read(&alias, meta.len(), modified).await
+                    })
+                    .await
+            } else {
+                bound
+            };
+            #[cfg(all(test, target_os = "linux"))]
+            if verification.is_some() && tests::SSH_READY.try_with(|_| ()).is_ok() {
+                assert!(bound.is_some(), "unbound SSH Move download");
+            }
+            let handle = match bound {
+                Some(handle) => handle,
+                None => {
+                    client
+                        .open_mapped_read(&remote, meta.len(), modified)
+                        .await?
+                }
+            };
             #[cfg(all(test, target_os = "linux"))]
             let handle = tests::observe_download_eof(handle);
             (Some(handle), None)

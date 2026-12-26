@@ -6,19 +6,46 @@ use super::staged_write::WriteDestination;
 use iris_core_domain::types::object::{ObjectRef, StableId};
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_platform_integration::trash::TrashSource;
+use ring::digest::{Context, Digest, SHA256};
 use std::fs::Metadata;
+use std::future::Future;
 use std::io::{self, Read, Seek};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tokio_util::sync::CancellationToken;
 
 pub struct VerifiedMove {
     source: TrashSource,
+    downloaded: Arc<OnceLock<Digest>>,
     cancel: CancellationToken,
     // Keep the cleanup owner, not a second open file: NFS can leave a
     // .nfs entry if the private name is unlinked before the last close.
     verified: OnceLock<(WriteDestination, Metadata)>,
+}
+
+struct BoundReader {
+    stream: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
+    hash: Context,
+    downloaded: Arc<OnceLock<Digest>>,
+}
+
+impl tokio::io::AsyncRead for BoundReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let start = buf.filled().len();
+        std::task::ready!(this.stream.as_mut().poll_read(cx, buf))?;
+        if buf.filled().len() == start && buf.remaining() != 0 {
+            let _ = this.downloaded.set(this.hash.clone().finish());
+        } else {
+            this.hash.update(&buf.filled()[start..]);
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 fn check_cancel(cancel: &CancellationToken) -> io::Result<()> {
@@ -45,6 +72,7 @@ impl VerifiedMove {
         }
         Ok(Self {
             source,
+            downloaded: Default::default(),
             cancel,
             verified: OnceLock::new(),
         })
@@ -62,6 +90,35 @@ impl VerifiedMove {
         })
     }
 
+    /// Only hash a stream opened by the trusted transport through the fresh
+    /// mounted name. Ordinary path opens still require full source comparison.
+    pub async fn mapped_read<F: Future<Output = Option<ReadHandle>>>(
+        self: &Arc<Self>,
+        open: impl FnOnce(String) -> F,
+    ) -> Option<ReadHandle> {
+        let guard = self.clone();
+        let alias = tokio::task::spawn_blocking(move || guard.source.read_alias())
+            .await
+            .ok()?
+            .ok()?;
+        let handle = open(alias.name().to_owned()).await;
+        let guard = self.clone();
+        tokio::task::spawn_blocking(move || alias.close(&guard.source))
+            .await
+            .ok()?
+            .ok()?;
+        let mut handle = handle?;
+        if handle.content_length != Some(self.metadata().len()) {
+            return None;
+        }
+        handle.stream = Box::pin(BoundReader {
+            stream: handle.stream,
+            hash: Context::new(&SHA256),
+            downloaded: self.downloaded.clone(),
+        });
+        Some(handle)
+    }
+
     pub(super) fn verify(&self, target: WriteDestination) -> io::Result<&WriteDestination> {
         let mut stage = target.verification_file()?;
         let mut original = self.source.reader()?;
@@ -71,8 +128,13 @@ impl VerifiedMove {
             original.rewind()?;
         }
         stage.rewind()?;
-        let mut left = vec![0; 256 * 1024];
-        let mut right = vec![0; left.len()];
+        let mut hash = self.downloaded.get().map(|_| Context::new(&SHA256));
+        let mut right = vec![0; 256 * 1024];
+        let mut left = if hash.is_none() {
+            vec![0; right.len()]
+        } else {
+            Vec::new()
+        };
         let before = stage.metadata()?;
         if before.len() != self.metadata().len() {
             return Err(io::Error::other("wrong move length"));
@@ -80,14 +142,24 @@ impl VerifiedMove {
         let mut remaining = before.len();
         while remaining != 0 {
             check_cancel(&self.cancel)?;
-            let n = remaining.min(left.len() as u64) as usize;
-            original.read_exact(&mut left[..n])?;
+            let n = remaining.min(right.len() as u64) as usize;
             stage.read_exact(&mut right[..n])?;
-            if left[..n] != right[..n] {
-                return Err(io::Error::other("move verification failed"));
+            if let Some(hash) = hash.as_mut() {
+                hash.update(&right[..n]);
+            } else {
+                original.read_exact(&mut left[..n])?;
+                if left[..n] != right[..n] {
+                    return Err(io::Error::other("move verification failed"));
+                }
             }
             remaining -= n as u64;
         }
+        if let Some(hash) = hash {
+            if self.downloaded.get().map(AsRef::as_ref) != Some(hash.finish().as_ref()) {
+                return Err(io::Error::other("download verification failed"));
+            }
+        }
+        self.source.revalidate()?;
         let after = stage.metadata()?;
         if (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()) {
             return Err(io::Error::other("stage changed during verification"));

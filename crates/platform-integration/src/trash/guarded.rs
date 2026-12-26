@@ -1,10 +1,7 @@
 //! Recoverable removal of a held entry after checking the move destination.
-use rustix::fs::{self, Mode, OFlags};
+use rustix::fs::{self, AtFlags, Mode, OFlags};
 #[cfg(target_os = "linux")]
-use rustix::{
-    fs::{AtFlags, RenameFlags},
-    io::Errno,
-};
+use rustix::{fs::RenameFlags, io::Errno};
 use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -28,6 +25,7 @@ pub struct TrashSource {
     path: PathBuf,
     file: File,
     original: Metadata,
+    after_alias: std::sync::OnceLock<(i64, i64)>,
 }
 
 fn same(a: &Metadata, b: &Metadata) -> bool {
@@ -36,6 +34,71 @@ fn same(a: &Metadata, b: &Metadata) -> bool {
 
 fn unchanged(a: &Metadata, b: &Metadata) -> bool {
     same(a, b) && a.len() == b.len() && a.mtime() == b.mtime() && a.mtime_nsec() == b.mtime_nsec()
+}
+
+fn changed(meta: &Metadata) -> (i64, i64) {
+    (meta.ctime(), meta.ctime_nsec())
+}
+
+/// A short-lived second name for opening the selected inode over SFTP.
+/// Only use an owned directory where other users cannot replace the name.
+pub struct ReadAlias {
+    parent: File,
+    name: String,
+    linked: Option<Metadata>,
+}
+
+impl ReadAlias {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn checked(&self, expected: &Metadata) -> io::Result<()> {
+        let alias = File::from(fs::openat(
+            &self.parent,
+            self.name.as_str(),
+            ENTRY,
+            Mode::empty(),
+        )?);
+        if !same(&alias.metadata()?, expected) {
+            return Err(io::Error::other("move alias changed"));
+        }
+        Ok(())
+    }
+
+    pub fn close(mut self, source: &TrashSource) -> io::Result<()> {
+        let linked = self.linked.as_ref().expect("live alias");
+        self.checked(linked)?;
+        let before = source.file.metadata()?;
+        if !unchanged(linked, &before) || changed(linked) != changed(&before) {
+            return Err(io::Error::other("move source changed during SSH open"));
+        }
+        fs::unlinkat(&self.parent, self.name.as_str(), AtFlags::empty())?;
+        self.linked = None;
+        let current = source.file.metadata()?;
+        if current.nlink() != source.original.nlink() || current.mode() != source.original.mode() {
+            return Err(io::Error::other("source links or permissions changed"));
+        }
+        // LINK and UNLINK themselves change ctime. From here through Trash
+        // require this exact stamp, including while the payload is streaming.
+        source
+            .after_alias
+            .set(changed(&current))
+            .map_err(|_| io::Error::other("duplicate move alias"))?;
+        source.revalidate()
+    }
+}
+
+impl Drop for ReadAlias {
+    fn drop(&mut self) {
+        if self
+            .linked
+            .as_ref()
+            .is_some_and(|meta| self.checked(meta).is_ok())
+        {
+            let _ = fs::unlinkat(&self.parent, self.name.as_str(), AtFlags::empty());
+        }
+    }
 }
 
 impl TrashSource {
@@ -58,18 +121,55 @@ impl TrashSource {
             path: dir.join(name),
             file,
             original,
+            after_alias: Default::default(),
         })
+    }
+
+    pub fn read_alias(&self) -> io::Result<ReadAlias> {
+        let parent = self.parent.try_clone()?;
+        let dir = parent.metadata()?;
+        if dir.uid() != rustix::process::geteuid().as_raw() || dir.mode() & 0o022 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.reader()?;
+        self.revalidate()?;
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
+        let name = format!(".iris-read-{:032x}", u128::from_le_bytes(random));
+        fs::linkat(
+            &parent,
+            self.path.file_name().expect("source"),
+            &parent,
+            name.as_str(),
+            AtFlags::empty(),
+        )?;
+        let mut alias = ReadAlias {
+            parent,
+            name,
+            linked: Some(self.original.clone()),
+        };
+        alias.checked(&self.original)?;
+        let linked = self.file.metadata()?;
+        if !unchanged(&linked, &self.original) || linked.nlink() != self.original.nlink() + 1 {
+            return Err(io::Error::other("unexpected move source link"));
+        }
+        alias.linked = Some(linked);
+        Ok(alias)
     }
 
     pub fn metadata(&self) -> &Metadata {
         &self.original
     }
 
-    fn revalidate(&self) -> io::Result<()> {
+    pub fn revalidate(&self) -> io::Result<()> {
         let current = self.file.metadata()?;
         if !unchanged(&current, &self.original)
             || (current.ctime(), current.ctime_nsec())
-                != (self.original.ctime(), self.original.ctime_nsec())
+                != self
+                    .after_alias
+                    .get()
+                    .copied()
+                    .unwrap_or_else(|| changed(&self.original))
             || !same(&current, &std::fs::symlink_metadata(&self.path)?)
             || !same(
                 &self.parent.metadata()?,
