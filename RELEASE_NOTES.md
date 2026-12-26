@@ -27,7 +27,7 @@ This is Iris's first public release. **Keep backups of irreplaceable data** and 
 
 ### Transfers and recovery
 
-If a stream to local storage exceeds its declared size, Iris stops the write instead of waiting for the source to close. When a transfer finishes, Iris refreshes affected folders in both panes. **Jobs** shows transfer progress. At “Finishing…”, Iris has read all the bytes but may still be saving or checking the copy. Reads and transfers pause at safe checkpoints. A move can finish verification while paused, but waits before removing the original. On Linux and macOS, if Iris detects a change to the installed file before sending the original to Trash, it keeps the original. Cancel doesn’t roll back completed files. If a move stops, **check both locations** before retrying.
+If a stream to local storage exceeds its declared size, Iris stops the write instead of waiting for the source to close. When a transfer finishes, Iris refreshes affected folders in both panes. **Jobs** shows transfer progress. At “Finishing…”, Iris has read all the bytes but may still be saving or checking the copy. Reads and transfers pause at safe checkpoints. A move can finish verification while paused, but waits before removing the original. On Linux and macOS, Iris keeps the original if it detects changes to the copy during the final save or before moving the original to Trash. Cancel doesn’t roll back completed files. If a move stops, **check both locations** before retrying.
 
 After restarting, reconnect the drive or account (same drive letter on Windows), then choose **Resume** in **Jobs**. Undo covers only files transferred after resuming. Wait for each Undo or Redo to finish. On Linux, undoing a file copy requires a user-owned Trash on the same filesystem.
 
@@ -71,7 +71,7 @@ Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読�
 
 #### 転送と復旧
 
-ローカルへの書き込み中に受信データが申告サイズを超えると、受信終了を待たずに書き込みを中止します。転送終了時に両ペインで該当フォルダーの表示を更新します。進捗は「ジョブ」で確認できます。「完了処理中…」では、読み取りが終わってもコピーの保存や照合が続いていることがあります。読み取りや転送は安全に中断できる時点で一時停止します。移動中は照合が終わっても、再開するまで元ファイルの削除を待ちます。Linux と macOS では元ファイルをゴミ箱に入れる前に移動先のファイルの変更を検出すると、元ファイルを残します。キャンセルしても転送済みのファイルは残ります。移動が中断した場合は再試行の前に**移動元と移動先の両方を確認**してください。
+ローカルへの書き込み中に受信データが申告サイズを超えると、受信終了を待たずに書き込みを中止します。転送終了時に両ペインで該当フォルダーの表示を更新します。進捗は「ジョブ」で確認できます。「完了処理中…」では、読み取りが終わってもコピーの保存や照合が続いていることがあります。読み取りや転送は安全に中断できる時点で一時停止します。移動中は照合が終わっても、再開するまで元ファイルの削除を待ちます。Linux と macOS では移動先のコピーの保存中や元ファイルをゴミ箱に入れる前にコピーの変更を検出すると、元ファイルを残します。キャンセルしても転送済みのファイルは残ります。移動が中断した場合は再試行の前に**移動元と移動先の両方を確認**してください。
 
 再起動後はドライブやアカウントに再接続し（Windows では同じドライブ文字）、「ジョブ」で「再開」を選びます。元に戻せるのは再開後の転送分だけです。「元に戻す」「やり直す」は 1 回ずつ完了を待ってください。Linux でコピーを元に戻すには、同じファイルシステム上に自分が所有するゴミ箱が必要です。
 

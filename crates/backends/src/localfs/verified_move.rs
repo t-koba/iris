@@ -65,14 +65,16 @@ impl Readback {
 
     fn matches(self, stage: &Metadata) -> bool {
         // On incoherent mounts compare through the refreshed stage instead.
-        self.before.is_some_and(|meta| {
-            meta.dev() == stage.dev()
-                && meta.ino() == stage.ino()
-                && meta.len() == stage.len()
-                && meta.ctime() == stage.ctime()
-                && meta.ctime_nsec() == stage.ctime_nsec()
-        })
+        self.before.is_some_and(|meta| same_revision(&meta, stage))
     }
+}
+
+fn same_revision(a: &Metadata, b: &Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && (a.mtime(), a.mtime_nsec()) == (b.mtime(), b.mtime_nsec())
+        && (a.ctime(), a.ctime_nsec()) == (b.ctime(), b.ctime_nsec())
 }
 
 struct BoundReader {
@@ -235,9 +237,7 @@ impl VerifiedMove {
                 }
             }
         }
-        self.source.revalidate()?;
-        let after = stage.metadata()?;
-        if (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()) {
+        if !same_revision(&before, &stage.metadata()?) {
             return Err(io::Error::other("stage changed during verification"));
         }
         #[cfg(target_os = "macos")]
@@ -247,13 +247,20 @@ impl VerifiedMove {
         let mode = (before.mode() | 0o111) & self.metadata().mode() & 0o777;
         if mode != before.mode() & 0o7777 {
             stage.set_permissions(std::fs::Permissions::from_mode(mode))?;
-            if stage.metadata()?.mode() & 0o7777 != mode {
-                return Err(io::Error::other("cannot preserve file permissions"));
-            }
         }
         stage.set_modified(self.metadata().modified()?)?;
-        stage.sync_all()?;
+        // Our attribute updates change ctime. Bind the result before the
+        // potentially slow sync, not to whatever is present after it.
         let verified = stage.metadata()?;
+        if verified.mode() & 0o7777 != mode {
+            return Err(io::Error::other("cannot preserve file permissions"));
+        }
+        check_cancel(&self.cancel)?;
+        stage.sync_all()?;
+        self.source.revalidate()?;
+        if verified.len() != before.len() || !same_revision(&verified, &stage.metadata()?) {
+            return Err(io::Error::other("stage changed while saving move"));
+        }
         check_cancel(&self.cancel)?;
         self.verified
             .set((target, verified))
