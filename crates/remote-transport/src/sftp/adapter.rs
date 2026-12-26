@@ -173,6 +173,13 @@ impl SftpAdapter {
         })
     }
 
+    /// No network probe: reject sessions already known to be unusable.
+    pub fn has_session(&self) -> bool {
+        self.connected
+            .get()
+            .is_some_and(|session| !session.client.is_closed())
+    }
+
     /// Return the connected backend's root reference (with an empty display path).
     pub fn root_ref(&self) -> Result<ObjectRef, BackendError> {
         Ok(self.make_ref(&self.connected()?.root, "", None))

@@ -182,15 +182,22 @@ async fn sftp_sidebar_reuses_canonical_root_and_removes_open_tabs_from_it() {
     let _ = update(
         &mut state,
         Message::LayoutConfigLoaded(crate::config::LayoutConfig {
-            saved_sftp_locations: vec![location],
+            saved_sftp_locations: vec![location.clone()],
             ..Default::default()
         }),
     );
     assert_eq!(state.pane(1).current_path, root);
-    let _ = update(
-        &mut state,
-        Message::LayoutConfigLoaded(crate::config::LayoutConfig::default()),
-    );
+    // A registered adapter without a usable session must not be reused.
+    let disconnected = SftpAdapter::new(
+        backend_id.clone(),
+        connection_options(&location, None).unwrap(),
+        location.base_path.clone(),
+    )
+    .unwrap();
+    runtime.register_sftp_backend(&location, canonical, Arc::new(disconnected));
+    let _ = update(&mut state, SftpMessage::Open(location.id.clone()).into());
+    assert_eq!(state.saved_sftp_locations, [location]);
+    assert!(runtime.registry.lock().unwrap().get(&backend_id).is_none());
     let home = dirs_next::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     assert_eq!(Path::new(&state.pane_tabs(0).tabs()[0].current_path), home);
     assert_eq!(state.pane(0).current_path, other);
@@ -199,8 +206,12 @@ async fn sftp_sidebar_reuses_canonical_root_and_removes_open_tabs_from_it() {
         state.pane(1).directory_target(),
         DirectoryTarget::Path(_)
     ));
+    let _ = update(
+        &mut state,
+        Message::LayoutConfigLoaded(crate::config::LayoutConfig::default()),
+    );
     assert!(state.saved_sftp_locations.is_empty());
-    assert!(runtime.registry.lock().unwrap().get(&backend_id).is_none());
+    assert!(state.pending_sftp_open.is_none());
 }
 
 #[test]

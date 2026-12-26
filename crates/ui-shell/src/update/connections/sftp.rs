@@ -211,6 +211,13 @@ fn open_on(state: &mut AppState, id: String, agent_supported: bool) -> Task<Mess
         );
         return Task::none();
     }
+    // A fresh login can resolve a different root. Leave stale tabs before
+    // capturing the navigation target for this explicit open.
+    let cleanup = if app_runtime().sftp_session_lost(&location) {
+        retire_locations(state, [&location])
+    } else {
+        Task::none()
+    };
     let generation = Arc::new(CancellationToken::new());
     let pane = state.active_pane;
     state.pending_sftp_open = Some(PendingSftpOpen {
@@ -220,7 +227,7 @@ fn open_on(state: &mut AppState, id: String, agent_supported: bool) -> Task<Mess
         current_path: state.pane(pane).current_path.clone(),
         generation: generation.clone(),
     });
-    Task::perform(
+    let connect = Task::perform(
         async move {
             let result = app_runtime()
                 .connect_sftp_location(location, generation.clone())
@@ -230,7 +237,8 @@ fn open_on(state: &mut AppState, id: String, agent_supported: bool) -> Task<Mess
             SftpMessage::Opened { generation, result }
         },
         Message::from,
-    )
+    );
+    Task::batch([cleanup, connect])
 }
 
 fn cancel_open(state: &mut AppState, mut matches: impl FnMut(&PendingSftpOpen) -> bool) {

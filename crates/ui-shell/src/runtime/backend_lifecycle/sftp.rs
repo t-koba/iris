@@ -58,6 +58,18 @@ impl Drop for PendingSftpConnection<'_> {
 }
 
 impl AppRuntime {
+    pub(crate) fn sftp_session_lost(&self, location: &SavedSftpLocation) -> bool {
+        self.registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&sftp_backend_id(location))
+            .is_some_and(|adapter| {
+                (adapter.as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<SftpAdapter>()
+                    .is_some_and(|sftp| !sftp.has_session())
+            })
+    }
+
     /// Reuses an active session or connects on demand and registers its canonical remote root.
     #[tracing::instrument(name = "runtime.connect_sftp_location", skip_all)]
     pub async fn connect_sftp_location(
