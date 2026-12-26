@@ -377,6 +377,28 @@ pub(in crate::sftp) async fn connect(pause: Option<Request>) -> (SftpClient, Wir
     )
 }
 
+#[tokio::test]
+async fn subsystem_eof_retires_a_reusable_session() {
+    use tokio::io::AsyncWriteExt;
+    let (stream, mut peer) = tokio::io::duplex(256);
+    // SFTP v3 VERSION without extensions, in reply to INIT.
+    let hello = async {
+        peer.read_exact(&mut [0; 9]).await.unwrap();
+        peer.write_all(&[0, 0, 0, 5, 2, 0, 0, 0, 3]).await.unwrap();
+    };
+    let (client, ()) = tokio::join!(SftpClient::init(stream, None), hello);
+    let client = client.unwrap();
+    assert!(!client.is_closed());
+    peer.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !client.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn connection_options_reject_invalid_fields_before_connecting() {
     let mapping = mapping_with_auth(SshAuthKind::Agent);

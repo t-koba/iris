@@ -6,7 +6,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use futures_util::{stream, StreamExt};
-use tokio_util::io::StreamReader;
+use tokio_util::io::{InspectReader, StreamReader};
+use tokio_util::sync::CancellationToken;
 
 use russh_sftp::client::{rawsession::Limits, RawSftpSession};
 use russh_sftp::protocol::SftpHandle as HandleId;
@@ -51,6 +52,7 @@ fn validate_sftp_path(path: &str) -> Result<(), SftpError> {
 
 struct SftpSession {
     raw: RawSftpSession,
+    subsystem_closed: CancellationToken,
     limits: Limits,
     fsync: bool,
     read_size: usize,
@@ -76,7 +78,8 @@ fn payload_size(packet: Option<u64>, payload: Option<u64>, header: u64) -> Optio
 impl SftpClient {
     /// Negative liveness signal only: an idle connection may still fail on its next request.
     pub fn is_closed(&self) -> bool {
-        self.0.ssh.as_ref().is_some_and(SshHandle::is_closed)
+        self.0.subsystem_closed.is_cancelled()
+            || self.0.ssh.as_ref().is_some_and(SshHandle::is_closed)
     }
 
     /// Authenticate and open one SFTP subsystem, using the same known_hosts check as transfers.
@@ -114,6 +117,16 @@ impl SftpClient {
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         ssh: Option<SshHandle>,
     ) -> Result<Self, SftpError> {
+        // The peer can end just the SFTP subsystem. The raw session owns
+        // both halves of the channel but exposes no liveness query. Signal
+        // on EOF or when its workers release the stream after an error.
+        let subsystem_closed = CancellationToken::new();
+        let mut guard = Some(subsystem_closed.clone().drop_guard());
+        let stream = InspectReader::new(stream, move |bytes| {
+            if bytes.is_empty() {
+                guard.take();
+            }
+        });
         let mut raw = RawSftpSession::new(stream);
         let hello = raw.init().await?;
         let version = hello.version;
@@ -135,6 +148,7 @@ impl SftpClient {
         raw.set_timeout(KEEPALIVE_SECS);
         Ok(Self(Arc::new(SftpSession {
             raw,
+            subsystem_closed,
             limits,
             fsync: supports_v1(russh_sftp::extensions::FSYNC),
             read_size,
