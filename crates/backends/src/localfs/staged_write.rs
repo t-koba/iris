@@ -33,83 +33,40 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// work and is not claimed here.
 pub(super) struct WriteDestination {
     path: PathBuf,
-    pub(super) staging_dir: Option<PathBuf>,
     overwrite_identity: Option<StableId>,
     #[cfg(windows)]
-    pub(super) stage_identity: Option<StableId>,
+    pub(super) stage_identity: StableId,
     #[cfg(windows)]
-    parent_identity: Option<StableId>,
+    parent_identity: StableId,
 }
 
 impl WriteDestination {
     pub(super) fn new(dst: &Path, resolution: &ConflictResolution) -> Result<Self, BackendError> {
-        if matches!(resolution, ConflictResolution::Overwrite) {
+        let identity = if matches!(resolution, ConflictResolution::Overwrite) {
             match std::fs::symlink_metadata(dst) {
-                Ok(meta) if meta.is_file() => {}
+                Ok(meta) if meta.is_file() => Some(capture_regular_identity(dst)?),
                 Ok(meta) if meta.is_symlink() => return Err(conflict_for(&dst.to_string_lossy())),
-                Ok(_) => {
-                    return Err(BackendError::Internal(Box::new(std::io::Error::other(
-                        "not a regular file",
-                    ))))
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(BackendError::Internal(Box::new(error))),
+                Ok(_) => return Err(internal(io::Error::other("not a regular file"))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(internal(error)),
             }
-            return Ok(Self {
-                path: dst.to_path_buf(),
-                staging_dir: None,
-                overwrite_identity: None,
-                #[cfg(windows)]
-                stage_identity: None,
-                #[cfg(windows)]
-                parent_identity: None,
-            });
-        }
-        Self::new_staged(dst)
+        } else {
+            None
+        };
+        Self::reserve(dst, identity)
     }
 
-    pub(super) fn new_streamed(
-        dst: &Path,
-        resolution: &ConflictResolution,
-        stage_regular_overwrite: bool,
-    ) -> Result<Self, BackendError> {
-        // Unsupported targets keep the previous direct-overwrite behavior:
-        // no identity capture and no staging, so existing writes keep working.
-        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-        {
-            let _ = stage_regular_overwrite;
-            return Self::new(dst, resolution);
-        }
-        if !stage_regular_overwrite || !matches!(resolution, ConflictResolution::Overwrite) {
-            return Self::new(dst, resolution);
-        }
-        match std::fs::symlink_metadata(dst) {
-            Ok(metadata) if metadata.file_type().is_file() => {
-                let identity = capture_regular_identity(dst)?;
-                Self::new_staged_inner(dst, Some(identity))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Self::new_staged_inner(dst, None)
-            }
-            Ok(_) => Self::new(dst, resolution),
-            Err(error) => Err(BackendError::Internal(Box::new(error))),
-        }
-    }
-
+    #[cfg(test)]
     pub(super) fn new_staged(dst: &Path) -> Result<Self, BackendError> {
-        Self::new_staged_inner(dst, None)
+        Self::reserve(dst, None)
     }
 
-    fn new_staged_inner(
-        dst: &Path,
-        overwrite_identity: Option<StableId>,
-    ) -> Result<Self, BackendError> {
+    fn reserve(dst: &Path, overwrite_identity: Option<StableId>) -> Result<Self, BackendError> {
         let parent = dst.parent().ok_or_else(|| {
             BackendError::Internal(Box::new(std::io::Error::other("destination has no parent")))
         })?;
         // Ensure the destination parent exists before capturing its identity
-        // so valid writes to a missing parent do not fail closed here; the
-        // reservation below re-ensures it idempotently before creating staging.
+        // so valid writes to a missing parent do not fail closed here.
         std::fs::create_dir_all(parent).map_err(|e| BackendError::Internal(Box::new(e)))?;
         #[cfg(windows)]
         let expected_parent = crate::localfs::stable_id::get_stable_id(parent)
@@ -117,88 +74,84 @@ impl WriteDestination {
                 std::io::Error::other(format!("staging parent identity unavailable: {e:?}"))
             })
             .map_err(|e| BackendError::Internal(Box::new(e)))?;
-        let reserve = || -> Result<Self, BackendError> {
-            std::fs::create_dir_all(parent).map_err(|e| BackendError::Internal(Box::new(e)))?;
-            static NEXT_WRITE_ID: AtomicU64 = AtomicU64::new(0);
-            loop {
-                let id = NEXT_WRITE_ID.fetch_add(1, Ordering::Relaxed);
-                let dir = parent.join(format!(".iris-write-{}-{id}", std::process::id()));
-                #[cfg(unix)]
-                let dir_created = {
-                    use std::os::unix::fs::DirBuilderExt;
-                    std::fs::DirBuilder::new().mode(0o700).create(&dir)
-                };
-                #[cfg(windows)]
-                let dir_created = crate::common::create_private_staging_dir(&dir);
-                #[cfg(not(any(unix, windows)))]
-                let dir_created = std::fs::create_dir(&dir);
-                match dir_created {
-                    Ok(()) => {
-                        // Windows precreates the empty payload so the private
-                        // DACL exists before any payload bytes are staged;
-                        // exclusive creation fails closed on a planted entry and
-                        // the caller retries with a fresh id. Unix keeps the
-                        // long-standing fast path: only the 0o700 directory is
-                        // created here and the payload file is created by the
-                        // writer (`create_new` for ranges, truncate-create for
-                        // streams), so no extra file is precreated there.
-                        #[cfg(windows)]
+        static NEXT_WRITE_ID: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let id = NEXT_WRITE_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = parent.join(format!(".iris-write-{}-{id}", std::process::id()));
+            #[cfg(unix)]
+            let dir_created = {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new().mode(0o700).create(&dir)
+            };
+            #[cfg(windows)]
+            let dir_created = crate::common::create_private_staging_dir(&dir);
+            #[cfg(not(any(unix, windows)))]
+            let dir_created = std::fs::create_dir(&dir);
+            match dir_created {
+                Ok(()) => {
+                    // Windows precreates the empty payload so the private
+                    // DACL exists before any payload bytes are staged;
+                    // exclusive creation fails closed on a planted entry and
+                    // the caller retries with a fresh id. Unix keeps the
+                    // long-standing fast path: only the 0o700 directory is
+                    // created here and the payload file is created by the
+                    // writer (`create_new` for ranges, truncate-create for
+                    // streams), so no extra file is precreated there.
+                    #[cfg(windows)]
+                    {
+                        let staged_path = dir.join("data");
+                        match std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&staged_path)
                         {
-                            let staged_path = dir.join("data");
-                            match std::fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(&staged_path)
-                            {
-                                Ok(file) => {
-                                    use std::os::windows::io::AsHandle as _StageHandleExt;
-                                    let staged_id =
-                                        match crate::localfs::stable_id::get_stable_id_from_handle(
-                                            file.as_handle(),
-                                        ) {
-                                            Ok(staged_id) => staged_id,
-                                            Err(error) => {
-                                                drop(file);
-                                                let _ = std::fs::remove_file(&staged_path);
-                                                let _ = std::fs::remove_dir(&dir);
-                                                return Err(error);
-                                            }
-                                        };
-                                    drop(file);
-                                    return Ok(Self {
-                                        path: staged_path,
-                                        staging_dir: Some(dir),
-                                        overwrite_identity: overwrite_identity.clone(),
-                                        stage_identity: Some(staged_id),
-                                        parent_identity: Some(expected_parent.clone()),
-                                    });
-                                }
-                                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                                    let _ = std::fs::remove_dir(&dir);
-                                    continue;
-                                }
-                                Err(error) => {
-                                    let _ = std::fs::remove_file(dir.join("data"));
-                                    let _ = std::fs::remove_dir(&dir);
-                                    return Err(BackendError::Internal(Box::new(error)));
-                                }
+                            Ok(file) => {
+                                use std::os::windows::io::AsHandle as _StageHandleExt;
+                                let staged_id =
+                                    match crate::localfs::stable_id::get_stable_id_from_handle(
+                                        file.as_handle(),
+                                    ) {
+                                        Ok(staged_id) => staged_id,
+                                        Err(error) => {
+                                            drop(file);
+                                            let _ = std::fs::remove_file(&staged_path);
+                                            let _ = std::fs::remove_dir(&dir);
+                                            return Err(error);
+                                        }
+                                    };
+                                drop(file);
+                                return Ok(Self {
+                                    path: staged_path,
+
+                                    overwrite_identity,
+                                    stage_identity: staged_id,
+                                    parent_identity: expected_parent,
+                                });
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                                let _ = std::fs::remove_dir(&dir);
+                                continue;
+                            }
+                            Err(error) => {
+                                let _ = std::fs::remove_file(dir.join("data"));
+                                let _ = std::fs::remove_dir(&dir);
+                                return Err(BackendError::Internal(Box::new(error)));
                             }
                         }
-                        #[cfg(not(windows))]
-                        {
-                            return Ok(Self {
-                                path: dir.join("data"),
-                                staging_dir: Some(dir),
-                                overwrite_identity: overwrite_identity.clone(),
-                            });
-                        }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(BackendError::Internal(Box::new(e))),
+                    #[cfg(not(windows))]
+                    {
+                        return Ok(Self {
+                            path: dir.join("data"),
+
+                            overwrite_identity,
+                        });
+                    }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(BackendError::Internal(Box::new(e))),
             }
-        };
-        reserve()
+        }
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -207,12 +160,12 @@ impl WriteDestination {
 
     /// Bind Copy Undo to the staged file, never to a later occupant of the public path.
     pub(super) fn install_id(&self, resolution: &ConflictResolution) -> Option<StableId> {
-        if self.staging_dir.is_none() || matches!(resolution, ConflictResolution::Overwrite) {
+        if matches!(resolution, ConflictResolution::Overwrite) {
             return None;
         }
         #[cfg(windows)]
         {
-            self.stage_identity.clone()
+            Some(self.stage_identity.clone())
         }
         #[cfg(not(windows))]
         {
@@ -225,63 +178,27 @@ impl WriteDestination {
         dst: &Path,
         resolution: &ConflictResolution,
     ) -> Result<PathBuf, BackendError> {
-        if self.staging_dir.is_none() {
-            return Ok(self.path.clone());
-        }
         if matches!(resolution, ConflictResolution::Overwrite) {
-            #[cfg(windows)]
-            {
-                let expected_stage = self.stage_identity.as_ref().ok_or_else(|| {
-                    BackendError::Internal(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "staged overwrite lacks bound stage identity",
-                    )))
-                })?;
-                let expected_parent = self.parent_identity.as_ref().ok_or_else(|| {
-                    BackendError::Internal(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "staged overwrite lacks bound parent identity",
-                    )))
-                })?;
-                commit_staged_overwrite(
-                    &self.path,
-                    dst,
-                    self.overwrite_identity.as_ref(),
-                    expected_stage,
-                    expected_parent,
-                )?;
-            }
-            #[cfg(not(windows))]
-            commit_staged_overwrite(&self.path, dst, self.overwrite_identity.as_ref())?;
-            return Ok(dst.to_path_buf());
-        }
-
-        #[cfg(windows)]
-        {
-            let expected_stage = self.stage_identity.as_ref().ok_or_else(|| {
-                BackendError::Internal(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "staged install lacks bound stage identity",
-                )))
-            })?;
-            let expected_parent = self.parent_identity.as_ref().ok_or_else(|| {
-                BackendError::Internal(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "staged install lacks bound parent identity",
-                )))
-            })?;
-            install_staged_with_conflict(
+            commit_staged_overwrite(
                 &self.path,
                 dst,
-                resolution,
-                expected_stage,
-                expected_parent,
-            )
+                self.overwrite_identity.as_ref(),
+                #[cfg(windows)]
+                &self.stage_identity,
+                #[cfg(windows)]
+                &self.parent_identity,
+            )?;
+            return Ok(dst.to_path_buf());
         }
-        #[cfg(not(windows))]
-        {
-            install_staged_with_conflict(&self.path, dst, resolution)
-        }
+        install_staged_with_conflict(
+            &self.path,
+            dst,
+            resolution,
+            #[cfg(windows)]
+            &self.stage_identity,
+            #[cfg(windows)]
+            &self.parent_identity,
+        )
     }
 }
 
@@ -348,7 +265,7 @@ fn verify_private_file(file: &File) -> io::Result<()> {
 
 impl Drop for WriteDestination {
     fn drop(&mut self) {
-        if let Some(dir) = &self.staging_dir {
+        if let Some(dir) = self.path.parent() {
             let _ = std::fs::remove_file(&self.path);
             let _ = std::fs::remove_dir(dir);
         }
@@ -383,7 +300,19 @@ fn commit_staged_overwrite(
                     &parent_id.to_string(),
                 );
                 #[cfg(not(windows))]
-                let install = rename_no_replace(src, dst);
+                let install = rename_no_replace(src, dst).or_else(|error| {
+                    // Some mounts support LINK but not renameat2(NOREPLACE).
+                    // Publish the complete file without replacing any entry;
+                    // Drop unlinks the private staging name.
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                    ) {
+                        std::fs::hard_link(src, dst)
+                    } else {
+                        Err(error)
+                    }
+                });
                 match install {
                     Ok(()) => return Ok(()),
                     Err(error)
@@ -426,10 +355,6 @@ fn install_staged_with_conflict(
     expected_stage: &StableId,
     expected_parent: &StableId,
 ) -> Result<PathBuf, BackendError> {
-    if matches!(resolution, ConflictResolution::Overwrite) {
-        commit_staged_overwrite(src, dst, None, expected_stage, expected_parent)?;
-        return Ok(dst.to_path_buf());
-    }
     let mut candidate = dst.to_path_buf();
     let mut suffixes = 1u64..=u64::MAX;
     loop {

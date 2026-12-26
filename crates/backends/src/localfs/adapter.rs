@@ -8,15 +8,15 @@ use super::staged_write::open_verified_staged_writer;
 use super::staged_write::{conflict_for, install_with_conflict, WriteDestination};
 #[cfg(test)]
 use crate::common::rename_no_replace;
-use crate::common::{
-    create_file_for_write, open_file_for_read, write_range_to_file, write_stream_to_open_file,
-};
+use crate::common::{open_file_for_read, write_range_to_file, write_stream_to_open_file};
 use crate::localfs::capabilities::localfs_capabilities;
 use crate::localfs::move_pin::{
     self, local_move_pin, native_file_id, pinned_context, reject_pinned_path_operation,
     require_move_source_pin, LocalMoveSourcePin,
 };
-use crate::localfs::reflink::{platform_may_support_reflink, try_reflink_copy};
+use crate::localfs::reflink::platform_may_support_reflink;
+#[cfg(not(windows))]
+use crate::localfs::reflink::try_reflink_copy;
 use crate::localfs::stable_id::get_stable_id;
 use async_trait::async_trait;
 use iris_core_domain::backend_adapter::{BackendAdapter, RangeWriteSession};
@@ -32,9 +32,9 @@ use iris_core_domain::types::options::{ConflictResolution, CopyOptions, DeleteMo
 use iris_core_domain::types::progress::ByteRange;
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::session::BackendSession;
-use iris_platform_integration::copy::{
-    ensure_distinct_files, platform_copy_blocking, stream_file_copy_blocking,
-};
+use iris_platform_integration::copy::ensure_distinct_files;
+#[cfg(not(windows))]
+use iris_platform_integration::copy::{platform_copy_blocking, stream_file_copy_blocking};
 use iris_platform_integration::path::ensure_within;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};

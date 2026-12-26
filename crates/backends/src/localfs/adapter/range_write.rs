@@ -151,15 +151,7 @@ impl RangeWriteSession for LocalRangeWrite {
         // detached path-creating operation that resurrects staging after its cleanup.
         // On Windows the bound staged handle is verified before any payload.
         #[cfg(windows)]
-        let file = {
-            let expected = self.target.stage_identity.as_ref().ok_or_else(|| {
-                BackendError::Internal(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "staged range lacks bound stage identity",
-                )))
-            })?;
-            open_verified_staged_writer(self.target.path(), expected)?
-        };
+        let file = open_verified_staged_writer(self.target.path(), &self.target.stage_identity)?;
         #[cfg(not(windows))]
         let file = std::fs::OpenOptions::new()
             .write(true)

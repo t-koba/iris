@@ -272,8 +272,8 @@ fn windows_bound_overwrite_disappearance_fails_closed_without_create() {
     let temp = TempDir::new().expect("tempdir");
     let dst_path = temp.path().join("dst.txt");
     std::fs::write(&dst_path, b"original bytes").expect("existing destination");
-    let target = WriteDestination::new_streamed(&dst_path, &ConflictResolution::Overwrite, true)
-        .expect("bound stage");
+    let target =
+        WriteDestination::new(&dst_path, &ConflictResolution::Overwrite).expect("bound stage");
     std::fs::write(target.path(), b"staged replacement").expect("staged payload");
     // Simulate a racer deleting the bound destination during streaming.
     std::fs::remove_file(&dst_path).expect("simulate disappearance");
@@ -309,8 +309,8 @@ fn windows_bound_overwrite_replacement_fails_closed_without_modify() {
     let temp = TempDir::new().expect("tempdir");
     let dst_path = temp.path().join("dst.txt");
     std::fs::write(&dst_path, b"original bytes").expect("existing destination");
-    let target = WriteDestination::new_streamed(&dst_path, &ConflictResolution::Overwrite, true)
-        .expect("bound stage");
+    let target =
+        WriteDestination::new(&dst_path, &ConflictResolution::Overwrite).expect("bound stage");
     std::fs::write(target.path(), b"staged replacement").expect("staged payload");
     // Simulate a racer replacing the bound file with a broader-DACL file
     // during streaming: delete and recreate so the identity changes.
@@ -388,11 +388,7 @@ fn windows_stage_substitution_fails_closed_without_install() {
     std::fs::write(&staged_path, b"substituted bytes").expect("substituted");
     // The verified writer would now reject the substituted object before
     // any further payload.
-    let expected = target
-        .stage_identity
-        .as_ref()
-        .expect("bound stage identity")
-        .clone();
+    let expected = target.stage_identity.clone();
     let writer_result = open_verified_staged_writer(&staged_path, &expected);
     assert!(
         writer_result.is_err(),
@@ -440,11 +436,7 @@ fn windows_verified_writer_requires_private_inherited_dacl() {
     let dst_path = temp.path().join("dst.txt");
     let target = WriteDestination::new_staged(&dst_path).expect("stage");
     let staged_path = target.path().to_path_buf();
-    let expected = target
-        .stage_identity
-        .as_ref()
-        .expect("bound stage identity")
-        .clone();
+    let expected = target.stage_identity.clone();
     // Inherited private success at the writer layer, matching the existing
     // pathname privacy audits.
     let verified =
@@ -474,11 +466,7 @@ fn windows_parent_identity_mismatch_fails_closed_without_broaden() {
     let target = WriteDestination::new_staged(&dst_path).expect("stage");
     std::fs::write(target.path(), b"payload bytes").expect("staged payload");
     let staged_path = target.path().to_path_buf();
-    let stage_id = target
-        .stage_identity
-        .as_ref()
-        .expect("bound stage identity")
-        .to_string();
+    let stage_id = target.stage_identity.to_string();
     // A mismatched parent identity must fail closed rather than applying a
     // parent DACL that was not proven to belong to the install directory.
     let bad_parent = "0:0";
@@ -512,7 +500,7 @@ fn overwrite_rejects_a_replaced_staged_payload() {
     let dst = temp.path().join("dst");
     std::fs::write(&dst, b"original").unwrap();
     let mode = ConflictResolution::Overwrite;
-    let target = WriteDestination::new_streamed(&dst, &mode, true).unwrap();
+    let target = WriteDestination::new(&dst, &mode).unwrap();
     std::fs::rename(target.path(), temp.path().join("displaced")).unwrap();
     std::fs::write(target.path(), b"substitute").unwrap();
     assert!(target.install(&dst, &mode).is_err());

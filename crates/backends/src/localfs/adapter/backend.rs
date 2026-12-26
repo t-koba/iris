@@ -203,41 +203,22 @@ impl BackendAdapter for LocalFsAdapter {
         let open_dst = dst_path.clone();
         let open_mode = on_conflict.clone();
         let open_display = dst.display_path.clone();
-        let stage_regular_overwrite = !self.network_mount;
         // Keep path creation and its owner on the same worker: a cancelled future must not
         // clean staging before a detached filesystem call has finished creating it.
         let (target, file) = tokio::task::spawn_blocking(move || {
             Self::early_conflict(&open_dst, &open_display, &open_mode)?;
-            let target =
-                WriteDestination::new_streamed(&open_dst, &open_mode, stage_regular_overwrite)?;
-            if let Some(parent) = target.path().parent() {
-                std::fs::create_dir_all(parent).map_err(|e| BackendError::Internal(Box::new(e)))?;
-            }
+            let target = WriteDestination::new(&open_dst, &open_mode)?;
             #[cfg(windows)]
             let file = {
-                if target.staging_dir.is_some() {
-                    let expected = target.stage_identity.as_ref().ok_or_else(|| {
-                        BackendError::Internal(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "staged write lacks bound stage identity",
-                        )))
-                    })?;
-                    let staged = open_verified_staged_writer(target.path(), expected)?;
-                    if let Some(len) = content_length {
-                        if len > 0 {
-                            staged
-                                .set_len(len)
-                                .map_err(|e| BackendError::Internal(Box::new(e)))?;
-                        }
-                    }
-                    staged
-                } else {
-                    create_file_for_write(target.path(), content_length)
-                        .map_err(|e| BackendError::Internal(Box::new(e)))?
+                let file = open_verified_staged_writer(target.path(), &target.stage_identity)?;
+                if let Some(len) = content_length {
+                    file.set_len(len)
+                        .map_err(|e| BackendError::Internal(Box::new(e)))?;
                 }
+                file
             };
             #[cfg(not(windows))]
-            let file = create_file_for_write(target.path(), content_length)
+            let file = crate::common::create_file_for_write(target.path(), content_length)
                 .map_err(|e| BackendError::Internal(Box::new(e)))?;
             Ok::<_, BackendError>((target, file))
         })
@@ -367,22 +348,14 @@ impl BackendAdapter for LocalFsAdapter {
         let mode = on_conflict.clone();
         // Range sessions always stage, including overwrite, so their ownership contract holds.
         let staging = tokio::task::spawn_blocking(move || {
-            let target = WriteDestination::new_streamed(&dst_path, &mode, true)?;
+            let target = WriteDestination::new(&dst_path, &mode)?;
             // On Windows `new_staged` exclusively precreates the empty payload
             // file so the private DACL exists before any payload bytes; reopen
             // the bound handle without creation and verify its identity before
             // any payload. Elsewhere the payload file is created here
             // with `create_new`, matching the long-standing Unix fast path.
             #[cfg(windows)]
-            let file = {
-                let expected = target.stage_identity.as_ref().ok_or_else(|| {
-                    BackendError::Internal(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "staged range lacks bound stage identity",
-                    )))
-                })?;
-                open_verified_staged_writer(target.path(), expected)?
-            };
+            let file = open_verified_staged_writer(target.path(), &target.stage_identity)?;
             #[cfg(not(windows))]
             let file = std::fs::OpenOptions::new()
                 .write(true)
@@ -479,36 +452,24 @@ impl BackendAdapter for LocalFsAdapter {
 
         self.check_conflict_support(&options.on_conflict)?;
         Self::early_conflict(&dst_path, &dst.display_path, &options.on_conflict)?;
-        let stage_overwrite = !self.network_mount;
+        #[cfg(not(windows))]
         let can_clone = self.can_clone;
         let copy_display = dst.display_path.clone();
         // The worker owns staging until copying and installation finish, even if the caller
         // cancels its future. No detached copy can outlive cleanup and recreate its paths.
         let (installed, id) = tokio::task::spawn_blocking(move || {
             Self::early_conflict(&dst_path, &copy_display, &options.on_conflict)?;
-            let target =
-                WriteDestination::new_streamed(&dst_path, &options.on_conflict, stage_overwrite)?;
+            let target = WriteDestination::new(&dst_path, &options.on_conflict)?;
             if matches!(options.on_conflict, ConflictResolution::Overwrite) {
                 ensure_distinct_files(&src_path, &dst_path)
                     .map_err(|error| BackendError::Internal(Box::new(error)))?;
             }
-            let install = |target: WriteDestination| {
-                let id = target.install_id(&options.on_conflict);
-                target
-                    .install(&dst_path, &options.on_conflict)
-                    .map(|path| (path, id))
-            };
+            ensure_distinct_files(&src_path, target.path())
+                .map_err(|error| BackendError::Internal(Box::new(error)))?;
             #[cfg(windows)]
-            if target.staging_dir.is_some() {
-                let expected = target.stage_identity.as_ref().ok_or_else(|| {
-                    BackendError::Internal(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "staged copy lacks bound stage identity",
-                    )))
-                })?;
-                ensure_distinct_files(&src_path, target.path())
-                    .map_err(|error| BackendError::Internal(Box::new(error)))?;
-                let mut staged = open_verified_staged_writer(target.path(), expected)?;
+            {
+                let mut staged =
+                    open_verified_staged_writer(target.path(), &target.stage_identity)?;
                 let mut source = std::fs::File::open(&src_path)
                     .map_err(|e| BackendError::Internal(Box::new(e)))?;
                 std::io::copy(&mut source, &mut staged)
@@ -516,25 +477,27 @@ impl BackendAdapter for LocalFsAdapter {
                 staged
                     .sync_all()
                     .map_err(|e| BackendError::Internal(Box::new(e)))?;
-                drop(staged);
-                return install(target);
             }
-            ensure_distinct_files(&src_path, target.path())
-                .map_err(|error| BackendError::Internal(Box::new(error)))?;
-            let cloned = can_clone
-                && try_reflink_copy(&src_path, target.path())
-                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
-            if !cloned {
-                match platform_copy_blocking(&src_path, target.path()) {
-                    Ok(_) => {}
-                    Err(error) if error.should_fallback_to_streaming() => {
-                        stream_file_copy_blocking(&src_path, target.path())
-                            .map_err(|error| BackendError::Internal(Box::new(error)))?;
+            #[cfg(not(windows))]
+            {
+                let cloned = can_clone
+                    && try_reflink_copy(&src_path, target.path())
+                        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+                if !cloned {
+                    match platform_copy_blocking(&src_path, target.path()) {
+                        Ok(_) => {}
+                        Err(error) if error.should_fallback_to_streaming() => {
+                            stream_file_copy_blocking(&src_path, target.path())
+                                .map_err(|error| BackendError::Internal(Box::new(error)))?;
+                        }
+                        Err(error) => return Err(BackendError::Internal(Box::new(error))),
                     }
-                    Err(error) => return Err(BackendError::Internal(Box::new(error))),
                 }
             }
-            install(target)
+            let id = target.install_id(&options.on_conflict);
+            target
+                .install(&dst_path, &options.on_conflict)
+                .map(|path| (path, id))
         })
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))??;

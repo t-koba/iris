@@ -859,66 +859,70 @@ async fn cancelled_overwrite_preserves_existing_destination() {
 
     let temp = TempDir::new().expect("tempdir");
     let backend_id = BackendId("overwrite-cancel-test".into());
-    let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
-    let destination = file_ref(&backend_id, "dst.txt");
-    let destination_path = temp.path().join("dst.txt");
-    std::fs::write(&destination_path, b"original bytes").expect("existing destination");
-    #[cfg(unix)]
-    std::fs::set_permissions(&destination_path, std::fs::Permissions::from_mode(0o600))
-        .expect("restrictive mode");
-    let started = std::sync::Arc::new(tokio::sync::Notify::new());
-    let reader = PartialThenWaitingReader {
-        started: std::sync::Arc::clone(&started),
-        emitted_partial: false,
-        signaled_wait: false,
-    };
-    let task = tokio::spawn(async move {
-        adapter
-            .write_from_reader(
-                &destination,
-                Box::pin(reader),
-                None,
-                ConflictResolution::Overwrite,
-            )
+    for adapter in [
+        LocalFsAdapter::new(temp.path().into(), backend_id.clone()),
+        LocalFsAdapter::nfs_mount(temp.path().into(), backend_id.clone()),
+    ] {
+        let destination = file_ref(&backend_id, "dst.txt");
+        let destination_path = temp.path().join("dst.txt");
+        std::fs::write(&destination_path, b"original bytes").expect("existing destination");
+        #[cfg(unix)]
+        std::fs::set_permissions(&destination_path, std::fs::Permissions::from_mode(0o600))
+            .expect("restrictive mode");
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let reader = PartialThenWaitingReader {
+            started: std::sync::Arc::clone(&started),
+            emitted_partial: false,
+            signaled_wait: false,
+        };
+        let task = tokio::spawn(async move {
+            adapter
+                .write_from_reader(
+                    &destination,
+                    Box::pin(reader),
+                    None,
+                    ConflictResolution::Overwrite,
+                )
+                .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
             .await
-    });
+            .expect("overwrite stream should block after partial input");
+        assert_eq!(
+            std::fs::read(&destination_path).expect("destination during write"),
+            b"original bytes",
+            "a streamed overwrite must preserve the existing destination until install"
+        );
 
-    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
-        .await
-        .expect("overwrite stream should block after partial input");
-    assert_eq!(
-        std::fs::read(&destination_path).expect("destination during write"),
-        b"original bytes",
-        "a streamed overwrite must preserve the existing destination until install"
-    );
-
-    task.abort();
-    assert!(task
-        .await
-        .expect_err("aborted overwrite task")
-        .is_cancelled());
-    assert_eq!(
-        std::fs::read(&destination_path).expect("destination after cancel"),
-        b"original bytes",
-        "cancelling an overwrite must preserve existing destination contents"
-    );
-    #[cfg(unix)]
-    assert_eq!(
-        std::fs::metadata(&destination_path)
-            .expect("metadata after cancel")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600,
-        "cancelling an overwrite must preserve restrictive mode"
-    );
-    assert_eq!(
-        std::fs::read_dir(temp.path())
-            .expect("list after cancel")
-            .count(),
-        1,
-        "cancelling an overwrite must remove its staging directory"
-    );
+        task.abort();
+        assert!(task
+            .await
+            .expect_err("aborted overwrite task")
+            .is_cancelled());
+        assert_eq!(
+            std::fs::read(&destination_path).expect("destination after cancel"),
+            b"original bytes",
+            "cancelling an overwrite must preserve existing destination contents"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::metadata(&destination_path)
+                .expect("metadata after cancel")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "cancelling an overwrite must preserve restrictive mode"
+        );
+        assert_eq!(
+            std::fs::read_dir(temp.path())
+                .expect("list after cancel")
+                .count(),
+            1,
+            "cancelling an overwrite must remove its staging directory"
+        );
+    }
 }
 
 #[cfg(unix)]
