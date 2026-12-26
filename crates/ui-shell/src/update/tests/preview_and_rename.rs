@@ -214,11 +214,28 @@ async fn preview_loads_exact_same_name_object_and_ignores_stale_results() {
     assert_eq!(state.preview_target_key.as_ref(), Some(&second_key));
 
     // The version and full key independently guard completion.
-    for (version, key) in [(old_version, second_key), (version, first_key)] {
+    for (version, key) in [(old_version, second_key.clone()), (version, first_key)] {
         let _ = update(&mut state, Message::PreviewLoaded(version, key, None));
         assert!(state.preview_loading);
         assert!(!state.preview_failed);
     }
+
+    // A partial image keeps the same request loading until the final result.
+    let _ = update(
+        &mut state,
+        Message::PreviewImageLoaded(version, second_key.clone(), Some(second_thumb.clone())),
+    );
+    assert!(state.preview_loading);
+    assert!(matches!(state.preview_data,
+        Some(crate::state::PreviewData::Image { handle: Some(ref handle), .. }) if handle == &second_thumb
+    ));
+    let _ = update(
+        &mut state,
+        Message::PreviewImageLoaded(old_version, second_key.clone(), None),
+    );
+    assert!(matches!(state.preview_data,
+        Some(crate::state::PreviewData::Image { handle: Some(ref handle), .. }) if handle == &second_thumb
+    ));
 
     // The real load uses the cache for video, so no backend or IO is needed.
     let load = update(&mut state, Message::PreviewDebounced(version));

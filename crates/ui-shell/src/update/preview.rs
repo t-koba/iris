@@ -1,10 +1,12 @@
 use crate::messages::Message;
 use crate::runtime::{app_runtime, AppRuntime};
 use crate::state::{AppState, EntryCacheStamp, FolderStats, PreviewData, ThumbnailCacheKey};
+use iced::futures::{channel::mpsc, SinkExt};
+use iced::stream;
 use iced::widget::image as iced_image;
 use iced::Task;
 use iris_core_domain::media::MediaFormat;
-use iris_core_domain::types::object::ObjectRef;
+use iris_core_domain::types::object::{ObjectKey, ObjectRef};
 use iris_core_domain::types::thumbnail::{
     ImageFormat, ThumbnailHint, ThumbnailResult, ThumbnailSource,
 };
@@ -148,14 +150,25 @@ pub fn start_preview_load(state: &mut AppState, version: u64) -> Task<Message> {
         .get(&crate::state::ThumbnailCacheKey::from_entry(preview_entry))
         .map(|thumbnail| thumbnail.handle.clone());
 
-    let load = Task::perform(
-        preview_load_future(
-            preview_entry.object_ref.clone(),
-            mode,
-            cached_thumbnail,
-            preview_entry.size,
-        ),
-        move |data| Message::PreviewLoaded(version, key, data),
+    let object_ref = preview_entry.object_ref.clone();
+    let size = preview_entry.size;
+    let unknown_file_type = crate::i18n::tr("preview-unknown-file-type");
+    let load = Task::run(
+        stream::channel::<Message>(2, move |mut output: mpsc::Sender<Message>| async move {
+            let data = load_preview_data(
+                object_ref,
+                mode,
+                cached_thumbnail,
+                unknown_file_type,
+                size,
+                Some((version, key.clone(), output.clone())),
+            )
+            .await;
+            let _ = output
+                .send(Message::PreviewLoaded(version, key, data))
+                .await;
+        }),
+        |message| message,
     );
     replace_preview_task(state, load)
 }
@@ -168,7 +181,14 @@ fn preview_load_future(
 ) -> impl Future<Output = Option<PreviewData>> + Send {
     // Resolve the fallback on the UI thread before the preview future can be polled.
     let unknown_file_type = crate::i18n::tr("preview-unknown-file-type");
-    load_preview_data(object_ref, mode, cached_thumbnail, unknown_file_type, size)
+    load_preview_data(
+        object_ref,
+        mode,
+        cached_thumbnail,
+        unknown_file_type,
+        size,
+        None,
+    )
 }
 
 async fn load_preview_thumbnail(
@@ -278,6 +298,7 @@ async fn load_preview_data(
     cached_thumbnail: Option<iced_image::Handle>,
     unknown_file_type: String,
     size: Option<u64>,
+    image_progress: Option<(u64, ObjectKey, mpsc::Sender<Message>)>,
 ) -> Option<PreviewData> {
     object_ref.ensure_operable().ok()?;
     let path = object_ref.display_path.clone();
@@ -295,6 +316,17 @@ async fn load_preview_data(
         } else {
             None
         };
+        if mode.wants_visual && mode.wants_metadata {
+            if let Some((progress_version, progress_key, mut progress)) = image_progress {
+                let _ = progress
+                    .send(Message::PreviewImageLoaded(
+                        progress_version,
+                        progress_key,
+                        handle.clone(),
+                    ))
+                    .await;
+            }
+        }
         let metadata = if mode.wants_metadata {
             app_runtime().extract_image_metadata(&object_ref).await
         } else {

@@ -298,6 +298,30 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 state.preview_data = data;
             }
         }
+        Message::PreviewImageLoaded(version, key, handle) => {
+            // The same task still owes the final result; keep loading.
+            if state.preview_request_version == version
+                && state.preview_target_key.as_ref() == Some(&key)
+                && state.preview_loading
+            {
+                match &mut state.preview_data {
+                    Some(crate::state::PreviewData::Image {
+                        handle: current, ..
+                    }) => {
+                        *current = handle;
+                    }
+                    _ => {
+                        state.preview_data = Some(crate::state::PreviewData::Image {
+                            handle,
+                            width: None,
+                            height: None,
+                            media: Default::default(),
+                            exif_data: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
         Message::DismissNotification(id) => {
             state.remove_notification(id);
         }

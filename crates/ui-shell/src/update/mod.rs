@@ -344,6 +344,7 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         | Message::TogglePropertiesPanel
         | Message::PreviewDebounced(..)
         | Message::PreviewLoaded(..)
+        | Message::PreviewImageLoaded(..)
         | Message::DismissNotification(..)
         | Message::PruneExpiredNotifications
         | Message::NotificationChoice(..)

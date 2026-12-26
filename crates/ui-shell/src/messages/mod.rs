@@ -470,6 +470,8 @@ pub enum Message {
     PreviewDebounced(u64),
     /// Carries the request version so stale async completions can be ignored.
     PreviewLoaded(u64, ObjectKey, Option<PreviewData>),
+    /// A ready image for the same request, before Properties metadata arrives.
+    PreviewImageLoaded(u64, ObjectKey, Option<iced_image::Handle>),
     SetPreviewPosition(PreviewPosition),
     SetPropertiesPosition(crate::state::PropertiesPosition),
     ConfigFileChanged,
