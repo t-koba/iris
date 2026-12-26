@@ -516,6 +516,13 @@ impl RetainedMoveProposal {
         })
     }
 
+    pub fn set_stage_transport(
+        &mut self,
+        transport: impl iris_backends::localfs::adapter::StageTransport + 'static,
+    ) {
+        self.reservation.set_stage_transport(transport);
+    }
+
     /// Escaped physical source, reserved destination and previewed
     /// recovery sibling directory. Nothing here is created or locked
     /// beyond the proposal itself.

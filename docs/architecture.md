@@ -251,7 +251,7 @@ Windows x64 でも、CI の Windows ランナー呼び出しに限り `scripts/w
 
 Move を実行できるのは、転送元が強い ETag と条件付き削除を提供するか、転送元を不変に固定できる場合だけです。LocalFS はパス指定の削除をコピー済みのファイルに結び付けられないため、バックエンド間の Move はコピー前に拒否します。同じバックエンド内の名前変更、通常のコピー、明示的な削除は利用できます。
 
-Windows 上に限り例外として、2 つのローカル接続間で通常ファイル 1 件だけを移動する場合は、上記の拒否ではなく保持付き
+Windows でローカル NTFS から別の NTFS または SFTP マッピング付き共有ドライブへ通常ファイル 1 件を移動する場合は、保持付き
 Move を使います。Iris は転送元を固定し、宛先を予約してから、転送元・宛先と転送元脇に作る新しい非公開の回復フォルダを示して確認を求め、
 上書きせずにコピーして宛先を検証した後、原本を転送元脇のそのフォルダに残して移動をジャーナルに記録します。再試行では改めて確認を求め、
 通常のコピー削除には切り替えません。保持した原本の削除は
@@ -441,7 +441,9 @@ conditional-trash contract or an immutable pinned-source contract; otherwise met
 selection refuses the move before writing. Native rename, ordinary copy, and explicit
 delete remain available.
 
-The internal Windows retention prototype consumes the local adapter’s live NTFS
+A Windows retained upload resolves a mapped drive to its UNC share root and holds each plain destination directory through verification. Consent names the physical destination, not the drive alias. Only the staged payload uses SSH; the installed file is read back through the mount before retention. Source and recovery paths still require local NTFS volume GUIDs.
+
+Windows retention consumes the local adapter’s live NTFS
 file and ancestry handles once, without reopening the source. It checks the
 entry key, backend and handle identity and pins the selected sibling directory.
 Explicit setup can create one caller-named folder relative to the pinned

@@ -677,7 +677,19 @@ impl AppRuntime {
         // relay on all platforms; Retry routes to fresh consent.
         if is_move && context.retained_move {
             #[cfg(windows)]
-            if let Some(proposal) = self.take_retained_move_proposal(context.job_id) {
+            if let Some(mut proposal) = self.take_retained_move_proposal(context.job_id) {
+                if let Some(upload) = self
+                    .retained_upload(
+                        context.job_id,
+                        control.cancel_token(),
+                        src_path,
+                        dst,
+                        proposal.review().1,
+                    )
+                    .await
+                {
+                    proposal.set_stage_transport(upload);
+                }
                 let result = proposal
                     .confirm(control, progress_tx)
                     .await

@@ -100,6 +100,37 @@ impl AppRuntime {
         })
     }
 
+    /// The consent dialog names the held physical parent. Only rebase the
+    /// transport's stage lookup, never the destination or its reservation.
+    #[cfg(windows)]
+    pub(super) async fn retained_upload(
+        &self,
+        job: &JobId,
+        cancel: CancellationToken,
+        source: &Path,
+        destination: &Path,
+        reserved: &Path,
+    ) -> Option<Upload> {
+        let (Some(mut mapping), None) = self.lookup_transport_mappings(destination, source) else {
+            return None;
+        };
+        mapping.validate().ok()?;
+        let remote_parent = mapping.remote_path_for(destination.parent()?)?;
+        let physical_parent = reserved.parent()?.to_str()?;
+        let client = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            client = self.mapped_client(job, &cancel, &mapping) => client?,
+        };
+        mapping.local_mount_path = physical_parent.to_owned();
+        mapping.remote_base_path = remote_parent;
+        Some(Upload {
+            mapping,
+            client,
+            cancel,
+        })
+    }
+
     async fn mapped_client(
         &self,
         job: &JobId,

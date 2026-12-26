@@ -788,6 +788,24 @@ jobs:
       - name: Windows retained Move proposal regressions
         run: "cargo test -p iris-transfer --lib --locked retained_proposal_ -- --show-output"
 
+      - name: Windows retained upload to a mapped SMB drive
+        shell: pwsh
+        run: |
+          $name = 'iris-' + [guid]::NewGuid().ToString('N')
+          $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP $name)
+          $account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+          try {
+            New-SmbShare -Name $name -Path $dir.FullName -FullAccess $account -Temporary -ErrorAction Stop | Out-Null
+            try {
+              New-SmbMapping -LocalPath 'Q:' -RemotePath "\\localhost\$name" -Persistent $false -ErrorAction Stop | Out-Null
+              try {
+                $env:IRIS_TEST_SHARE_DRIVE = 'Q:\'
+                cargo test -p iris-transfer --lib --locked retained_proposal_success_restores_after_restart -- --show-output
+                if ($LASTEXITCODE) { throw 'Mapped upload and restore failed' }
+              } finally { Remove-SmbMapping -LocalPath 'Q:' -Force }
+            } finally { Remove-SmbShare -Name $name -Force }
+          } finally { Remove-Item $dir.FullName -Recurse -Force }
+
       - name: Windows retained Jobs regressions
         shell: bash
         run: |

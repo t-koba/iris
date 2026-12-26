@@ -712,19 +712,14 @@ impl BackendAdapter for LocalFsAdapter {
     }
 
     fn capabilities(&self) -> CapabilitySet {
-        let capabilities = localfs_capabilities(
+        let mut capabilities = localfs_capabilities(
             self.can_clone,
             self.network_mount,
             self.pinned_root_id.is_some(),
         );
-        if self.network_mount {
-            CapabilitySet {
-                can_range_write: false,
-                can_trash: false,
-                ..capabilities
-            }
-        } else {
-            capabilities
-        }
+        // A stream transport owns its own request window, even for large files.
+        capabilities.can_range_write &= self.transport.is_none() && !self.network_mount;
+        capabilities.can_trash &= !self.network_mount;
+        capabilities
     }
 }

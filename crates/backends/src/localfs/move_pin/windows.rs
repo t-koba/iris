@@ -210,7 +210,13 @@ pub fn require_ntfs_volume(handle: &File) -> io::Result<()> {
 pub fn final_path_by_handle(handle: &File) -> io::Result<String> {
     // Shares have no volume GUID path, even when mapped to a drive letter.
     // Require this namespace on both calls, without a DOS fallback.
-    let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_GUID;
+    let path = normalized_path(handle, VOLUME_NAME_GUID)?;
+    volume_guid_root(&path)?;
+    Ok(path)
+}
+
+fn normalized_path(handle: &File, volume: u32) -> io::Result<String> {
+    let flags = FILE_NAME_NORMALIZED | volume;
     // SAFETY: the first call queries with a null, zero-length buffer; the
     // second receives storage sized from that result plus a terminator.
     let (written, buf) = unsafe {
@@ -237,7 +243,6 @@ pub fn final_path_by_handle(handle: &File) -> io::Result<String> {
             format!("final handle path is not valid UTF-16: {error}"),
         )
     })?;
-    volume_guid_root(&path)?;
     Ok(path)
 }
 
@@ -854,7 +859,14 @@ pub struct MoveDestinationReservation {
 }
 
 impl MoveDestinationReservation {
-    /// Borrow the GUID-rooted adapter and its exact entry for a no-replace relay.
+    pub fn set_stage_transport(
+        &mut self,
+        transport: impl crate::localfs::adapter::StageTransport + 'static,
+    ) {
+        self.adapter.transport = Some(Box::new(transport));
+    }
+
+    /// Borrow the physical adapter and its exact entry for a no-replace relay.
     /// Keep this reservation alive through verification; the leaf is not locked.
     pub fn relay_target(&self) -> (&LocalFsAdapter, &ObjectRef) {
         (&self.adapter, &self.leaf)
@@ -865,11 +877,55 @@ impl MoveDestinationReservation {
     }
 }
 
+/// Only a destination may use a share. Bind the mapped drive to its actual
+/// UNC share root, then open each parent by UNC so remapping the drive after
+/// consent cannot redirect the write. Never put a share in the recovery log.
+fn share_parent(
+    root: &Path,
+    relative: &Path,
+    expected: &StableId,
+) -> io::Result<(PathBuf, Vec<File>)> {
+    use std::path::Prefix;
+    use windows_sys::Win32::Storage::FileSystem::VOLUME_NAME_DOS;
+    validate_relative_components(relative)?;
+    let drive = pin_directory(root)?;
+    require_plain_directory(&drive)?;
+    let mut path = PathBuf::from(normalized_path(&drive, VOLUME_NAME_DOS)?);
+    if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimUNC(..)))
+        || path.parent().is_some()
+        || stable_id_string(&drive)? != expected.0
+    {
+        return Err(io::Error::other("expected the selected mapped share root"));
+    }
+    let mut chain = vec![drive];
+    let mut components = relative.iter().peekable();
+    loop {
+        let held = pin_directory(&path)?;
+        require_plain_directory(&held)?;
+        let id = stable_id_string(&held)?;
+        if (chain.len() == 1 && id != expected.0)
+            || volume_of_stable_id(&id) != volume_of_stable_id(&expected.0)
+            || Path::new(&normalized_path(&held, VOLUME_NAME_DOS)?) != path
+        {
+            return Err(io::Error::other("mapped share destination changed"));
+        }
+        chain.push(held);
+        let Some(name) = components.next() else {
+            return Err(io::Error::other("missing file name"));
+        };
+        if components.peek().is_none() {
+            return Ok((path, chain));
+        }
+        path.push(name);
+    }
+}
+
 pub(in crate::localfs) fn reserve_move_destination(
     root: &Path,
     relative: &Path,
     expected_root: &StableId,
     backend_id: &BackendId,
+    mapped_share: bool,
 ) -> Result<MoveDestinationReservation, BackendError> {
     let leaf = relative
         .file_name()
@@ -881,22 +937,31 @@ pub(in crate::localfs) fn reserve_move_destination(
         .ok_or(BackendError::Unsupported {
             operation: "invalid move destination name",
         })?;
-    let held = retain_parent(
-        root,
-        relative,
-        &PinPurpose::Move(None),
-        Some(expected_root),
-        None,
-    )?;
-    let parent = PathBuf::from(held.prev_dir_final);
+    let (parent, chain, ancestors) = if mapped_share {
+        let (parent, chain) = share_parent(root, relative, expected_root).map_err(map_pin_error)?;
+        (parent, chain, Vec::new())
+    } else {
+        let held = retain_parent(
+            root,
+            relative,
+            &PinPurpose::Move(None),
+            Some(expected_root),
+            None,
+        )?;
+        (
+            PathBuf::from(held.prev_dir_final),
+            held.chain,
+            held.ancestors,
+        )
+    };
     let path = parent.join(leaf);
     let adapter = LocalFsAdapter::new(parent, backend_id.clone());
     let leaf = adapter.make_object_ref(&path, None)?;
     Ok(MoveDestinationReservation {
         adapter,
         leaf,
-        _chain: held.chain,
-        _ancestors: held.ancestors,
+        _chain: chain,
+        _ancestors: ancestors,
         path,
     })
 }

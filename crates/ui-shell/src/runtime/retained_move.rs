@@ -4,7 +4,7 @@
 //! `can_conditional_trash` stay false). This module gates the single-file
 //! local-to-local retained flow behind explicit conditions plus `cfg(windows)`:
 //! exactly one regular source file moving between concrete `LocalFsAdapter`s,
-//! destination NTFS-reservable and not network/virtual. The proposal is captured
+//! destination reservable on NTFS or an explicitly mapped share. The proposal is captured
 //! before the prompt, owned by `AppRuntime` keyed by prompt/job identity, and
 //! consumed with its `TransferControl`/progress and `Fail` semantics.
 
@@ -282,13 +282,17 @@ async fn prepare_retained_proposal_inner(
     let relative = dst_path
         .strip_prefix(&dst_resolved.root_path)
         .map_err(|error| error.to_string())?;
-    let reservation = dst_adapter
-        .reserve_move_destination(relative)
-        .map_err(|error| error.to_string())?;
+    let reservation = if runtime.has_remote_destination_transport_mapping(dst_path) {
+        dst_adapter.reserve_share_destination(relative)
+    } else {
+        dst_adapter.reserve_move_destination(relative)
+    }
+    .map_err(|error| error.to_string())?;
+    let selected = runtime.source_object_ref(source, &src_resolved)?;
     let store = std::sync::Arc::clone(&runtime.job_store);
     let proposal = iris_transfer::executor::RetainedMoveProposal::propose(
         src_adapter,
-        source,
+        &selected,
         store,
         reservation,
     )

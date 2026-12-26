@@ -487,7 +487,26 @@ async fn retained_proposal_competing_destination_keeps_source() {
 async fn retained_proposal_success_restores_after_restart() {
     let (source_root, dest_root, source, unpinned, held, store, payload) =
         proposal_parts(None).await;
-    let proposal = RetainedMoveProposal::propose(source, &unpinned, store.clone(), held)
+    // CI supplies a disposable mapped SMB drive. Keep the same lifecycle
+    // assertions (including restart recovery) as a local destination.
+    let (dest_root, held) = if let Some(root) = std::env::var_os("IRIS_TEST_SHARE_DRIVE") {
+        drop(held);
+        let root = std::path::PathBuf::from(root);
+        let dir = tempfile::tempdir_in(&root).unwrap();
+        fs::create_dir(dir.path().join("parent")).await.unwrap();
+        let relative = dir
+            .path()
+            .strip_prefix(&root)
+            .unwrap()
+            .join("parent/moved.bin");
+        let reservation = LocalFsAdapter::new(root, BackendId("local-pin-dst".into()))
+            .reserve_share_destination(&relative)
+            .unwrap();
+        (dir, reservation)
+    } else {
+        (dest_root, held)
+    };
+    let mut proposal = RetainedMoveProposal::propose(source, &unpinned, store.clone(), held)
         .await
         .unwrap();
     let (_, destination, sibling) = proposal.review();
@@ -497,10 +516,29 @@ async fn retained_proposal_success_restores_after_restart() {
     );
     let sibling = sibling.to_owned();
     assert!(!sibling.try_exists().unwrap());
+    struct Upload(Arc<AtomicU32>);
+    #[async_trait]
+    impl iris_backends::localfs::adapter::StageTransport for Upload {
+        async fn try_write(
+            &self,
+            _path: &std::path::Path,
+            stage: &mut tokio::fs::File,
+            mut reader: std::pin::Pin<&mut (dyn tokio::io::AsyncRead + Send)>,
+            length: u64,
+        ) -> std::io::Result<bool> {
+            assert_eq!(tokio::io::copy(&mut reader, stage).await?, length);
+            stage.sync_all().await?;
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+    let uploads = Arc::new(AtomicU32::new(0));
+    proposal.set_stage_transport(Upload(uploads.clone()));
     let control = TransferControl::new();
     let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
     let result = proposal.confirm(&control, &tx).await.unwrap();
     assert!(result.removed_pinned_source);
+    assert_eq!(uploads.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(!source_root.path().join("source.bin").try_exists().unwrap());
     assert_eq!(
         fs::read(dest_root.path().join("parent/moved.bin"))

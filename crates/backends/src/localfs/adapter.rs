@@ -86,7 +86,7 @@ pub struct LocalFsAdapter {
     can_clone: bool,
     /// NFS mount: no trash, range writes, reflink or unverified no-replace mutations.
     network_mount: bool,
-    transport: Option<Box<dyn StageTransport>>,
+    pub(super) transport: Option<Box<dyn StageTransport>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     verification: Option<std::sync::Arc<super::verified_move::VerifiedMove>>,
     ticket_counter: AtomicU64,
@@ -274,6 +274,23 @@ impl LocalFsAdapter {
         &self,
         relative: &Path,
     ) -> Result<move_pin::windows::MoveDestinationReservation, BackendError> {
+        self.reserve_destination(relative, false)
+    }
+
+    #[cfg(windows)]
+    pub fn reserve_share_destination(
+        &self,
+        relative: &Path,
+    ) -> Result<move_pin::windows::MoveDestinationReservation, BackendError> {
+        self.reserve_destination(relative, true)
+    }
+
+    #[cfg(windows)]
+    fn reserve_destination(
+        &self,
+        relative: &Path,
+        share: bool,
+    ) -> Result<move_pin::windows::MoveDestinationReservation, BackendError> {
         let expected = self
             .pinned_root_id
             .as_ref()
@@ -286,6 +303,7 @@ impl LocalFsAdapter {
             relative,
             expected,
             &self.backend_id,
+            share,
         )
     }
 

@@ -623,7 +623,7 @@ fn dispatch_pending_item(
 }
 
 /// Windows-only retained Move entry: exactly one regular local file between concrete
-/// `LocalFsAdapter`s with an NTFS-reservable destination. Captures the proposal
+/// `LocalFsAdapter`s with a reservable destination. Captures the proposal
 /// before the prompt; the non-Clone proposal stays in `AppRuntime` keyed by job
 /// identity while the dialog only holds Clone review strings.
 #[cfg(windows)]
