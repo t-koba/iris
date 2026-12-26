@@ -140,12 +140,6 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "beta-1"):
             notices.apache_package_rows(row, packages, roots, evidence)
 
-    def test_canonical_mit_text_cannot_replace_missing_package_evidence(self):
-        self.license_path.unlink()
-        self.data["licenses"][0].update(text="Canonical MIT terms\n", source_path=None)
-        with self.assertRaisesRegex(ValueError, "no package or pinned upstream source.*alpha 1.0.0"):
-            notices.render(self.data, TARGET, self.tree_output)
-
     def test_unresolved_pinned_crate_is_named_and_rejected(self):
         self.license_path.unlink()
         commit = "b" * 40
@@ -178,8 +172,15 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         _, manifest = notices.render(self.data, TARGET, tree)
         self.assertEqual(manifest["license_texts"][0]["package_ids"], [self.package_id, package["id"]])
         (self.root / "beta/COPYING").write_bytes(b"different holder")
-        with self.assertRaisesRegex(ValueError, "matching MIT license file for beta 1.0.0"):
+        self.data["licenses"].append(dict(row, source_path=None, text="Canonical MIT terms"))
+        self.license_path.unlink()
+        with self.assertRaises(ValueError) as caught:
             notices.render(self.data, TARGET, tree)
+        message = str(caught.exception)
+        self.assertIn("matching MIT license file for beta 1.0.0", message)
+        for name in ("alpha", "beta"):
+            self.assertIn(f"MIT: no package or pinned upstream source for {name} 1.0.0", message)
+        self.assertNotIn("build 1.0.0", message)
 
     def test_unresolved_license_template_fails_closed(self):
         text = "Copyright (c) <year> <copyright holders>"

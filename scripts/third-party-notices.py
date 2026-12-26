@@ -515,6 +515,7 @@ def apache_package_rows(row: dict, packages: dict, roots: dict, evidence: dict) 
     """Split cargo-about's shared canonical fallback by actual shipped evidence."""
     rows = {}
     grants = []
+    missing = []
     shared_terms = None
     for usage in sorted(row["used_by"], key=lambda item: item["crate"]["id"]):
         package_id = usage["crate"]["id"]
@@ -549,7 +550,8 @@ def apache_package_rows(row: dict, packages: dict, roots: dict, evidence: dict) 
             resolved["used_by"].append(usage)
             break
         else:
-            raise ValueError(f"no verified Apache license or pinned alternative for {key}")
+            missing.append(key)
+    require(not missing, "no verified Apache license or pinned alternative for " + ", ".join(missing))
     if grants:
         require(shared_terms is not None, "Apache package grants require complete packaged terms")
         rows[shared_terms]["used_by"].extend(grants)
@@ -601,10 +603,8 @@ def parse_about_data(data: dict, target: str, tree_output: str) -> tuple[list[di
                     "id": package_id, "name": name, "version": version,
                     "declared_license": expression,
                 }
-    missing = runtime_ids - reported.keys()
-    require(not missing, "cargo-about omitted linked runtime dependency packages: " + ", ".join(
-        f"{packages_by_id[package_id]['name']} {packages_by_id[package_id]['version']}"
-        for package_id in sorted(missing)))
+    problems = {f"cargo-about omitted {packages_by_id[key]['name']} {packages_by_id[key]['version']}"
+                for key in runtime_ids - reported.keys()}
     packages = sorted(reported.values(), key=lambda row: (row["name"].casefold(), row["version"], row["id"]))
     package_ids = set(reported)
     package_license_ids = {package_id: set() for package_id in package_ids}
@@ -613,10 +613,11 @@ def parse_about_data(data: dict, target: str, tree_output: str) -> tuple[list[di
 
     def record(row, kind, members):
         license_id, text = row["id"], row["text"]
-        require(text not in ("TODO", "UNLICENSED") and not re.search(
-            r"<\s*(?:year|copyright\s+holders?|copyright\s+holder)\s*>", text, re.I),
-            "unresolved license placeholder for dependency package(s): " + ", ".join(
-                f"{reported[key]['name']} {reported[key]['version']}" for key in sorted(members)))
+        if text in ("TODO", "UNLICENSED") or re.search(
+                r"<\s*(?:year|copyright\s+holders?|copyright\s+holder)\s*>", text, re.I):
+            problems.update(f"unresolved license placeholder ({license_id}) for "
+                            f"{reported[key]['name']} {reported[key]['version']}" for key in members)
+            return
         digest = sha256(text.encode())
         entry = texts.setdefault((license_id, digest), {
             "id": license_id, "sha256": digest, "source_sha256": digest,
@@ -634,7 +635,12 @@ def parse_about_data(data: dict, target: str, tree_output: str) -> tuple[list[di
         require(isinstance(license_id, str) and license_id.strip()
                 and isinstance(text, str) and text.strip(), "license text or package attribution is missing")
         if license_id == "Apache-2.0" and row.get("source_path") is None:
-            for part in apache_package_rows(row, reported, roots, policy["cargo_apache_package_evidence"]):
+            try:
+                parts = apache_package_rows(row, reported, roots, policy["cargo_apache_package_evidence"])
+            except ValueError as error:
+                problems.add(f"Apache-2.0: {error}")
+                continue
+            for part in parts:
                 record(part, "package-file", {use["crate"]["id"] for use in part["used_by"]})
             continue
 
@@ -649,30 +655,30 @@ def parse_about_data(data: dict, target: str, tree_output: str) -> tuple[list[di
             if (key, license_id, digest) in pinned:
                 kind = "upstream-git"
             elif row.get("source_path") is None:
-                require(license_id in policy["cargo_public_dedication_licenses"]
+                if (license_id in policy["cargo_public_dedication_licenses"]
                         and key in public_by_id and public_by_id[key]["license_id"] == license_id
-                        and package["declared_license"] == license_id,
-                        "license text has no package or pinned upstream source for dependency package: " + label)
-                kind = "canonical-public-dedication"
-            else:
-                require(any(path.read_bytes() == data for path in package_license_files(roots[key])),
-                        f"missing matching {license_id} license file for {label}")
+                        and package["declared_license"] == license_id):
+                    kind = "canonical-public-dedication"
+                else:
+                    problems.add(f"{license_id}: no package or pinned upstream source for {label}")
+            elif not any(path.read_bytes() == data for path in package_license_files(roots[key])):
+                problems.add(f"missing matching {license_id} license file for {label}")
         record(row, kind, members)
-    license_texts = list(texts.values())
-    require(all(package_license_ids[package_id] for package_id in package_ids),
-            "a linked runtime dependency has no resolved license text")
     for clarification in clarifications:
-        require(clarification["license_id"] in package_license_ids[clarification["package_id"]],
-                f"clarified license is absent from cargo-about output: {clarification['name']} {clarification['version']}")
         primary = texts.get((clarification["license_id"], clarification["sha256"]))
         label = f"{clarification['name']} {clarification['version']}"
-        require(primary and clarification["package_id"] in primary["package_ids"],
-                f"upstream license text does not match its pinned bytes: {label}")
+        if not primary or clarification["package_id"] not in primary["package_ids"]:
+            problems.add(f"{clarification['license_id']}: upstream license text does not match its pinned bytes: {label}")
         # Reuse an exact historical notice already supplied by a linked package.
         if digest := clarification["inherited_sha256"]:
             inherited = texts.get((clarification["license_id"], digest))
-            require(inherited is not None, f"missing inherited license text: {label}")
+            if inherited is None:
+                problems.add(f"missing inherited license text: {label}")
+                continue
             inherited["package_ids"] = sorted(set(inherited["package_ids"]) | {clarification["package_id"]})
+    require(not problems, "unverified dependency notices: " + "; ".join(sorted(problems)))
+    require(all(package_license_ids.values()), "a linked runtime dependency has no resolved license text")
+    license_texts = list(texts.values())
     packages = [dict(package, license_ids=sorted(package_license_ids[package["id"]]))
                 for package in packages]
     license_texts.sort(key=lambda row: (row["id"].casefold(), row["id"], row["sha256"]))
