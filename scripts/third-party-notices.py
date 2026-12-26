@@ -360,6 +360,7 @@ def source_file(source: str, used_by: list[str], roots: dict[str, Path], names: 
 
 
 def collect_package_notices(package_ids: set[str], catalog: dict) -> list[dict]:
+    embedded = json.loads(POLICY.read_text(encoding="utf-8"))["cargo_embedded_notices"]
     packages_by_id = {package["id"]: package for package in catalog.get("packages", [])}
     require(package_ids <= packages_by_id.keys(), "Cargo notice packages are absent from the package catalog")
     result = []
@@ -370,24 +371,36 @@ def collect_package_notices(package_ids: set[str], catalog: dict) -> list[dict]:
         root = package_root(package)
         require(root.is_dir() and not root.is_symlink(),
                 f"dependency source is unavailable for {package['name']} {package['version']}")
-        for path in sorted(root.iterdir(), key=lambda item: item.name.casefold()):
-            upper = path.name.upper()
-            is_notice = upper in NOTICE_NAMES or any(
-                upper.startswith(name + ".") for name in NOTICE_NAMES)
-            if not is_notice or path.is_symlink() or not path.is_file():
-                continue
+        files = {path.name: path for path in root.iterdir()
+                 if path.name.upper().split(".", 1)[0] in NOTICE_NAMES
+                 and not path.is_symlink() and path.is_file()}
+        # Vendored runtime code can have separate terms from its Rust wrapper.
+        # Do not sweep in unrelated test fixtures and build tools recursively.
+        pin = embedded.get(package["name"])
+        if pin is not None:
+            require(pin["version"] == package["version"] and pin["files"],
+                    f"review embedded notices for {package['name']} {package['version']}")
+            for name in pin["files"]:
+                path = root / safe_artifact_path(name)
+                require(path.resolve().is_relative_to(root.resolve()) and path.is_file()
+                        and not path.is_symlink(), f"missing embedded notice: {package['name']} {name}")
+                files[name] = path
+        for name, path in sorted(files.items()):
             data = path.read_bytes()
+            digest = sha256(data)
+            if pin and name in pin["files"]:
+                require(digest == pin["files"][name], f"changed embedded notice: {package['name']} {name}")
             try:
-                data.decode("utf-8")
+                text = data.decode("utf-8")
             except UnicodeDecodeError as error:
-                raise ValueError(f"non-UTF-8 notice in {package['name']} {package['version']}: {path.name}") from error
+                raise ValueError(f"non-UTF-8 notice in {package['name']} {package['version']}: {name}") from error
             result.append({
                 "package_id": package_id,
                 "name": package["name"],
                 "version": package["version"],
-                "file": path.name,
-                "sha256": sha256(data),
-                "text": data.decode("utf-8"),
+                "file": name,
+                "sha256": digest,
+                "text": text,
             })
     return result
 

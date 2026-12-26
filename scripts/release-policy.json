@@ -118,6 +118,33 @@
     "macos": "Iris.app/Contents/Resources/THIRD-PARTY-NOTICES.txt",
     "windows": "Iris/THIRD-PARTY-NOTICES.txt"
   },
+  "cargo_embedded_notices": {
+    "libmimalloc-sys": {
+      "version": "0.1.49",
+      "files": {
+        "c_src/mimalloc/v3/LICENSE": "82ade5d7d9b029044b5fbbc326207fc47c2d44ee4dd71e8a559c36d728217de9"
+      }
+    },
+    "regex-syntax": {
+      "version": "0.8.12",
+      "files": {
+        "src/unicode_tables/LICENSE-UNICODE": "74db5baf44a41b1000312c673544b3374e4198af5605c7f9080a402cec42cfa3"
+      }
+    },
+    "ring": {
+      "version": "0.17.14",
+      "files": {
+        "src/polyfill/once_cell/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "third_party/fiat/LICENSE": "9eacbcb81be660840c714a560a9d65ba07913db98dd4baf969f78dd499fdd60f"
+      }
+    },
+    "wayland-protocols": {
+      "version": "0.32.13",
+      "files": {
+        "protocols/COPYING": "f1a2b233e8a9a71c40f4aa885be08a0842ac85bb8588703c1dd7e6e6502e3124"
+      }
+    }
+  },
   "cargo_apache_package_evidence": {
     "terms_sha256": "09ae9bf1886f530f7338889ef805f37b288ec6adedd1e1e32058921acf05a782",
     "grant_sha256": {

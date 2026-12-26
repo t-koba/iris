@@ -483,6 +483,14 @@ def cargo_notices(record, graph, policy, platform):
 
         notices = record.get("package_notices")
         require(isinstance(notices, list), "invalid package-provided NOTICE evidence")
+        required = {}
+        for package_id, package in package_by_id.items():
+            pin = policy["cargo_embedded_notices"].get(package["name"])
+            if pin is not None:
+                require(package["version"] == pin["version"] and pin["files"],
+                        "unreviewed embedded Cargo notices for " + package["name"])
+                for name, digest in pin["files"].items():
+                    required[package_id, name] = digest
         notice_keys = set()
         for notice in notices:
             require(isinstance(notice, dict)
@@ -490,13 +498,17 @@ def cargo_notices(record, graph, policy, platform):
                     and notice.get("package_id") in package_by_id
                     and notice.get("name") == package_by_id[notice["package_id"]]["name"]
                     and notice.get("version") == package_by_id[notice["package_id"]]["version"]
-                    and text(notice.get("file")) and "/" not in notice["file"] and "\\" not in notice["file"]
+                    and text(notice.get("file")) and "\\" not in notice["file"]
+                    and ("/" not in notice["file"] or (notice["package_id"], notice["file"]) in required)
                     and isinstance(notice.get("sha256"), str)
                     and re.fullmatch(r"[0-9a-f]{64}", notice["sha256"]) is not None,
                     "invalid package-provided NOTICE evidence")
             key = (notice["package_id"], notice["file"])
             require(key not in notice_keys, "duplicate package-provided NOTICE evidence")
             notice_keys.add(key)
+            if key in required:
+                require(notice["sha256"] == required[key], "changed embedded Cargo notice")
+        require(required.keys() <= notice_keys, "missing embedded Cargo notice")
 
         asset_config = load_json(ROOT / "packaging/third-party-notices/assets.json", 65536)
         require(isinstance(asset_config, dict) and asset_config.get("schema") == 1

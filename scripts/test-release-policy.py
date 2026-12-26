@@ -352,6 +352,9 @@ class Policy(unittest.TestCase):
     def test_cargo_notices_are_required_and_cover_the_runtime_graph(self):
         value = complete_report()
         self.assertEqual(module.validate(value, POLICY, WORKSPACE), [])
+        policy = dict(POLICY, cargo_embedded_notices={
+            "third": {"version": "0.4.0", "files": {"vendor/LICENSE": "a" * 64}}})
+        self.assertIn("missing embedded Cargo notice", " ".join(module.validate(value, policy, WORKSPACE)))
         value["records"] = [row for row in value["records"] if row["kind"] != "cargo-notices"]
         with self.assertRaisesRegex(ValueError, "missing/duplicate cargo-notices"):
             module.validate(value, POLICY, WORKSPACE)
