@@ -58,6 +58,9 @@ def synthetic_cargo_notice_record(graph, platform):
                 registry_checksum=resolved["registry_checksum"], source_commit=resolved["source_commit"],
                 file=resolved["file"], sha256=digest, source_note=resolved["source_note"],
             ))
+            if inherited := resolved.get("inherited_sha256"):
+                licenses.append(dict(id=resolved["license_id"], sha256=inherited, source_sha256=inherited,
+                                     source_kind="package-file", package_ids=[source["id"]]))
         elif dedication:
             license_ids = [dedication["license_id"]]
             digest = hashlib.sha256((dedication["package"] + " canonical dedication").encode()).hexdigest()

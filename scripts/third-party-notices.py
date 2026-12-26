@@ -60,7 +60,7 @@ def load_crate_config() -> dict:
     require(isinstance(policy.get("cargo_public_dedication_licenses"), list),
             "invalid public-dedication license policy")
     for row in config["clarifications"]:
-        require(isinstance(row, dict) and set(row) == {
+        require(isinstance(row, dict) and set(row) - {"inherited_sha256"} == {
             "package", "version", "targets", "repository", "package_commit", "registry_checksum",
             "source_commit", "file", "sha256", "license_id", "declared_expression", "source_note"
         }, "invalid pinned Cargo license clarification")
@@ -81,6 +81,11 @@ def load_crate_config() -> dict:
                 "invalid Cargo clarification source pin")
         require(row["repository"].startswith("https://github.com/"),
                 "Cargo clarification repository is not an HTTPS GitHub source")
+        if "inherited_sha256" in row:
+            digest = row["inherited_sha256"]
+            require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                    and digest != row["sha256"] and row["source_note"].strip(),
+                    "invalid inherited Cargo notice pin")
         safe_artifact_path(row["file"])
         require(row["package_commit"] == row["source_commit"] or row["source_note"].strip(),
                 "alternate upstream license source has no recorded basis")
@@ -206,6 +211,7 @@ def target_clarifications(target: str, catalog: dict) -> list[dict]:
             "repository": row["repository"], "package_commit": row["package_commit"],
             "registry_checksum": row["registry_checksum"], "source_commit": row["source_commit"],
             "file": row["file"], "sha256": row["sha256"], "source_note": row["source_note"],
+            "inherited_sha256": row.get("inherited_sha256"),
         })
     return result
 
@@ -673,12 +679,15 @@ def parse_about_data(data: dict, target: str, tree_output: str) -> tuple[list[di
     for clarification in clarifications:
         require(clarification["license_id"] in package_license_ids[clarification["package_id"]],
                 f"clarified license is absent from cargo-about output: {clarification['name']} {clarification['version']}")
-        require(any(
-            row["id"] == clarification["license_id"]
-            and clarification["package_id"] in row["package_ids"]
-            and row["sha256"] == clarification["sha256"]
-            for row in license_texts
-        ), f"upstream license text does not match its pinned bytes: {clarification['name']} {clarification['version']}")
+        primary = texts.get((clarification["license_id"], clarification["sha256"]))
+        label = f"{clarification['name']} {clarification['version']}"
+        require(primary and clarification["package_id"] in primary["package_ids"],
+                f"upstream license text does not match its pinned bytes: {label}")
+        # Reuse an exact historical notice already supplied by a linked package.
+        if digest := clarification["inherited_sha256"]:
+            inherited = texts.get((clarification["license_id"], digest))
+            require(inherited is not None, f"missing inherited license text: {label}")
+            inherited["package_ids"] = sorted(set(inherited["package_ids"]) | {clarification["package_id"]})
     packages = [dict(package, license_ids=sorted(package_license_ids[package["id"]]))
                 for package in packages]
     license_texts.sort(key=lambda row: (row["id"].casefold(), row["id"], row["sha256"]))

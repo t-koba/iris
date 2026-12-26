@@ -418,12 +418,14 @@ def cargo_notices(record, graph, policy, platform):
                     and clarification["source_note"] == source["source_note"]
                     and clarification["license_id"] in package_by_id[clarification["package_id"]]["license_ids"],
                     "Cargo clarification differs from its pinned upstream source or resolved package")
-            require(any(
-                license_text["id"] == clarification["license_id"]
-                and clarification["package_id"] in license_text["package_ids"]
-                and license_text["sha256"] == clarification["sha256"]
-                for license_text in license_texts
-            ), "Cargo clarification has no matching hash-bound license text")
+            for digest in (source["sha256"], source.get("inherited_sha256")):
+                if digest is not None:
+                    require(any(
+                        license_text["id"] == clarification["license_id"]
+                        and clarification["package_id"] in license_text["package_ids"]
+                        and license_text["sha256"] == digest
+                        for license_text in license_texts
+                    ), "Cargo clarification has no matching hash-bound license text")
 
         public_dedications = record.get("public_dedications")
         require(isinstance(public_dedications, list) and len(public_dedications) == len(public_configured),

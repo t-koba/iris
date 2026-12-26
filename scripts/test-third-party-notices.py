@@ -294,6 +294,13 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.assertEqual(clarifications[0]["sha256"], source_sha)
         self.assertEqual(public_dedications, [])
 
+        pin = config["clarifications"][0]
+        pin["inherited_sha256"] = "d" * 64
+        self.crate_config.write_text(json.dumps(config), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "missing inherited license text"):
+            notices.parse_about_data(self.data, target, self.tree_output)
+        del pin["inherited_sha256"]
+
         # Selecting a shipped alternative requires agreement with its VCS pin.
         selected = package_root / "LICENSE-APACHE"
         selected.write_bytes(source_text.replace("\n", "\r\n").encode())

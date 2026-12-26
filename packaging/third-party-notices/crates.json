@@ -38,6 +38,40 @@
       "source_note": ""
     },
     {
+      "package": "block2",
+      "version": "0.5.1",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2",
+      "registry_checksum": "2c132eebf10f5cad5289222520a4a058514204aed6d791f1cf4fe8088b82d15f",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-MIT.txt",
+      "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
+      "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+    },
+    {
+      "package": "block2",
+      "version": "0.6.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "b4167b582b2f75f9a1be75495c41b765344fd03c",
+      "registry_checksum": "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-MIT.txt",
+      "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
+      "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+      "source_note": "LICENSE.md at the package revision offers MIT. Preserve Sheldon’s LICENSE.txt from 757cd841d0293341dbefd9b99d7548dec244ffde, replaced by the licensing explanation in cfb19922. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+    },
+    {
       "package": "clipboard-win",
       "version": "5.5.0",
       "targets": [
@@ -52,6 +86,22 @@
       "license_id": "BSL-1.0",
       "declared_expression": "BSL-1.0",
       "source_note": ""
+    },
+    {
+      "package": "dispatch2",
+      "version": "0.3.1",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "8852b424193ca41602281b3d7540d7c8ed51e49a",
+      "registry_checksum": "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-APACHE.txt",
+      "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
     },
     {
       "package": "fluent-langneg",
@@ -569,6 +619,74 @@
       "source_note": "The crate predates Cargo VCS metadata. Its sole source file src/lib.rs matches a7811e5f4c6f9685dd57ad9bfe34e9bf6b0ba4f9 (0.0.6, MIT) byte for byte. Steven Sheldon authored all commits through that release and merged upstream PR #3 adding this notice in response to an attribution request specifically for use via objc, which depends on malloc_buf 0.0.x."
     },
     {
+      "package": "objc-sys",
+      "version": "0.3.5",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2",
+      "registry_checksum": "cdb91bdd390c7ce1a8607f35f3ca7151b65afc0ff5ff3b34fa350f7d7c7e4310",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-MIT.txt",
+      "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
+      "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+    },
+    {
+      "package": "objc2",
+      "version": "0.5.3",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "5237cbf081d04ef75a1f6a207b4018e7c1ae7438",
+      "registry_checksum": "19d5490aaf8f1d7cf7688dfa9b0ce07900e168852c45cd2c03f534dfd27cfd0b",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-MIT.txt",
+      "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
+      "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+    },
+    {
+      "package": "objc2",
+      "version": "0.6.5",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df",
+      "registry_checksum": "08849bbd4767dfae9457696856ae1c84fe4e0281bbe4a7abff2d0e06fb7981f8",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-MIT.txt",
+      "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
+      "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+      "source_note": "LICENSE.md at the package revision offers MIT. Preserve Sheldon’s LICENSE.txt from 757cd841d0293341dbefd9b99d7548dec244ffde, replaced by the licensing explanation in cfb19922. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+    },
+    {
+      "package": "objc2-app-kit",
+      "version": "0.2.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+      "registry_checksum": "e4e89ad9e3d7d297152b17d39ed92cd50ca8063a89a9fa569046d41568891eff",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-MIT.txt",
+      "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
+      "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+    },
+    {
       "package": "objc2-app-kit",
       "version": "0.3.2",
       "targets": [
@@ -577,12 +695,13 @@
       "repository": "https://github.com/madsmtm/objc2",
       "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
       "registry_checksum": "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c",
-      "license_id": "Apache-2.0",
+      "license_id": "MIT",
       "declared_expression": "Zlib OR Apache-2.0 OR MIT",
       "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
-      "file": "LICENSE-APACHE.txt",
-      "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
-      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+      "file": "LICENSE-MIT.txt",
+      "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
+      "source_note": "LICENSE.md at the package revision offers MIT. Preserve Sheldon’s LICENSE.txt from 757cd841d0293341dbefd9b99d7548dec244ffde, replaced by the licensing explanation in cfb19922. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826).",
+      "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
     },
     {
       "package": "objc2-cloud-kit",
@@ -711,6 +830,57 @@
       "file": "LICENSE-APACHE.txt",
       "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
       "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+    },
+    {
+      "package": "objc2-encode",
+      "version": "4.1.0",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
+      "registry_checksum": "ef25abbcd74fb2609453eb695bd2f860d389e457f67dc17cafc8b8cbc89d0c33",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-MIT.txt",
+      "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
+      "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+      "source_note": "LICENSE.md at the package revision offers MIT. Preserve Sheldon’s LICENSE.txt from 757cd841d0293341dbefd9b99d7548dec244ffde, replaced by the licensing explanation in cfb19922. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+    },
+    {
+      "package": "objc2-foundation",
+      "version": "0.2.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+      "registry_checksum": "0ee638a5da3799329310ad4cfa62fbf045d5f56e3ef5ba4149e7452dcf89d5a8",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-MIT.txt",
+      "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
+      "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+    },
+    {
+      "package": "objc2-foundation",
+      "version": "0.3.2",
+      "targets": [
+        "aarch64-apple-darwin"
+      ],
+      "repository": "https://github.com/madsmtm/objc2",
+      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "registry_checksum": "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+      "file": "LICENSE-MIT.txt",
+      "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
+      "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+      "source_note": "LICENSE.md at the package revision offers MIT. Preserve Sheldon’s LICENSE.txt from 757cd841d0293341dbefd9b99d7548dec244ffde, replaced by the licensing explanation in cfb19922. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
     },
     {
       "package": "objc2-quartz-core",
@@ -868,22 +1038,6 @@
       "license_id": "MIT",
       "declared_expression": "MIT",
       "source_note": ""
-    },
-    {
-      "package": "dispatch2",
-      "version": "0.3.1",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "8852b424193ca41602281b3d7540d7c8ed51e49a",
-      "registry_checksum": "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38",
-      "license_id": "Apache-2.0",
-      "declared_expression": "Zlib OR Apache-2.0 OR MIT",
-      "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
-      "file": "LICENSE-APACHE.txt",
-      "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
-      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
     }
   ],
   "public_dedications": [
@@ -916,123 +1070,5 @@
       "declared_expression": "CC0-1.0"
     }
   ],
-  "unresolved": [
-    {
-      "package": "block2",
-      "version": "0.5.1",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2",
-      "registry_checksum": "2c132eebf10f5cad5289222520a4a058514204aed6d791f1cf4fe8088b82d15f",
-      "license_id": "MIT",
-      "declared_expression": "MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "block2",
-      "version": "0.6.2",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "b4167b582b2f75f9a1be75495c41b765344fd03c",
-      "registry_checksum": "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5",
-      "license_id": "MIT",
-      "declared_expression": "MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc-sys",
-      "version": "0.3.5",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2",
-      "registry_checksum": "cdb91bdd390c7ce1a8607f35f3ca7151b65afc0ff5ff3b34fa350f7d7c7e4310",
-      "license_id": "MIT",
-      "declared_expression": "MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2",
-      "version": "0.5.3",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "5237cbf081d04ef75a1f6a207b4018e7c1ae7438",
-      "registry_checksum": "19d5490aaf8f1d7cf7688dfa9b0ce07900e168852c45cd2c03f534dfd27cfd0b",
-      "license_id": "MIT",
-      "declared_expression": "MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2",
-      "version": "0.6.5",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df",
-      "registry_checksum": "08849bbd4767dfae9457696856ae1c84fe4e0281bbe4a7abff2d0e06fb7981f8",
-      "license_id": "MIT",
-      "declared_expression": "MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2-app-kit",
-      "version": "0.2.2",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "e282618be4c3a3b9542957e0c8540e9588472ce8",
-      "registry_checksum": "e4e89ad9e3d7d297152b17d39ed92cd50ca8063a89a9fa569046d41568891eff",
-      "license_id": "MIT",
-      "declared_expression": "MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2-encode",
-      "version": "4.1.0",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
-      "registry_checksum": "ef25abbcd74fb2609453eb695bd2f860d389e457f67dc17cafc8b8cbc89d0c33",
-      "license_id": "MIT",
-      "declared_expression": "MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2-foundation",
-      "version": "0.2.2",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "e282618be4c3a3b9542957e0c8540e9588472ce8",
-      "registry_checksum": "0ee638a5da3799329310ad4cfa62fbf045d5f56e3ef5ba4149e7452dcf89d5a8",
-      "license_id": "MIT",
-      "declared_expression": "MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    },
-    {
-      "package": "objc2-foundation",
-      "version": "0.3.2",
-      "targets": [
-        "aarch64-apple-darwin"
-      ],
-      "repository": "https://github.com/madsmtm/objc2",
-      "package_commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
-      "registry_checksum": "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272",
-      "license_id": "MIT",
-      "declared_expression": "MIT",
-      "reason": "The pinned upstream LICENSE-MIT.txt was added at commit ee9a7ada on 2026-03-18 and names only Mads Marquart. The published crate has no package-provided license file, and this later project-level notice does not establish complete attribution for the exact package version; no complete version-bound notice has been verified."
-    }
-  ]
+  "unresolved": []
 }

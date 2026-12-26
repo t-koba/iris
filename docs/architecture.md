@@ -182,10 +182,13 @@ Cargo 解決グラフのランタイム依存から生成します。Cargo が�
 標準 SPDX 本文を使う例外は、Cargo の宣言が正確に `CC0-1.0` または `WTFPL` の
 パブリック・ドメイン宣言に一致する場合だけです。根拠となるライセンス本文や
 著作権・NOTICE 情報を確立できない依存は、名前を示してその対象の生成を拒否します。
-macOS の objc2 フレームワーク 0.3.2 のうち三重ライセンスのものは、公開版の宣言と同じコミットの
+macOS の objc2 フレームワーク 0.3.2 のうち三重ライセンスのもの（AppKit を除く）は、公開版の宣言と同じコミットの
 `LICENSE.md` に基づき Apache-2.0 を選びます。後から追加された上流ファイルは条文の出典です。
 `cargo-about` はクレート名単位で解決を適用するため、同名の別バージョンにも一致する根拠が必要です。
-例えば `objc2-app-kit` 0.2.2 は MIT のみで、0.3.2 の選択を流用できません。これらの MIT 専用クレートの著作権通知が確立するまで macOS の通知生成は停止します。
+`objc2-app-kit` は 0.2.2 と 0.3.2 に共通の MIT を選びます。objc2 系の MIT 通知は、
+Steven Sheldon の `LICENSE.txt`（上流の cfb19922 でライセンス解説に置き換え）と
+Mads Marquart の `LICENSE-MIT.txt` の両方を版ごとに照合します。前者にはリンク対象の
+`objc` 0.2.7 が同梱する同一バイト列を使い、どちらかが欠ければ出荷を拒否します。
 手動で保持する通知本文は Cargo から導けない同梱フォントだけで、Noto Sans CJK JP
 サブセットの SIL OFL 1.1 と、48 グリフの Material Symbols Outlined サブセットの
 Apache-2.0 本文を `packaging/third-party-notices/assets.json` と SHA-256 で固定します。
