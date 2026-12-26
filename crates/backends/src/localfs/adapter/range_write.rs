@@ -147,16 +147,7 @@ impl RangeWriteSession for LocalRangeWrite {
         reader: Pin<Box<dyn AsyncRead + Send>>,
         range: ByteRange,
     ) -> Result<(), BackendError> {
-        // Open without creation while the owner is alive. Cancellation cannot leave a
-        // detached path-creating operation that resurrects staging after its cleanup.
-        // On Windows the bound staged handle is verified before any payload.
-        #[cfg(windows)]
-        let file = open_verified_staged_writer(self.target.path(), &self.target.stage_identity)?;
-        #[cfg(not(windows))]
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(self.target.path())
-            .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        let file = self.target.writer()?;
         write_range_to_file(file, reader, range, self.final_size).await
     }
 

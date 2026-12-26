@@ -273,7 +273,7 @@ fn apply_platform_read_hints(_file: &std::fs::File, sequential: bool) {
     }
 }
 
-fn apply_platform_write_hints(_file: &std::fs::File) {
+pub(crate) fn apply_platform_write_hints(_file: &std::fs::File) {
     #[cfg(target_os = "macos")]
     {
         const F_NOCACHE: i32 = 48;

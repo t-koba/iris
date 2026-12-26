@@ -29,8 +29,9 @@ of photos, RAW images, video, and PDFs.
   both versions. It updates the existing file in place to keep permissions, and tries to
   restore the original bytes on write failure. This is not atomic. If recovery fails, check
   the reported `.iris-write-…/original` in the destination folder before retrying. A crash may
-  leave incomplete files. Do not edit the destination during transfer. On NFS, staging requires
-  a writable parent directory. Replacing a file requires locking and consistent file IDs;
+  leave incomplete files. Do not edit the destination during transfer. Staging requires a writable parent
+  directory and, on Linux and macOS, a filesystem that supports owner-only directories.
+  On NFS, replacing a file requires locking and consistent file IDs;
   creating one requires no-replace rename or hard links. A connection loss during the final
   write can prevent recovery. Accelerated SSH transfers use a separate path.
 - **File operations:** copy and move (move is copy, verify, then delete the source),

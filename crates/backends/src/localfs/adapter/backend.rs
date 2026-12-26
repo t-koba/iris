@@ -208,18 +208,12 @@ impl BackendAdapter for LocalFsAdapter {
         let (target, file) = tokio::task::spawn_blocking(move || {
             Self::early_conflict(&open_dst, &open_display, &open_mode)?;
             let target = WriteDestination::new(&open_dst, &open_mode)?;
-            #[cfg(windows)]
-            let file = {
-                let file = open_verified_staged_writer(target.path(), &target.stage_identity)?;
-                if let Some(len) = content_length {
-                    file.set_len(len)
-                        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-                }
-                file
-            };
-            #[cfg(not(windows))]
-            let file = crate::common::create_file_for_write(target.path(), content_length)
-                .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            let file = target.writer()?;
+            crate::common::apply_platform_write_hints(&file);
+            if let Some(len) = content_length {
+                file.set_len(len)
+                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            }
             Ok::<_, BackendError>((target, file))
         })
         .await
@@ -349,19 +343,7 @@ impl BackendAdapter for LocalFsAdapter {
         // Range sessions always stage, including overwrite, so their ownership contract holds.
         let staging = tokio::task::spawn_blocking(move || {
             let target = WriteDestination::new(&dst_path, &mode)?;
-            // On Windows `new_staged` exclusively precreates the empty payload
-            // file so the private DACL exists before any payload bytes; reopen
-            // the bound handle without creation and verify its identity before
-            // any payload. Elsewhere the payload file is created here
-            // with `create_new`, matching the long-standing Unix fast path.
-            #[cfg(windows)]
-            let file = open_verified_staged_writer(target.path(), &target.stage_identity)?;
-            #[cfg(not(windows))]
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(target.path())
-                .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            let file = target.writer()?;
             file.set_len(final_size)
                 .map_err(|e| BackendError::Internal(Box::new(e)))?;
             Ok::<_, BackendError>(LocalRangeWrite {
@@ -452,48 +434,23 @@ impl BackendAdapter for LocalFsAdapter {
 
         self.check_conflict_support(&options.on_conflict)?;
         Self::early_conflict(&dst_path, &dst.display_path, &options.on_conflict)?;
-        #[cfg(not(windows))]
         let can_clone = self.can_clone;
         let copy_display = dst.display_path.clone();
         // The worker owns staging until copying and installation finish, even if the caller
         // cancels its future. No detached copy can outlive cleanup and recreate its paths.
         let (installed, id) = tokio::task::spawn_blocking(move || {
             Self::early_conflict(&dst_path, &copy_display, &options.on_conflict)?;
-            let target = WriteDestination::new(&dst_path, &options.on_conflict)?;
             if matches!(options.on_conflict, ConflictResolution::Overwrite) {
                 ensure_distinct_files(&src_path, &dst_path)
                     .map_err(|error| BackendError::Internal(Box::new(error)))?;
             }
-            ensure_distinct_files(&src_path, target.path())
-                .map_err(|error| BackendError::Internal(Box::new(error)))?;
-            #[cfg(windows)]
-            {
-                let mut staged =
-                    open_verified_staged_writer(target.path(), &target.stage_identity)?;
-                let mut source = std::fs::File::open(&src_path)
-                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
-                std::io::copy(&mut source, &mut staged)
-                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
-                staged
-                    .sync_all()
-                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
-            }
-            #[cfg(not(windows))]
-            {
-                let cloned = can_clone
-                    && try_reflink_copy(&src_path, target.path())
-                        .map_err(|e| BackendError::Internal(Box::new(e)))?;
-                if !cloned {
-                    match platform_copy_blocking(&src_path, target.path()) {
-                        Ok(_) => {}
-                        Err(error) if error.should_fallback_to_streaming() => {
-                            stream_file_copy_blocking(&src_path, target.path())
-                                .map_err(|error| BackendError::Internal(Box::new(error)))?;
-                        }
-                        Err(error) => return Err(BackendError::Internal(Box::new(error))),
-                    }
-                }
-            }
+            let mut source =
+                std::fs::File::open(&src_path).map_err(|e| BackendError::Internal(Box::new(e)))?;
+            let target = WriteDestination::prepare(
+                &dst_path,
+                &options.on_conflict,
+                Some((&mut source, can_clone)),
+            )?;
             let id = target.install_id(&options.on_conflict);
             target
                 .install(&dst_path, &options.on_conflict)

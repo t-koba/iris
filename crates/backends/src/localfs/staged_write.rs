@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod unix;
 use crate::common::rename_no_replace;
 use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
@@ -33,6 +35,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// work and is not claimed here.
 pub(super) struct WriteDestination {
     path: PathBuf,
+    #[cfg(unix)]
+    stage: unix::Stage,
     overwrite_identity: Option<StableId>,
     #[cfg(windows)]
     pub(super) stage_identity: StableId,
@@ -42,6 +46,14 @@ pub(super) struct WriteDestination {
 
 impl WriteDestination {
     pub(super) fn new(dst: &Path, resolution: &ConflictResolution) -> Result<Self, BackendError> {
+        Self::prepare(dst, resolution, None)
+    }
+
+    pub(super) fn prepare(
+        dst: &Path,
+        resolution: &ConflictResolution,
+        copy: Option<(&mut File, bool)>,
+    ) -> Result<Self, BackendError> {
         let identity = if matches!(resolution, ConflictResolution::Overwrite) {
             match std::fs::symlink_metadata(dst) {
                 Ok(meta) if meta.is_file() => Some(capture_regular_identity(dst)?),
@@ -53,12 +65,25 @@ impl WriteDestination {
         } else {
             None
         };
-        Self::reserve(dst, identity)
+        let target = Self::reserve(dst, identity)?;
+        #[cfg(unix)]
+        let target = {
+            let mut target = target;
+            target.stage.initialize(copy).map_err(internal)?;
+            target
+        };
+        #[cfg(windows)]
+        if let Some((source, _)) = copy {
+            let mut file = target.writer()?;
+            io::copy(source, &mut file).map_err(internal)?;
+            file.sync_all().map_err(internal)?;
+        }
+        Ok(target)
     }
 
     #[cfg(test)]
     pub(super) fn new_staged(dst: &Path) -> Result<Self, BackendError> {
-        Self::reserve(dst, None)
+        Self::new(dst, &ConflictResolution::Fail)
     }
 
     fn reserve(dst: &Path, overwrite_identity: Option<StableId>) -> Result<Self, BackendError> {
@@ -89,14 +114,6 @@ impl WriteDestination {
             let dir_created = std::fs::create_dir(&dir);
             match dir_created {
                 Ok(()) => {
-                    // Windows precreates the empty payload so the private
-                    // DACL exists before any payload bytes are staged;
-                    // exclusive creation fails closed on a planted entry and
-                    // the caller retries with a fresh id. Unix keeps the
-                    // long-standing fast path: only the 0o700 directory is
-                    // created here and the payload file is created by the
-                    // writer (`create_new` for ranges, truncate-create for
-                    // streams), so no extra file is precreated there.
                     #[cfg(windows)]
                     {
                         let staged_path = dir.join("data");
@@ -143,6 +160,7 @@ impl WriteDestination {
                     {
                         return Ok(Self {
                             path: dir.join("data"),
+                            stage: unix::Stage::open(&dir).map_err(internal)?,
 
                             overwrite_identity,
                         });
@@ -154,6 +172,18 @@ impl WriteDestination {
         }
     }
 
+    pub(super) fn writer(&self) -> Result<File, BackendError> {
+        #[cfg(unix)]
+        {
+            self.stage.writer().map_err(internal)
+        }
+        #[cfg(windows)]
+        {
+            open_verified_staged_writer(&self.path, &self.stage_identity)
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
@@ -169,7 +199,7 @@ impl WriteDestination {
         }
         #[cfg(not(windows))]
         {
-            super::stable_id::get_stable_id(self.path()).ok()
+            stable_id_from_opened_target(&self.path, self.stage.data().ok()?).ok()
         }
     }
 
@@ -178,27 +208,34 @@ impl WriteDestination {
         dst: &Path,
         resolution: &ConflictResolution,
     ) -> Result<PathBuf, BackendError> {
+        #[cfg(unix)]
+        self.stage
+            .verify(
+                self.path
+                    .parent()
+                    .ok_or_else(|| internal(io::Error::other("missing stage directory")))?,
+            )
+            .map_err(internal)?;
         if matches!(resolution, ConflictResolution::Overwrite) {
-            commit_staged_overwrite(
-                &self.path,
-                dst,
-                self.overwrite_identity.as_ref(),
-                #[cfg(windows)]
-                &self.stage_identity,
-                #[cfg(windows)]
-                &self.parent_identity,
-            )?;
+            commit_staged_overwrite(&self, dst)?;
             return Ok(dst.to_path_buf());
         }
-        install_staged_with_conflict(
-            &self.path,
-            dst,
-            resolution,
-            #[cfg(windows)]
-            &self.stage_identity,
-            #[cfg(windows)]
-            &self.parent_identity,
-        )
+        #[cfg(unix)]
+        {
+            install_with_conflict_using(&self.path, dst, resolution, |_, candidate| {
+                self.stage.publish(candidate)
+            })
+        }
+        #[cfg(windows)]
+        {
+            install_staged_with_conflict(
+                &self.path,
+                dst,
+                resolution,
+                &self.stage_identity,
+                &self.parent_identity,
+            )
+        }
     }
 }
 
@@ -266,8 +303,13 @@ fn verify_private_file(file: &File) -> io::Result<()> {
 impl Drop for WriteDestination {
     fn drop(&mut self) {
         if let Some(dir) = self.path.parent() {
-            let _ = std::fs::remove_file(&self.path);
-            let _ = std::fs::remove_dir(dir);
+            #[cfg(unix)]
+            self.stage.cleanup(dir);
+            #[cfg(windows)]
+            {
+                let _ = std::fs::remove_file(&self.path);
+                let _ = std::fs::remove_dir(dir);
+            }
         }
     }
 }
@@ -281,38 +323,21 @@ impl Drop for WriteDestination {
 /// concurrent regular-file creator wins, update that file in place; links and
 /// non-regular entries are rejected. The final in-place write is not atomic,
 /// but cancellation during streaming leaves the existing destination untouched.
-fn commit_staged_overwrite(
-    src: &Path,
-    dst: &Path,
-    expected: Option<&StableId>,
-    #[cfg(windows)] stage_id: &StableId,
-    #[cfg(windows)] parent_id: &StableId,
-) -> Result<(), BackendError> {
+fn commit_staged_overwrite(target: &WriteDestination, dst: &Path) -> Result<(), BackendError> {
+    let expected = target.overwrite_identity.as_ref();
     if expected.is_none() {
         match std::fs::symlink_metadata(dst) {
             Ok(_) => (),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 #[cfg(windows)]
                 let install = crate::common::finalize_staged_absent(
-                    src,
+                    &target.path,
                     dst,
-                    &stage_id.to_string(),
-                    &parent_id.to_string(),
+                    &target.stage_identity.to_string(),
+                    &target.parent_identity.to_string(),
                 );
-                #[cfg(not(windows))]
-                let install = rename_no_replace(src, dst).or_else(|error| {
-                    // Some mounts support LINK but not renameat2(NOREPLACE).
-                    // Publish the complete file without replacing any entry;
-                    // Drop unlinks the private staging name.
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-                    ) {
-                        std::fs::hard_link(src, dst)
-                    } else {
-                        Err(error)
-                    }
-                });
+                #[cfg(unix)]
+                let install = target.stage.publish(dst);
                 match install {
                     Ok(()) => return Ok(()),
                     Err(error)
@@ -324,27 +349,14 @@ fn commit_staged_overwrite(
         }
     }
     #[cfg(windows)]
-    let staged = open_verified_stage(src, stage_id, File::options().read(true))?;
-    #[cfg(not(windows))]
-    let staged = File::open(src).map_err(internal)?;
-    copy_staged_into_place(staged, &src.with_file_name("original"), dst, expected)
-}
-
-/// Staged-install variant of conflict handling for `WriteDestination` only.
-/// On Windows absent candidates are finalized through a handle-relative sentinel
-/// and handle-bound rename anchored to the verified parent, then the reference
-/// DACL is applied to the same installed handle; elsewhere this keeps the
-/// no-replace rename fast path
-/// with no second copy. Existing entries keep conflict/skip/rename behavior
-/// with no-replace races as the authority.
-/// Identity-bound Move sources retain the same no-replace conflict handling.
-#[cfg(not(windows))]
-fn install_staged_with_conflict(
-    src: &Path,
-    dst: &Path,
-    resolution: &ConflictResolution,
-) -> Result<PathBuf, BackendError> {
-    install_with_conflict(src, dst, resolution)
+    let staged = open_verified_stage(
+        &target.path,
+        &target.stage_identity,
+        File::options().read(true),
+    )?;
+    #[cfg(unix)]
+    let staged = target.stage.reader().map_err(internal)?;
+    copy_staged_into_place(staged, target, dst, expected)
 }
 
 #[cfg(windows)]
@@ -503,7 +515,7 @@ fn stable_id_from_opened_target(
 
 fn copy_staged_into_place(
     mut staged: File,
-    backup_path: &Path,
+    owner: &WriteDestination,
     dst: &Path,
     expected: Option<&StableId>,
 ) -> Result<(), BackendError> {
@@ -520,7 +532,7 @@ fn copy_staged_into_place(
     // Serialize cooperating writers across the entire backup and commit.
     target.try_lock().map_err(|e| internal(e.into()))?;
     let size = staged.metadata().map_err(internal)?.len();
-    replace_contents(&mut target, backup_path, |file| {
+    replace_contents(&mut target, owner, |file| {
         write_exact_contents(&mut staged, file, size)
     })
 }
@@ -545,17 +557,15 @@ fn write_exact_contents(input: &mut File, output: &mut File, size: u64) -> io::R
 /// destination: its identity, ACLs and other file-object metadata must survive.
 fn replace_contents(
     target: &mut File,
-    backup_path: &Path,
+    owner: &WriteDestination,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<(), BackendError> {
     let meta = target.metadata().map_err(internal)?;
-    let mut options = File::options();
+    let backup_path = &owner.path.with_file_name("original");
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut original = options
+    let mut original = owner.stage.backup().map_err(internal)?;
+    #[cfg(windows)]
+    let mut original = File::options()
         .read(true)
         .write(true)
         .create_new(true)
@@ -588,7 +598,11 @@ fn replace_contents(
         },
     };
     drop(original);
-    std::fs::remove_file(backup_path).map_err(|_| backup_remaining(backup_path))?;
+    #[cfg(windows)]
+    let removal = std::fs::remove_file(backup_path);
+    #[cfg(unix)]
+    let removal = owner.stage.remove_backup();
+    removal.map_err(|_| backup_remaining(backup_path))?;
     result
 }
 
@@ -692,7 +706,7 @@ fn failed_commit_restores_the_original_after_partial_progress() {
     let backup = stage.path().with_file_name("original");
     std::fs::write(&path, b"old").unwrap();
     let mut file = File::options().read(true).write(true).open(&path).unwrap();
-    let result = replace_contents(&mut file, &backup, |file| {
+    let result = replace_contents(&mut file, &stage, |file| {
         file.rewind()?;
         file.write_all(b"longer but incomplete")?;
         Err(io::ErrorKind::StorageFull.into())
@@ -700,4 +714,26 @@ fn failed_commit_restores_the_original_after_partial_progress() {
     assert!(matches!(result, Err(BackendError::StorageFull)));
     assert_eq!(std::fs::read(path).unwrap(), b"old");
     assert!(!backup.exists());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn displaced_stage_cannot_supply_or_lose_files() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let dst = root.path().join("destination");
+    let mode = ConflictResolution::Overwrite;
+    std::fs::write(&dst, b"old").unwrap();
+    let target = WriteDestination::new(&dst, &mode).unwrap();
+    let data = target.path().to_owned();
+    let dir = data.parent().unwrap();
+    let moved = root.path().join("moved");
+    std::fs::rename(dir, &moved).unwrap();
+    std::fs::create_dir(dir).unwrap();
+    std::fs::write(&data, b"other").unwrap();
+    target.writer().unwrap().write_all(b"ours").unwrap();
+    assert!(target.install(&dst, &mode).is_err());
+    assert_eq!(std::fs::read(dst).unwrap(), b"old");
+    assert_eq!(std::fs::read(data).unwrap(), b"other");
+    assert!(!moved.join("data").exists());
 }
