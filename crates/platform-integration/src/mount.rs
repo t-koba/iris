@@ -448,42 +448,58 @@ fn column_fields(line: &str) -> Vec<&str> {
 fn disk_share_name(line: &str) -> Option<String> {
     let fields = column_fields(line);
     if fields.len() >= 2 {
+        let collapsed = collapsed_share_name(fields[0], true);
+        // With a single trailing field the row may be a collapsed
+        // name+Type with a one-field Comment, so a trailing type token
+        // in fields[0] decides whatever that field says. With more
+        // fields the padded Type column is established and decides.
+        if fields.len() == 2 {
+            if let Some(name) = collapsed {
+                return name;
+            }
+        }
         return match fields[1] {
             "Disk" => Some(fields[0].to_string()),
-            // A padded non-Disk row is settled by its Type column alone.
             "IPC" | "Print" => None,
-            _ => disk_share_name_single_spaced(line),
+            _ => collapsed.flatten(),
         };
     }
-    disk_share_name_single_spaced(line)
+    collapsed_share_name(line, false).flatten()
 }
 
-/// Fallback for rows whose separators collapsed to single spaces: the Type
-/// token is the last standalone "Disk" with no later standalone IPC/Print.
-fn disk_share_name_single_spaced(line: &str) -> Option<String> {
-    fn standalone(line: &str, word: &str) -> Vec<usize> {
-        line.match_indices(word)
+/// The last standalone Disk/IPC/Print token of `text`. With `trailing_only`
+/// it counts only when it ends the text, and the outer `None` then means
+/// the text holds no collapsed Type token at all.
+fn collapsed_share_name(text: &str, trailing_only: bool) -> Option<Option<String>> {
+    fn standalone(text: &str, word: &str) -> Vec<usize> {
+        text.match_indices(word)
             .map(|(index, _)| index)
             .filter(|&index| {
-                let before = &line[..index];
-                let after = &line[index + word.len()..];
+                let before = &text[..index];
+                let after = &text[index + word.len()..];
                 (index == 0 || before.ends_with([' ', '\t']))
                     && (after.is_empty() || after.starts_with([' ', '\t']))
             })
             .collect()
     }
-    let later_type = standalone(line, "IPC")
-        .into_iter()
-        .chain(standalone(line, "Print"))
-        .max();
-    standalone(line, "Disk")
-        .into_iter()
-        .rev()
-        .find(|&index| later_type.is_none_or(|type_index| index > type_index))
-        .and_then(|index| {
-            let name = line[..index].trim_end();
-            (!name.is_empty()).then(|| name.to_string())
-        })
+    let mut last: Option<(usize, &str)> = None;
+    for word in ["Disk", "IPC", "Print"] {
+        if let Some(index) = standalone(text, word).pop() {
+            if last.is_none_or(|(at, _)| index > at) {
+                last = Some((index, word));
+            }
+        }
+    }
+    let (index, word) = last?;
+    if trailing_only && index + word.len() != text.trim_end().len() {
+        return None;
+    }
+    Some(if word == "Disk" {
+        let name = text[..index].trim_end();
+        (!name.is_empty()).then(|| name.to_string())
+    } else {
+        None
+    })
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1373,6 +1389,18 @@ mod tests {
         );
         assert_eq!(disk_share_name("My Disk        IPC       Remote IPC"), None);
         assert_eq!(disk_share_name("My Disk IPC Remote IPC"), None);
+        assert_eq!(
+            disk_share_name("Long Share Name Disk  Disk backup").as_deref(),
+            Some("Long Share Name")
+        );
+        assert_eq!(
+            disk_share_name("Long Name Disk  IPC share").as_deref(),
+            Some("Long Name")
+        );
+        assert_eq!(
+            disk_share_name("Long Share Name Disk  Print").as_deref(),
+            Some("Long Share Name")
+        );
         assert_eq!(disk_share_name("NoTypeHere"), None);
     }
 
