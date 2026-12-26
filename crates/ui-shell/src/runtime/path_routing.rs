@@ -254,53 +254,45 @@ impl AppRuntime {
         same_filesystem(src, dst)
     }
 
-    pub fn dnd_operation_for_drop(
-        &self,
-        sources: &[ObjectRef],
-        destination_dir: &Path,
-        modifiers: iced::keyboard::Modifiers,
-    ) -> DndOperation {
-        self.dnd_operation_for_paths(
-            &sources
-                .iter()
-                .map(|source| PathBuf::from(&source.display_path))
-                .collect::<Vec<_>>(),
-            destination_dir,
-            modifiers,
-        )
-    }
-
     pub fn dnd_operation_for_paths(
         &self,
-        source_paths: &[PathBuf],
+        source_paths: impl IntoIterator<Item = impl AsRef<Path>>,
         destination_dir: &Path,
         modifiers: iced::keyboard::Modifiers,
     ) -> DndOperation {
         if let Some(forced) = forced_dnd_operation(modifiers) {
             return forced;
         }
-
-        let should_move = !source_paths.is_empty()
-            && source_paths
-                .iter()
-                .all(|source| self.should_move_path_by_default_for_drop(source, destination_dir));
-
+        let mut sources = source_paths.into_iter().peekable();
+        if sources.peek().is_none() {
+            return DndOperation::Copy;
+        }
+        let dst = self.resolve_backend(destination_dir);
+        // A drop targets an existing directory, not a prospective filename.
+        // Probe it once per selection. Follow the folder, but not dragged links.
+        #[cfg(unix)]
+        let device = (dst.kind == VolumeKind::Local).then(|| std::fs::metadata(destination_dir));
+        let should_move = sources.all(|source| {
+            let path = source.as_ref();
+            let src = self.resolve_backend(path);
+            #[cfg(unix)]
+            if let Some(target) = &device {
+                use std::os::unix::fs::MetadataExt;
+                return src.backend_id == dst.backend_id
+                    && target.as_ref().is_ok_and(|dir| {
+                        dir.is_dir()
+                            && path
+                                .symlink_metadata()
+                                .is_ok_and(|entry| entry.dev() == dir.dev())
+                    });
+            }
+            self.same_backend(path, &src, destination_dir, &dst)
+        });
         if should_move {
             DndOperation::Move
         } else {
             DndOperation::Copy
         }
-    }
-
-    pub(super) fn should_move_path_by_default_for_drop(
-        &self,
-        source: &Path,
-        destination_dir: &Path,
-    ) -> bool {
-        let src_resolved = self.resolve_backend(source);
-        let dst_resolved = self.resolve_backend(destination_dir);
-
-        self.same_backend(source, &src_resolved, destination_dir, &dst_resolved)
     }
 
     pub fn object_ref_for_drop_path(&self, path: &Path) -> Result<ObjectRef, String> {
@@ -578,13 +570,31 @@ mod tests {
     fn dnd_operation_defaults_to_move_on_same_filesystem() {
         let (_temp, source, dst_dir) = drag_fixture();
 
-        let operation = app_runtime().dnd_operation_for_drop(
-            &[source],
+        let operation = app_runtime().dnd_operation_for_paths(
+            [&source.display_path],
             &dst_dir,
             iced::keyboard::Modifiers::default(),
         );
 
         assert_eq!(operation, DndOperation::Move);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drag_classifies_the_link_itself_and_requires_a_known_target_volume() {
+        let (temp, _, dst) = drag_fixture();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        let operation = |target: &Path| {
+            app_runtime().dnd_operation_for_paths(
+                [&link],
+                target,
+                iced::keyboard::Modifiers::default(),
+            )
+        };
+        assert_eq!(operation(&dst), DndOperation::Move);
+        fs::remove_dir(&dst).unwrap();
+        assert_eq!(operation(&dst), DndOperation::Copy);
     }
 
     #[test]
@@ -596,7 +606,8 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         let modifiers = iced::keyboard::Modifiers::CTRL;
 
-        let operation = app_runtime().dnd_operation_for_drop(&[source], &dst_dir, modifiers);
+        let operation =
+            app_runtime().dnd_operation_for_paths([&source.display_path], &dst_dir, modifiers);
 
         assert_eq!(operation, DndOperation::Copy);
     }
@@ -611,7 +622,7 @@ mod tests {
         fs::create_dir(&dst_dir).expect("create dest");
 
         let operation = app_runtime().dnd_operation_for_paths(
-            &[src_path],
+            [src_path],
             &dst_dir,
             iced::keyboard::Modifiers::ALT | iced::keyboard::Modifiers::LOGO,
         );
@@ -661,7 +672,7 @@ mod tests {
         fs::create_dir(&dst_dir).expect("create dest");
 
         let operation = app_runtime().dnd_operation_for_paths(
-            &[src_path],
+            [src_path],
             &dst_dir,
             iced::keyboard::Modifiers::ALT,
         );

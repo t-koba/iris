@@ -6,22 +6,13 @@ pub fn current_dnd_operation(state: &AppState) -> Option<DndOperation> {
     let target_dir = dnd_target_directory(state, target).ok().flatten()?;
 
     match &state.dnd_state {
-        DndState::Dragging { sources, .. } => {
-            let sources: Vec<ObjectRef> = sources
-                .iter()
-                .map(|entry| entry.object_ref.clone())
-                .collect();
-
-            if sources.is_empty() {
-                None
-            } else {
-                Some(app_runtime().dnd_operation_for_drop(
-                    &sources,
-                    &target_dir,
-                    state.keyboard_modifiers,
-                ))
-            }
-        }
+        DndState::Dragging { sources, .. } => (!sources.is_empty()).then(|| {
+            app_runtime().dnd_operation_for_paths(
+                sources.iter().map(|entry| &entry.object_ref.display_path),
+                &target_dir,
+                state.keyboard_modifiers,
+            )
+        }),
         DndState::ExternalDragging { source_paths, .. } => {
             if source_paths.is_empty() {
                 None
@@ -57,17 +48,16 @@ pub fn perform_dnd_drop(state: &mut AppState) -> Task<Message> {
         Err(error) => return Task::done(Message::OpenObjectCompleted(Err(error))),
     };
 
-    let source_refs: Vec<ObjectRef> = source_entries
-        .iter()
-        .map(|entry| entry.object_ref.clone())
-        .collect();
-
-    if source_refs.is_empty() {
+    if source_entries.is_empty() {
         return Task::none();
     }
-
-    let operation =
-        app_runtime().dnd_operation_for_drop(&source_refs, &target_dir, state.keyboard_modifiers);
+    let operation = app_runtime().dnd_operation_for_paths(
+        source_entries
+            .iter()
+            .map(|entry| &entry.object_ref.display_path),
+        &target_dir,
+        state.keyboard_modifiers,
+    );
 
     if matches!(operation, DndOperation::Link) {
         warn(state, "dnd-link-unsupported");

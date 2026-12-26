@@ -22,7 +22,7 @@ This is Iris's first public release. **Keep backups of irreplaceable data** and 
 
 - **Delete:** Check the paths and whether deletion is permanent. Large selections show only the first five paths. If Trash becomes unavailable, Iris stops rather than deleting permanently.
 - **Overwrite:** The choice applies to one conflict unless you select **Apply to all remaining conflicts** and **Overwrite all**. Allow space for the previous contents on local disks and NFS. If recovery fails, check the backup path in the error before retrying.
-- **Links:** Iris copies local symbolic links as links or refuses the copy. It doesn’t follow destination links when merging folders or overwriting files.
+- **Links:** Iris copies local symbolic links as links or refuses the copy. On Linux and macOS, dragging a link uses the disk holding the link, not its target, to choose Copy or Move. It doesn’t follow destination links when merging folders or overwriting files.
 - **S3:** Moves require a non-null version ID on standard AWS endpoints and cannot be undone. Custom endpoints need confirmed support for conditional writes to create files.
 
 ### Transfers and recovery
@@ -66,7 +66,7 @@ Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読�
 
 - **削除:** パスと完全削除かどうかを確認してください。多数選択した場合、表示は先頭の 5 件のみです。ゴミ箱が使えなくなっても、完全削除に切り替えず停止します。
 - **上書き:** 表示中の競合だけに適用されます。残りも上書きするには「以降のすべての競合に適用」をオンにして「すべて上書き」を選びます。ローカルディスクと NFS では元の内容を退避する空き容量が必要です。復旧に失敗した場合は再試行の前にエラーに記載された退避先を確認してください。
-- **リンク:** ローカルのシンボリックリンクはリンクとしてコピーできない場合、コピーを拒否します。フォルダーの統合や上書きでは転送先のリンクをたどりません。
+- **リンク:** ローカルのシンボリックリンクはリンクとしてコピーできない場合、コピーを拒否します。Linux と macOS ではリンクのドラッグ時に、リンク先ではなくリンク自体があるディスクを基にコピーか移動かを決めます。フォルダーの統合や上書きでは転送先のリンクをたどりません。
 - **S3:** 標準の AWS エンドポイントでの移動には null 以外のバージョン ID が必要で、元に戻せません。独自の接続先で新規ファイルを作成するには条件付き書き込みへの対応確認が必要です。
 
 #### 転送と復旧
