@@ -18,7 +18,6 @@ use iris_core_domain::types::read_handle::ReadHandle;
 use iris_core_domain::types::transfer::JobId;
 use iris_jobstore::writer_task::JobStore;
 use std::future::Future;
-use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -87,7 +86,6 @@ struct ProgressReader {
     wait_for_resume: Option<PauseFuture>,
 }
 
-const PROGRESS_READER_READ_BYTES: usize = 64 * 1024;
 const PROGRESS_NOTIFY_INTERVAL_SLOW: u64 = 64 * 1024;
 const PROGRESS_NOTIFY_INTERVAL_DEFAULT: u64 = 256 * 1024;
 const PROGRESS_NOTIFY_INTERVAL_FAST: u64 = 1024 * 1024;
@@ -204,46 +202,40 @@ impl AsyncRead for ProgressReader {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let bytes_just_read = if let Some(total) = this.bytes_total {
-            let remaining = total.saturating_sub(this.bytes_read);
-            if remaining == 0 {
-                let mut probe = [0_u8; 1];
-                let mut probe_buf = ReadBuf::new(&mut probe);
-                return match this.inner.as_mut().poll_read(cx, &mut probe_buf) {
-                    Poll::Ready(Ok(())) if probe_buf.filled().is_empty() => Poll::Ready(Ok(())),
-                    Poll::Ready(Ok(())) => Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "source stream exceeded its advertised length",
-                    ))),
-                    other => other,
-                };
+        let remaining = this
+            .bytes_total
+            .map(|total| total.saturating_sub(this.bytes_read));
+        if remaining == Some(0) {
+            let mut probe = [0_u8; 1];
+            let mut probe_buf = ReadBuf::new(&mut probe);
+            std::task::ready!(this.inner.as_mut().poll_read(cx, &mut probe_buf))?;
+            if !probe_buf.filled().is_empty() {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "source stream exceeded its advertised length",
+                )));
             }
-            let mut scratch = [MaybeUninit::uninit(); PROGRESS_READER_READ_BYTES];
-            let limit = remaining
-                .min(buf.remaining() as u64)
-                .min(scratch.len() as u64) as usize;
-            let mut source_buf = ReadBuf::uninit(&mut scratch[..limit]);
-            match this.inner.as_mut().poll_read(cx, &mut source_buf) {
-                Poll::Ready(Ok(())) => {
-                    let bytes = source_buf.filled();
-                    if bytes.is_empty() {
-                        return Poll::Ready(Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "source stream ended before its advertised length",
-                        )));
-                    }
-                    buf.put_slice(bytes);
-                    bytes.len() as u64
-                }
-                other => return other,
-            }
+            return Poll::Ready(Ok(()));
+        }
+
+        // Let the destination choose its I/O size. Only restrict the final
+        // read when its buffer could expose bytes beyond the declared length.
+        let filled_before = buf.filled().len();
+        if let Some(limit) = remaining.filter(|&n| n < buf.remaining() as u64) {
+            let mut tail = ReadBuf::new(buf.initialize_unfilled_to(limit as usize));
+            std::task::ready!(this.inner.as_mut().poll_read(cx, &mut tail))?;
+            let count = tail.filled().len();
+            buf.advance(count);
         } else {
-            let filled_before = buf.filled().len();
-            match this.inner.as_mut().poll_read(cx, buf) {
-                Poll::Ready(Ok(())) => (buf.filled().len() - filled_before) as u64,
-                other => return other,
-            }
-        };
+            std::task::ready!(this.inner.as_mut().poll_read(cx, buf))?;
+        }
+        let bytes_just_read = (buf.filled().len() - filled_before) as u64;
+        if bytes_just_read == 0 && remaining.is_some() {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "source stream ended before its advertised length",
+            )));
+        }
         let Some(next_bytes_read) = this.bytes_read.checked_add(bytes_just_read) else {
             return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
