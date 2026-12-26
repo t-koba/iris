@@ -140,6 +140,32 @@ impl SftpClient {
         Ok(self.0.raw.lstat(path).await?.attrs)
     }
 
+    /// A mapping is user-configured, not an identity proof. Decline stale or
+    /// inconsistent candidates before handing a stream to the destination.
+    pub async fn open_mapped_read(
+        &self,
+        path: &str,
+        size: u64,
+        modified: std::time::SystemTime,
+    ) -> Option<iris_core_domain::types::read_handle::ReadHandle> {
+        let attrs = self.lstat(path).await.ok()?;
+        let seconds = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        if !attrs.file_type().is_file()
+            || attrs.size != Some(size)
+            || u64::from(attrs.mtime?) != seconds
+        {
+            return None;
+        }
+        Some(iris_core_domain::types::read_handle::ReadHandle {
+            stream: Box::pin(self.open_read(path, 0, None).await.ok()?),
+            content_length: Some(size),
+            content_range: None,
+        })
+    }
+
     /// Open an opaque cursor. No directory entries are fetched until `next_page`.
     pub async fn open_dir(&self, path: &str) -> Result<SftpDirCursor, SftpError> {
         validate_sftp_path(path)?;

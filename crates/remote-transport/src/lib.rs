@@ -299,15 +299,18 @@ impl RemoteTransportMapping {
     /// Remote absolute path: `remote_base_path` + the relative part.
     pub fn remote_path_for(&self, local: &Path) -> Option<String> {
         let relative = self.relative_for(local)?;
-        let base = self.remote_base_path.trim_end_matches('/');
-        let rel_str = relative.to_string_lossy();
-        if rel_str.is_empty() {
-            Some(base.to_string())
-        } else if base.is_empty() {
-            Some(format!("/{}", rel_str))
-        } else {
-            Some(format!("{}/{}", base, rel_str))
+        let mut remote = self.remote_base_path.trim_end_matches('/').to_owned();
+        for component in relative.components() {
+            let std::path::Component::Normal(name) = component else {
+                return None;
+            };
+            remote.push('/');
+            remote.push_str(name.to_str()?);
         }
+        if remote.is_empty() {
+            remote.push('/');
+        }
+        Some(remote)
     }
 
     /// `user@host`, or just `host` when no user name is set.

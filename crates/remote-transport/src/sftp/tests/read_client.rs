@@ -144,7 +144,7 @@ impl russh_sftp::server::Handler for ReadServer {
         let attrs = match path.as_str() {
             "/root/link" | "/root/sparse/omitted-link" => attributes("link"),
             "/root/sparse/omitted-dir" => attributes("folder"),
-            "/root/sparse/omitted-file" => attributes("a"),
+            "/root/a" | "/root/sparse/omitted-file" => attributes("a"),
             "/root/sparse/probed-link-dir" | "/root/sparse/ambiguous" => FileAttributes::empty(),
             "/root/sparse/denied" => return Err(StatusCode::PermissionDenied.into()),
             "/root/offline/offline" => return Err(StatusCode::ConnectionLost.into()),
@@ -562,4 +562,30 @@ async fn canceled_read_can_resume_with_a_smaller_buffer() {
     assert_eq!(&buffer[..2], b"12");
     drop(reader);
     wire.closed(1).await;
+}
+
+#[tokio::test]
+async fn mapped_download_matches_the_mounted_file_before_reading() {
+    let (client, _wire) = connect(None).await;
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(MTIME.into());
+    let size = CONTENT.len() as u64;
+    assert!(client
+        .open_mapped_read("/root/link", size, modified)
+        .await
+        .is_none());
+    assert!(client
+        .open_mapped_read("/root/a", size + 1, modified)
+        .await
+        .is_none());
+    assert!(client
+        .open_mapped_read("/root/a", size, std::time::UNIX_EPOCH)
+        .await
+        .is_none());
+    let mut handle = client
+        .open_mapped_read("/root/a", size, modified)
+        .await
+        .unwrap();
+    let mut bytes = Vec::new();
+    handle.stream.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, CONTENT);
 }

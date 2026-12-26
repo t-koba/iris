@@ -40,6 +40,9 @@ fn remote_path_builds_correctly() {
         "/data/share/photos/2024"
     );
     assert!(m.remote_path_for(Path::new("/other")).is_none());
+    assert!(m
+        .remote_path_for(Path::new("/Volumes/share/../other"))
+        .is_none());
 }
 
 #[test]

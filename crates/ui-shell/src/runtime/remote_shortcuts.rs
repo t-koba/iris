@@ -203,6 +203,39 @@ impl AppRuntime {
         Ok(())
     }
 
+    /// Only replace the read side. The normal relay still owns cancellation,
+    /// destination conflicts, staged installation, and the receipt used for Undo.
+    pub(super) async fn mapped_download(
+        &self,
+        src: &Path,
+        dst: &Path,
+    ) -> Option<(iris_core_domain::types::read_handle::ReadHandle, SystemTime)> {
+        use crate::remote_transport::{RemoteTransportKind, SftpClient, SftpConnectionOptions};
+        let (None, Some(mapping)) = self.lookup_transport_mappings(dst, src) else {
+            return None;
+        };
+        if !matches!(
+            mapping.transport,
+            RemoteTransportKind::Sftp | RemoteTransportKind::Auto
+        ) {
+            return None;
+        }
+        mapping.validate().ok()?;
+        let remote = mapping.remote_path_for(src)?;
+        let meta = tokio::fs::symlink_metadata(src).await.ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let modified = meta.modified().ok()?;
+        let client = SftpClient::connect(&SftpConnectionOptions::from(&mapping))
+            .await
+            .ok()?;
+        let handle = client
+            .open_mapped_read(&remote, meta.len(), modified)
+            .await?;
+        Some((handle, modified))
+    }
+
     pub(crate) fn has_remote_destination_transport_mapping(&self, destination: &Path) -> bool {
         let dest_dir = destination.parent().unwrap_or(destination);
         self.lookup_transport_mappings(dest_dir, destination)

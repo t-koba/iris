@@ -809,6 +809,23 @@ impl AppRuntime {
             }
         }
 
+        // Never substitute the source of a destructive operation. A failed
+        // lookup can use the mount; once a destination write starts it cannot
+        // be retried through a different route on an ambiguous outcome.
+        let download = if !is_move
+            && !same_backend
+            && matches!(src_resolved.kind, VolumeKind::Nfs | VolumeKind::Local)
+            && dst_resolved.kind == VolumeKind::Local
+        {
+            let cancel = control.cancel_token();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("transfer canceled".into()),
+                handle = self.mapped_download(src_path,dst) => handle,
+            }
+        } else {
+            None
+        };
         let result = if is_move {
             move_via_copy_with_verify_and_control(
                 src_resolved.adapter.as_ref(),
@@ -827,6 +844,17 @@ impl AppRuntime {
                     high_risk_path,
                     retry_policy: None,
                 },
+            )
+            .await
+        } else if let Some((handle, modified)) = download {
+            iris_transfer::executor::client_relay_copy_from_handle(
+                handle,
+                Some(modified),
+                dst_resolved.adapter.as_ref(),
+                &dst_ref,
+                progress_tx,
+                relay_conflict,
+                Some(control),
             )
             .await
         } else {

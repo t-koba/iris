@@ -12,7 +12,7 @@ Rust と [iced](https://iced.rs) で作ったクロスプラットフォーム�
 - **接続先**: ローカル、NFS マウント、SMB2/3（OS のマウントを使わない独自クライアント）、SFTP、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV。
   Google Drive の OAuth 設定、権限、制限は [日本語ガイド](docs/google-drive-ja.md) / [English guide](docs/google-drive.md)、OneDrive の接続方法は [日本語ガイド](docs/onedrive-ja.md) / [English guide](docs/onedrive.md)、WebDAV の設定、対応操作、制限は [日本語ガイド](docs/webdav-ja.md) / [English guide](docs/webdav.md)、直接 SFTP を閲覧する方法は [日本語ガイド](docs/sftp-ja.md) / [English guide](docs/sftp.md) を参照してください。
   Linux では GIO（`gio mount`・デスクトップのファイルマネージャー）でマウントした共有もボリュームに表示します
-- **高速転送**: マウント済みの SMB/NFS 共有を SSH ホストに対応付けると、SFTP / rsync で直接転送します
+- **ダウンロード**: SMB/NFS 共有の SFTP または自動マッピングを有効にすると、別のローカルディスクへの通常ファイルのコピーで SSH 経由で読み取ります。サイズと更新日時だけを照合するため、SSH 側が同じファイルを指すことを確認してください。読み取りを開始できないときや移動、アップロード、rsync 専用の設定ではマウントを使います。
 - **プレビュー**: JPEG・PNG・GIF・BMP・TIFF・WebP・ICO・AVIF・JPEG 2000・JPEG XR・JPEG XL・HEIC/HEIF、
   RAW の埋め込みプレビュー（ARW・CR3・DNG・NEF・NRW。`raw-full` では CR2・ORF・RAF・RW2・X3F も）、動画（FFmpeg）、PDF
   Linux では、ローカルと確認できるファイルシステム、および NFS/SMB/SSHFS/DAV/GIO など対応するネットワークマウントで自動プレビューを行います。Iris が種類を確認できないマウント（未確認の FUSE など）では、意図しないクラウドダウンロードを防ぐためプレビューを行いません。対応サービスには Iris の接続機能も使えます。
@@ -27,7 +27,6 @@ Rust と [iced](https://iced.rs) で作ったクロスプラットフォーム�
   あります。上書きには元の内容を保護するため所有者専用の作業用フォルダー（`dmask=0077`）が必要です。
   NFS では上書き時はロックと安定したファイル ID、新規作成時は
   置換禁止の名前変更またはハードリンクが必要です。最終書き込み中の切断で復元できない場合があります。
-  SSH による高速転送は別の経路を使います。
 - **ファイル操作**: コピー・移動（移動は「コピー → 検証 → 元を削除」の順）、一時停止・再開・キャンセル、
   ディスクに保存したジョブのアプリ再起動後の再開、競合時の確認、元に戻す／やり直し。
   S3 からのファイル移動は、AWS の標準エンドポイントで移動元に空でも `null` でもない `VersionId` がある場合に限ります。

@@ -14,8 +14,11 @@ of photos, RAW images, video, and PDFs.
   SFTP, S3, pCloud, Google Drive, OneDrive, and HTTPS WebDAV. See the [Google Drive guides](docs/google-drive.md) for OAuth scopes
   and limits, the [OneDrive guide](docs/onedrive.md), the [WebDAV guide](docs/webdav.md), and the [SFTP guide](docs/sftp.md). On Linux, shares mounted through
   GIO (`gio mount` or the desktop file manager) also appear as volumes.
-- **Fast transfers:** associate an SSH host with a mounted SMB/NFS share to transfer directly with
-  SFTP or rsync.
+- **Mapped downloads:** enable an SFTP or Auto mapping to read regular files from a mounted
+  SMB/NFS share over SSH when copying to a separate local disk. Verify that the SSH folder
+  points to the same files: size and modification time are checked, not content identity.
+  If the stream cannot be opened, Iris reads through the mount instead. Moves, uploads and
+  rsync-only mappings use the mount.
 - **Previews:** JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, AVIF, JPEG 2000, JPEG XR, JPEG XL, and
   HEIC/HEIF; embedded RAW previews for ARW, CR3, DNG, NEF, and NRW (CR2, ORF, RAF, RW2, and X3F are
   also available with `raw-full`); video thumbnails through FFmpeg; and PDFs.
@@ -36,7 +39,7 @@ of photos, RAW images, video, and PDFs.
   private temporary folder (`dmask=0077`) to protect the old contents.
   On NFS, replacing a file requires locking and consistent file IDs;
   creating one requires no-replace rename or hard links. A connection loss during the final
-  write can prevent recovery. Accelerated SSH transfers use a separate path.
+  write can prevent recovery.
 - **File operations:** copy and move (move is copy, verify, then delete the source),
   pause/resume/cancel, resume after restart for jobs saved to disk, conflict handling, undo, and redo.
   S3 file moves are supported only on standard AWS endpoints when the source has a nonempty, non-`null`
