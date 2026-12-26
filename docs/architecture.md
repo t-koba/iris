@@ -418,8 +418,11 @@ used to complete the destination upload. Non-overwrite completion stays
 conditional; a conflict on a streamed copy aborts the upload before a fresh GET
 attempt. Failed uploads are aborted on a best-effort basis, including
 when their copy future is dropped. If the create response is lost or the process
-exits, S3 lifecycle rules can clean up incomplete uploads. For journaled multipart transfers, Iris waits for outstanding
-requests before aborting leftover sessions of canceled or completed jobs. The
+exits, S3 lifecycle rules can clean up incomplete uploads. For journaled multipart transfers, Iris gives outstanding
+mutations a grace period after cancellation (`RetryPolicy::multipart_grace`,
+five seconds by default), then releases local capacity even if the server never
+replies. A timeout leaves the remote result uncertain. Final abort attempts
+for leftover sessions use the same time limit per request. The
 owning window retains the exact key and upload ID until abort succeeds or S3
 reports `NoSuchUpload`, and retries at account restoration or reconnection.
 This cannot recover upload IDs lost before journaling. Only the transfer

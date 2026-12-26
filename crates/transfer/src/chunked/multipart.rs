@@ -48,7 +48,10 @@ pub(crate) async fn copy_chunked_to_multipart(
     } = request;
     require_exact_chunked_destination(&on_conflict)?;
     let plan = plan_chunked_transfer(total_len, part_size, requested_in_flight);
-    let _request_budget = request_budget(plan.max_in_flight).await?;
+    let _request_budget = tokio::select! {
+        permit = request_budget(plan.max_in_flight) => permit?,
+        () = retry.cancel_token.cancelled() => return transfer_canceled(),
+    };
     if plan.ranges.len() > 10_000 {
         return Err(BackendError::Unsupported {
             operation: "multipart upload exceeds 10,000 parts",
@@ -410,7 +413,11 @@ async fn create_and_persist_multipart_session(
     )
     .await?;
     if let Err(error) = persist_multipart_session(journal, &session, false) {
-        let _ = backend.abort_multipart_upload(&session).await;
+        let _ = tokio::time::timeout(
+            retry.policy.multipart_grace,
+            backend.abort_multipart_upload(&session),
+        )
+        .await;
         return Err(error);
     }
     Ok(session)
@@ -505,9 +512,12 @@ pub async fn abort_finished_upload(
     backend: &dyn BackendAdapter,
     upload: &PersistedMultipartUpload,
 ) -> Result<(), BackendError> {
-    backend
-        .abort_multipart_upload(&multipart_session_from_persisted(upload))
-        .await?;
+    tokio::time::timeout(
+        crate::error_handler::RetryPolicy::default().multipart_grace,
+        backend.abort_multipart_upload(&multipart_session_from_persisted(upload)),
+    )
+    .await
+    .map_err(|error| BackendError::Internal(Box::new(error)))??;
     store
         .remove_multipart_upload(&upload.job_id, upload.entry_index, &upload.upload_id)
         .map_err(jobstore_error_to_backend_error)

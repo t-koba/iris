@@ -259,7 +259,8 @@ where
 }
 
 // A dispatched multipart mutation can succeed even if we drop its future.
-// Observe its result before canceling; waits and further attempts still stop.
+// Give a late response (especially a new upload ID) a bounded chance to arrive.
+// Expiry is cancellation, never a retry or proof the server did nothing.
 async fn retry_mutation<T, Operation, OperationFuture>(
     policy: &RetryPolicy,
     pause_rx: watch::Receiver<bool>,
@@ -273,7 +274,14 @@ where
     let mut attempt = 0;
     loop {
         wait_for_resume_or_cancel(pause_rx.clone(), cancel_token.clone()).await?;
-        let result = operation().await;
+        let result = tokio::select! {
+            biased;
+            result = operation() => result,
+            () = async {
+                cancel_token.cancelled().await;
+                sleep(policy.multipart_grace).await;
+            } => return transfer_canceled(),
+        };
         match result {
             Ok(value) => return Ok(value),
             Err(error) if policy.should_retry(attempt, &error) => {
@@ -544,10 +552,8 @@ mod tests {
         let cancel = cancel_token.clone();
         let calls = AtomicU32::new(0);
         let policy = RetryPolicy {
-            max_retries: 5,
-            initial_delay: std::time::Duration::from_secs(60),
-            max_delay: std::time::Duration::from_secs(60),
-            backoff_factor: 2.0,
+            initial_delay: Duration::from_secs(60),
+            ..RetryPolicy::default()
         };
 
         let result: Result<(), BackendError> =
@@ -565,6 +571,30 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn canceled_mutation_collects_late_success_but_releases_stalled_requests() {
+        let (_tx, pause) = watch::channel(false);
+        let policy = RetryPolicy {
+            multipart_grace: Duration::from_millis(20),
+            ..RetryPolicy::default()
+        };
+        for stalled in [false, true] {
+            let cancel = CancellationToken::new();
+            let request = retry_mutation(&policy, pause.clone(), cancel.clone(), || async {
+                cancel.cancel();
+                if stalled {
+                    std::future::pending::<()>().await;
+                }
+                tokio::task::yield_now().await;
+                Ok("upload id")
+            });
+            let result = tokio::time::timeout(Duration::from_secs(2), request)
+                .await
+                .unwrap();
+            assert_eq!(result.ok(), (!stalled).then_some("upload id"));
+        }
     }
 
     #[tokio::test]

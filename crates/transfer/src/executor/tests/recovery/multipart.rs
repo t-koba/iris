@@ -31,7 +31,7 @@ async fn multipart_completion_recovery_never_confuses_conflict_cleanup_with_succ
         max_retries: 0,
         initial_delay: Duration::ZERO,
         max_delay: Duration::ZERO,
-        backoff_factor: 2.0,
+        ..RetryPolicy::default()
     };
     for scenario in [
         "abort",
@@ -214,7 +214,7 @@ async fn multipart_recovery_abort_retry_preserves_untagged_source() {
         max_retries: 1,
         initial_delay: Duration::ZERO,
         max_delay: Duration::ZERO,
-        backoff_factor: 2.0,
+        ..RetryPolicy::default()
     };
 
     let result = execute_copy_delete_move(
@@ -315,7 +315,7 @@ async fn multipart_list_error_verifies_content_before_recovery() {
                     max_retries: 0,
                     initial_delay: Duration::ZERO,
                     max_delay: Duration::ZERO,
-                    backoff_factor: 2.0,
+                    ..RetryPolicy::default()
                 },
                 pause_rx,
                 cancel_token: CancellationToken::new(),
@@ -398,7 +398,7 @@ async fn cancel_during_multipart_recovery_probes_keeps_the_journal() {
         max_retries: 0,
         initial_delay: Duration::ZERO,
         max_delay: Duration::ZERO,
-        backoff_factor: 2.0,
+        ..RetryPolicy::default()
     };
     for scenario in [
         "missing-session verification",
@@ -583,7 +583,7 @@ async fn multipart_move_never_deletes_source_without_byte_identical_recovery() {
             max_retries: 0,
             initial_delay: Duration::ZERO,
             max_delay: Duration::ZERO,
-            backoff_factor: 2.0,
+            ..RetryPolicy::default()
         };
         let result = execute_copy_delete_move(
             &src_backend,
@@ -634,7 +634,7 @@ async fn multipart_move_never_deletes_source_without_byte_identical_recovery() {
             max_retries: 0,
             initial_delay: Duration::ZERO,
             max_delay: Duration::ZERO,
-            backoff_factor: 2.0,
+            ..RetryPolicy::default()
         };
         let result = execute_copy_delete_move(
             &src_backend,
@@ -685,7 +685,7 @@ async fn multipart_move_never_deletes_source_without_byte_identical_recovery() {
             max_retries: 0,
             initial_delay: Duration::ZERO,
             max_delay: Duration::ZERO,
-            backoff_factor: 2.0,
+            ..RetryPolicy::default()
         };
         let result = execute_copy_delete_move(
             &src_backend,
@@ -824,7 +824,7 @@ impl StaleMultipartFixture {
                     max_retries,
                     initial_delay: Duration::ZERO,
                     max_delay: Duration::ZERO,
-                    backoff_factor: 2.0,
+                    ..RetryPolicy::default()
                 },
                 pause_rx,
                 cancel_token,

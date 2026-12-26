@@ -4,6 +4,8 @@ use std::time::Duration;
 /// Exponential backoff with a retry limit.
 #[derive(Clone, Debug)]
 pub struct RetryPolicy {
+    /// Time to collect in-flight multipart results after cancellation, or try final cleanup.
+    pub multipart_grace: Duration,
     pub max_retries: u32,
     pub initial_delay: Duration,
     pub max_delay: Duration,
@@ -13,6 +15,7 @@ pub struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
+            multipart_grace: Duration::from_secs(5),
             max_retries: 5,
             initial_delay: Duration::from_secs(1),
             max_delay: Duration::from_secs(60),

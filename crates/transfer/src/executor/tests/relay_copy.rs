@@ -995,7 +995,7 @@ async fn chunked_copy_retries_transient_range_read_and_write_failures() {
         max_retries: 3,
         initial_delay: Duration::ZERO,
         max_delay: Duration::ZERO,
-        backoff_factor: 2.0,
+        ..RetryPolicy::default()
     };
 
     let result = client_relay_copy(
