@@ -1,7 +1,36 @@
 use super::navigation::{entry_offset, EntryIndex, PaneState};
 use iris_core_domain::types::object::{ObjectKey, ObjectRef};
 
+/// File bytes exclude directories and are only available for complete totals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectionSummary {
+    pub files: usize,
+    pub folders: usize,
+    pub file_bytes: Option<u64>,
+}
+
 impl PaneState {
+    pub fn selection_summary(&self) -> SelectionSummary {
+        let mut summary = SelectionSummary::default();
+        let mut bytes = Some(0u64);
+        for &index in &self.selected_indices {
+            let Some(entry) = self.entry(index) else {
+                bytes = None;
+                continue;
+            };
+            if entry.is_dir {
+                summary.folders += 1;
+            } else {
+                summary.files += 1;
+                bytes = bytes.and_then(|sum| sum.checked_add(entry.size?));
+            }
+        }
+        if summary.files > 0 {
+            summary.file_bytes = bytes;
+        }
+        summary
+    }
+
     pub(crate) fn single_selected_index(&self) -> Option<EntryIndex> {
         if self.selected_indices.len() != 1 {
             return None;
@@ -192,6 +221,33 @@ mod tests {
     use super::*;
     use crate::test_support::local_entry;
     use std::collections::HashSet;
+
+    #[test]
+    fn selection_totals_exclude_folders_and_distinguish_empty_from_unknown() {
+        let mut pane = PaneState::default();
+        let mut folder = local_entry("/folder", true);
+        folder.size = Some(4096);
+        let mut empty = local_entry("/empty", false);
+        empty.size = Some(0);
+        let mut photo = local_entry("/photo", false);
+        photo.size = Some(200);
+        pane.replace_entries(vec![folder, empty, photo, local_entry("/unknown", false)]);
+        pane.select_single(0);
+        assert_eq!(pane.selection_summary().file_bytes, None);
+        pane.toggle_selection(1);
+        assert_eq!(pane.selection_summary().file_bytes, Some(0));
+        pane.toggle_selection(2);
+        assert_eq!(
+            pane.selection_summary(),
+            SelectionSummary {
+                files: 2,
+                folders: 1,
+                file_bytes: Some(200)
+            }
+        );
+        pane.select_all();
+        assert_eq!(pane.selection_summary().file_bytes, None);
+    }
 
     #[test]
     fn shift_selection_uses_visible_focus_when_filter_hides_anchor() {

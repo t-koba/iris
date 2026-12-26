@@ -45,14 +45,17 @@ fn major_views_render_stable_snapshots() {
     let _ = preview::view_preview_panel(&preview_unknown);
     snapshot_view("view__preview_unknown", "preview_panel", &preview_unknown);
 
-    let _ = properties::view_properties_panel(&state);
+    let _ = properties::view_properties_panel(&state, state.active_pane().selection_summary());
     snapshot_view("view__properties_text", "properties_panel", &state);
 
     let mut multi_select = sample_state();
     multi_select.pane_mut(0).rebuild_visible_indices();
     multi_select.pane_mut(0).select_all();
     multi_select.pane_mut(0).focused_index = Some(0);
-    let _ = properties::view_properties_panel(&multi_select);
+    let _ = properties::view_properties_panel(
+        &multi_select,
+        multi_select.active_pane().selection_summary(),
+    );
     snapshot_view(
         "view__properties_multi_select",
         "properties_panel",

@@ -33,6 +33,7 @@ pub use navigation::{
     local_breadcrumbs, BreadcrumbSegment, DirectoryTarget, EntryIndex, PaneLoadState, PaneState,
     PathSuggestion,
 };
+pub use selection::SelectionSummary;
 pub use settings::CloudOAuthAttempt;
 pub(crate) use settings::SharePointPicker;
 pub use settings::{

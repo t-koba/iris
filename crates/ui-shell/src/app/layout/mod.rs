@@ -379,7 +379,8 @@ fn view_main_layout(state: &AppState) -> Element<'_, Message> {
     } else {
         Some(view_toolbar(state))
     };
-    let status_bar = view_status_bar(state);
+    let selection = state.active_pane().selection_summary();
+    let status_bar = view_status_bar(state, selection);
 
     let is_resizing_sidebar = matches!(
         state.resize_state,
@@ -493,7 +494,7 @@ fn view_main_layout(state: &AppState) -> Element<'_, Message> {
             };
 
             layout = layout.push(
-                container(build_right_panel_content(state))
+                container(build_right_panel_content(state, selection))
                     .width(Length::Fixed(resolved.right_panel_width))
                     .height(Length::Fill),
             );
@@ -509,7 +510,7 @@ fn view_main_layout(state: &AppState) -> Element<'_, Message> {
             );
         }
         PreviewPosition::Top | PreviewPosition::Bottom if use_positional_layout => {
-            let preview_content = build_right_panel_content(state);
+            let preview_content = build_right_panel_content(state, selection);
             let main_with_preview = if state.preview_position == PreviewPosition::Top {
                 if let Some(title_bar) = title_bar {
                     Column::new()
@@ -602,7 +603,7 @@ fn view_main_layout(state: &AppState) -> Element<'_, Message> {
                     is_resizing_right,
                 ));
                 layout = layout.push(
-                    container(build_right_panel_content(state))
+                    container(build_right_panel_content(state, selection))
                         .width(Length::Fixed(resolved.right_panel_width))
                         .height(Length::Fill),
                 );
@@ -652,7 +653,7 @@ fn view_main_layout(state: &AppState) -> Element<'_, Message> {
             column![
                 header,
                 rule::horizontal(1),
-                build_right_panel_content(state)
+                build_right_panel_content(state, selection)
             ]
             .spacing(4)
             .height(Length::Fill),

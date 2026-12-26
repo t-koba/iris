@@ -384,7 +384,10 @@ pub(super) fn toolbar_wrap<'a>(
         .into()
 }
 
-pub(super) fn view_status_bar(state: &AppState) -> Element<'_, Message> {
+pub(super) fn view_status_bar(
+    state: &AppState,
+    selection: crate::state::SelectionSummary,
+) -> Element<'_, Message> {
     use crate::views::theme;
 
     let muted = theme::muted_color(&crate::app::theme(state));
@@ -392,13 +395,7 @@ pub(super) fn view_status_bar(state: &AppState) -> Element<'_, Message> {
     let (count, selected) = (active.entries.len(), active.selected_indices.len());
     let mut parts = vec![tr_with("status-items", &[("count", count.into())])];
     if selected > 0 {
-        let total_size: u64 = active
-            .selected_indices
-            .iter()
-            .filter_map(|&index| active.entry(index))
-            .filter_map(|entry| entry.size)
-            .sum();
-        if total_size > 0 {
+        if let Some(total_size) = selection.file_bytes {
             parts.push(tr_with(
                 "status-selected-size",
                 &[
@@ -526,7 +523,7 @@ mod status_bar_help_tests {
         for dual_pane_enabled in [false, true] {
             let mut state = AppState::default();
             state.dual_pane_enabled = dual_pane_enabled;
-            let _view = view_status_bar(&state);
+            let _view = view_status_bar(&state, state.active_pane().selection_summary());
             assert!(matches!(
                 status_bar_help_message(),
                 Message::AppMenuCommand(AppMenuCommand::OpenHelp)

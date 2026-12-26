@@ -22,7 +22,10 @@ fn section_break(content: PanelColumn, title: String) -> PanelColumn {
         .push(section_header(title))
 }
 
-pub fn view_properties_panel(state: &AppState) -> Element<'_, Message> {
+pub fn view_properties_panel(
+    state: &AppState,
+    selection: crate::state::SelectionSummary,
+) -> Element<'_, Message> {
     let muted = theme::muted_color(&crate::app::theme(state));
     let mut content = column![].spacing(6);
 
@@ -35,13 +38,8 @@ pub fn view_properties_panel(state: &AppState) -> Element<'_, Message> {
                 .center_x(Length::Fill)
                 .padding(16),
         );
-    } else if pane.selected_indices.len() == 1 {
-        if let Some(entry) = pane
-            .selected_indices
-            .iter()
-            .next()
-            .and_then(|index| pane.entry(*index))
-        {
+    } else if let Some(index) = pane.single_selected_index() {
+        if let Some(entry) = pane.entry(index) {
             content = entry_section(content, entry, state);
         }
     } else {
@@ -55,45 +53,16 @@ pub fn view_properties_panel(state: &AppState) -> Element<'_, Message> {
         );
         content = content.push(iced::widget::rule::horizontal(1));
 
-        let total_size: u64 = pane
-            .selected_indices
-            .iter()
-            .filter_map(|&i| pane.entry(i))
-            .filter_map(|e| e.size)
-            .sum();
-
-        let dir_count = pane
-            .selected_indices
-            .iter()
-            .filter_map(|&i| pane.entry(i))
-            .filter(|e| e.is_dir)
-            .count();
-
-        let file_count = count - dir_count;
-
-        if file_count > 0 {
-            content = content.push(info_row(
-                tr("properties-file-count"),
-                format!("{}", file_count),
-            ));
+        for (label, count) in [
+            ("properties-file-count", selection.files),
+            ("properties-folder-count", selection.folders),
+        ] {
+            if count > 0 {
+                content = content.push(info_row(tr(label), count.to_string()));
+            }
         }
-        if dir_count > 0 {
-            content = content.push(info_row(
-                tr("properties-folder-count"),
-                format!("{}", dir_count),
-            ));
-        }
-        if total_size > 0 {
-            content = content.push(info_row(
-                tr("properties-total-size"),
-                tr_with(
-                    "properties-size-with-bytes",
-                    &[
-                        ("size", format_size(total_size).into()),
-                        ("bytes", total_size.into()),
-                    ],
-                ),
-            ));
+        if let Some(bytes) = selection.file_bytes {
+            content = content.push(size_row("properties-total-size", bytes));
         }
     }
 
@@ -132,6 +101,19 @@ fn selectable_property_text(
     } else {
         content.into()
     }
+}
+
+fn size_row(label: &str, size: u64) -> Element<'static, Message> {
+    info_row(
+        tr(label),
+        tr_with(
+            "properties-size-with-bytes",
+            &[
+                ("size", format_size(size).into()),
+                ("bytes", size.to_string().into()),
+            ],
+        ),
+    )
 }
 
 fn entry_section(content: PanelColumn, entry: &ListEntry, state: &AppState) -> PanelColumn {
@@ -174,14 +156,8 @@ fn entry_section(content: PanelColumn, entry: &ListEntry, state: &AppState) -> P
         entry.object_ref.display_path.clone(),
     ));
 
-    if let Some(size) = entry.size {
-        content = content.push(info_row(
-            tr("properties-size"),
-            tr_with(
-                "properties-size-with-bytes",
-                &[("size", format_size(size).into()), ("bytes", size.into())],
-            ),
-        ));
+    if let Some(size) = entry.size.filter(|_| !entry.is_dir) {
+        content = content.push(size_row("properties-size", size));
     }
 
     if let Some(mtime) = entry.mtime {

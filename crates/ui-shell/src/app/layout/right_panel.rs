@@ -1,6 +1,9 @@
 use super::*;
 
-pub(super) fn build_right_panel_content(state: &AppState) -> Element<'_, Message> {
+pub(super) fn build_right_panel_content(
+    state: &AppState,
+    selection: crate::state::SelectionSummary,
+) -> Element<'_, Message> {
     use crate::views::{properties, theme};
 
     let both_visible = state.preview_panel_visible && state.properties_panel_visible;
@@ -12,7 +15,7 @@ pub(super) fn build_right_panel_content(state: &AppState) -> Element<'_, Message
         let preview_elem = container(preview::view_preview_panel(state))
             .width(Length::Fill)
             .height(Length::Fill);
-        let props_elem = container(properties::view_properties_panel(state))
+        let props_elem = container(properties::view_properties_panel(state, selection))
             .width(Length::Fill)
             .height(Length::Fill);
 
@@ -100,7 +103,7 @@ pub(super) fn build_right_panel_content(state: &AppState) -> Element<'_, Message
             .width(Length::Fill)
             .into()
     } else if state.properties_panel_visible {
-        container(properties::view_properties_panel(state))
+        container(properties::view_properties_panel(state, selection))
             .style(theme::panel_style)
             .height(Length::Fill)
             .width(Length::Fill)
