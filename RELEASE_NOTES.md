@@ -27,7 +27,7 @@ This is Iris's first public release. **Keep backups of irreplaceable data** and 
 
 ### Transfers and recovery
 
-**If a move stops, check both locations before retrying.** Cancel leaves completed files in place. Iris refreshes affected folders in both panes.
+**If a move stops, check both locations before retrying.** Cancel leaves completed files in place. Temporary files may take a moment to disappear. Iris refreshes affected folders in both panes.
 
 - **Jobs:** “Finishing…” means Iris may still be saving or checking the copy. Pause takes effect at a safe checkpoint. When copying in chunks to disk, Iris checks for a resized temporary file and for cancellation before publishing the copy. A paused move waits for Resume before removing the original.
 - **After restarting:** Reconnect the drive or account (same drive letter on Windows), then choose **Jobs → Resume**. Undo covers only files transferred after resuming. Wait for Undo or Redo to finish before repeating it.
@@ -77,7 +77,7 @@ Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読�
 
 #### 転送と復旧
 
-**移動が中断したら、再試行の前に移動元と移動先の両方を確認してください。** キャンセルしても転送済みのファイルは残ります。転送終了時には両ペインで該当フォルダーの表示を更新します。
+**移動が中断したら、再試行の前に移動元と移動先の両方を確認してください。** キャンセルしても転送済みのファイルは残ります。一時ファイルの削除には時間がかかる場合があります。転送終了時には両ペインで該当フォルダーの表示を更新します。
 
 - **ジョブ:** 「完了処理中…」ではコピーの保存や照合が続いていることがあります。一時停止は安全に中断できる時点で有効になります。ディスクへの分割コピーでは、保存先に反映する前に一時ファイルのサイズ変更とキャンセルの有無を確認します。移動を一時停止した場合は再開するまで元ファイルを削除しません。
 - **再起動後:** ドライブやアカウントに再接続し（Windows では同じドライブ文字）、「ジョブ」で「再開」を選びます。元に戻せるのは再開後の転送分だけです。「元に戻す」「やり直す」は前の操作が終わってから実行してください。

@@ -1,7 +1,7 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod guarded;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use guarded::{ReadAlias, TrashSource};
+pub use guarded::TrashSource;
 
 use crate::error::PlatformError;
 use std::ffi::OsString;

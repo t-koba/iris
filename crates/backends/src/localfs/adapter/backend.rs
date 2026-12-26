@@ -231,7 +231,7 @@ impl BackendAdapter for LocalFsAdapter {
         let open_display = dst.display_path.clone();
         // Keep path creation and its owner on the same worker: a cancelled future must not
         // clean staging before a detached filesystem call has finished creating it.
-        let (target, file) = tokio::task::spawn_blocking(move || {
+        let (pending, file) = tokio::task::spawn_blocking(move || {
             Self::early_conflict(&open_dst, &open_display, &open_mode)?;
             let target = WriteDestination::prepare(&open_dst, &open_mode, None, move_access)?;
             let file = target.writer()?;
@@ -240,7 +240,7 @@ impl BackendAdapter for LocalFsAdapter {
                 file.set_len(len)
                     .map_err(|e| BackendError::Internal(Box::new(e)))?;
             }
-            Ok::<_, BackendError>((target, file))
+            Ok::<_, BackendError>((super::super::PendingCleanup(Some(target)), file))
         })
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))??;
@@ -250,33 +250,40 @@ impl BackendAdapter for LocalFsAdapter {
             .as_ref()
             .filter(|_| transport.is_some())
             .map(super::super::verified_move::Readback::new);
-        let uploaded = if let Some((transport, length)) = transport {
-            let mut stage = fs::File::from_std(file);
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let observer = readback
-                .as_mut()
-                .map(|r| r as &mut dyn iris_core_domain::types::read_handle::StageReadback);
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let observer = None;
-            if transport
-                .try_write(target.path(), &mut stage, reader.as_mut(), length, observer)
-                .await
-                .map_err(|e| BackendError::Internal(Box::new(e)))?
-            {
-                Some(length)
+        let uploaded = async {
+            let target = pending.0.as_ref().expect("live stage");
+            Ok::<_, BackendError>(if let Some((transport, length)) = transport {
+                let mut stage = fs::File::from_std(file);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let observer = readback
+                    .as_mut()
+                    .map(|r| r as &mut dyn iris_core_domain::types::read_handle::StageReadback);
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                let observer = None;
+                if transport
+                    .try_write(target.path(), &mut stage, reader.as_mut(), length, observer)
+                    .await
+                    .map_err(|e| BackendError::Internal(Box::new(e)))?
+                {
+                    Some(length)
+                } else {
+                    write_stream_to_open_file(stage.into_std().await, reader, content_length)
+                        .await?;
+                    None
+                }
             } else {
-                write_stream_to_open_file(stage.into_std().await, reader, content_length).await?;
+                write_stream_to_open_file(file, reader, content_length).await?;
                 None
-            }
-        } else {
-            write_stream_to_open_file(file, reader, content_length).await?;
-            None
-        };
+            })
+        }
+        .await;
         let network_mount = self.network_mount;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let verification = self.verification.clone();
         let (installed_path, stable_id) = tokio::task::spawn_blocking(move || {
-            let mut target = target;
+            let mut target = pending.take();
+            // A returned write failure joins cleanup just like success.
+            let uploaded = uploaded?;
             if let Some(length) = uploaded {
                 target.refresh_size(length)?;
             }

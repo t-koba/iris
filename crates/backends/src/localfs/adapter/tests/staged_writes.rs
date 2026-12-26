@@ -816,8 +816,8 @@ async fn streamed_write_conflicts_with_a_creator_during_read_and_cleans_failed_d
     assert_eq!(std::fs::read_dir(temp.path()).expect("list").count(), 0);
 }
 
-#[tokio::test]
-async fn cancelled_streamed_write_removes_partial_staging() {
+#[test]
+fn cancelled_streamed_write_removes_partial_staging() {
     const PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
     struct PartialThenWaitingReader {
         started: std::sync::Arc<tokio::sync::Notify>,
@@ -848,64 +848,86 @@ async fn cancelled_streamed_write_removes_partial_staging() {
         }
     }
 
-    let temp = TempDir::new().expect("tempdir");
-    let backend_id = BackendId("stream-cancel-test".into());
-    let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
-    let destination = file_ref(&backend_id, "dst.txt");
-    let destination_path = temp.path().join("dst.txt");
-    let started = std::sync::Arc::new(tokio::sync::Notify::new());
-    let reader = PartialThenWaitingReader {
-        started: std::sync::Arc::clone(&started),
-        remaining: PAYLOAD_BYTES,
-        signaled_wait: false,
-    };
-    let task = tokio::spawn(async move {
-        adapter
-            .write_from_reader(
-                &destination,
-                Box::pin(reader),
-                None,
-                ConflictResolution::Fail,
-            )
-            .await
-    });
+    for (mounted, overwrite) in [(false, false), (false, true), (true, true)] {
+        let temp = TempDir::new().unwrap();
+        let backend_id = BackendId("stream-cancel-test".into());
+        let adapter = if mounted {
+            LocalFsAdapter::nfs_mount(temp.path().into(), backend_id.clone())
+        } else {
+            LocalFsAdapter::new(temp.path().into(), backend_id.clone())
+        };
+        let destination = file_ref(&backend_id, "dst.txt");
+        let destination_path = temp.path().join("dst.txt");
+        let conflict = if overwrite {
+            std::fs::write(&destination_path, b"original bytes").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&destination_path, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+            ConflictResolution::Overwrite
+        } else {
+            ConflictResolution::Fail
+        };
+        let check_destination = || {
+            if overwrite {
+                assert_eq!(std::fs::read(&destination_path).unwrap(), b"original bytes");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(
+                        std::fs::metadata(&destination_path)
+                            .unwrap()
+                            .permissions()
+                            .mode()
+                            & 0o777,
+                        0o600
+                    );
+                }
+            } else {
+                assert!(!destination_path.exists());
+            }
+        };
+        // Runtime shutdown joins any blocking cleanup from dropping the write.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let started = std::sync::Arc::new(tokio::sync::Notify::new());
+                let reader = PartialThenWaitingReader {
+                    started: std::sync::Arc::clone(&started),
+                    remaining: PAYLOAD_BYTES,
+                    signaled_wait: false,
+                };
+                let task = tokio::spawn(async move {
+                    adapter
+                        .write_from_reader(&destination, Box::pin(reader), None, conflict)
+                        .await
+                });
 
-    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
-        .await
-        .expect("stream should reach a pending read after flushing partial data");
-    assert!(!destination_path.exists());
-    let entries = std::fs::read_dir(temp.path())
-        .expect("list staging")
-        .collect::<Result<Vec<_>, _>>()
-        .expect("staging entries");
-    assert_eq!(entries.len(), 1, "the in-flight write owns one staging dir");
-    assert!(entries[0]
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".iris-write-"));
-    let staged_data = entries[0].path().join("data");
-    assert!(staged_data.is_file());
-    assert!(
-        std::fs::metadata(&staged_data)
-            .expect("staged data metadata")
-            .len()
-            > 0,
-        "the reader must flush payload bytes to staging before cancellation"
-    );
+                tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+                    .await
+                    .expect("stream should reach a pending read after flushing partial data");
 
-    task.abort();
-    assert!(task.await.expect_err("aborted write task").is_cancelled());
-    assert!(
-        !destination_path.exists(),
-        "canceled write must not install destination"
-    );
-    assert_eq!(
-        std::fs::read_dir(temp.path())
-            .expect("list after cancel")
-            .count(),
-        0,
-        "dropping the write future must clean its partial staging directory"
-    );
+                check_destination();
+                let stages: Vec<_> = std::fs::read_dir(temp.path())
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(".iris-write-"))
+                    .collect();
+                assert_eq!(stages.len(), 1);
+                assert!(stages[0].path().join("data").metadata().unwrap().len() > 0);
+                task.abort();
+                assert!(task.await.expect_err("aborted write task").is_cancelled());
+            });
+        check_destination();
+        assert_eq!(
+            std::fs::read_dir(temp.path()).unwrap().count(),
+            usize::from(overwrite)
+        );
+    }
 }
 
 #[tokio::test]
@@ -941,103 +963,6 @@ async fn cancel_during_native_copy_keeps_the_previous_file_and_removes_staging()
     );
     assert_eq!(std::fs::read(dir.path().join("dst")).unwrap(), b"old");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-}
-
-#[tokio::test]
-async fn cancelled_overwrite_preserves_existing_destination() {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-
-    struct PartialThenWaitingReader {
-        started: std::sync::Arc<tokio::sync::Notify>,
-        emitted_partial: bool,
-        signaled_wait: bool,
-    }
-    impl AsyncRead for PartialThenWaitingReader {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-            buffer: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            if !self.emitted_partial {
-                buffer.put_slice(b"new bytes");
-                self.emitted_partial = true;
-                return std::task::Poll::Ready(Ok(()));
-            }
-            if !self.signaled_wait {
-                self.signaled_wait = true;
-                self.started.notify_one();
-            }
-            std::task::Poll::Pending
-        }
-    }
-
-    let temp = TempDir::new().expect("tempdir");
-    let backend_id = BackendId("overwrite-cancel-test".into());
-    for adapter in [
-        LocalFsAdapter::new(temp.path().into(), backend_id.clone()),
-        LocalFsAdapter::nfs_mount(temp.path().into(), backend_id.clone()),
-    ] {
-        let destination = file_ref(&backend_id, "dst.txt");
-        let destination_path = temp.path().join("dst.txt");
-        std::fs::write(&destination_path, b"original bytes").expect("existing destination");
-        #[cfg(unix)]
-        std::fs::set_permissions(&destination_path, std::fs::Permissions::from_mode(0o600))
-            .expect("restrictive mode");
-        let started = std::sync::Arc::new(tokio::sync::Notify::new());
-        let reader = PartialThenWaitingReader {
-            started: std::sync::Arc::clone(&started),
-            emitted_partial: false,
-            signaled_wait: false,
-        };
-        let task = tokio::spawn(async move {
-            adapter
-                .write_from_reader(
-                    &destination,
-                    Box::pin(reader),
-                    None,
-                    ConflictResolution::Overwrite,
-                )
-                .await
-        });
-
-        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
-            .await
-            .expect("overwrite stream should block after partial input");
-        assert_eq!(
-            std::fs::read(&destination_path).expect("destination during write"),
-            b"original bytes",
-            "a streamed overwrite must preserve the existing destination until install"
-        );
-
-        task.abort();
-        assert!(task
-            .await
-            .expect_err("aborted overwrite task")
-            .is_cancelled());
-        assert_eq!(
-            std::fs::read(&destination_path).expect("destination after cancel"),
-            b"original bytes",
-            "cancelling an overwrite must preserve existing destination contents"
-        );
-        #[cfg(unix)]
-        assert_eq!(
-            std::fs::metadata(&destination_path)
-                .expect("metadata after cancel")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600,
-            "cancelling an overwrite must preserve restrictive mode"
-        );
-        assert_eq!(
-            std::fs::read_dir(temp.path())
-                .expect("list after cancel")
-                .count(),
-            1,
-            "cancelling an overwrite must remove its staging directory"
-        );
-    }
 }
 
 #[cfg(unix)]
