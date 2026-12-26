@@ -247,8 +247,8 @@ impl WriteDestination {
                     &self.path,
                     dst,
                     self.overwrite_identity.as_ref(),
-                    Some(expected_stage),
-                    Some(expected_parent),
+                    expected_stage,
+                    expected_parent,
                 )?;
             }
             #[cfg(not(windows))]
@@ -290,25 +290,26 @@ pub(super) fn open_verified_staged_writer(
     path: &Path,
     expected: &StableId,
 ) -> Result<std::fs::File, BackendError> {
-    use std::os::windows::fs::{
-        MetadataExt as _VerifiedMetaExt, OpenOptionsExt as _VerifiedOpenExt,
-    };
-    use std::os::windows::io::AsHandle as _VerifiedHandleExt;
-    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    open_verified_stage(path, expected, File::options().write(true))
+}
+
+#[cfg(windows)]
+fn open_verified_stage(
+    path: &Path,
+    expected: &StableId,
+    options: &mut std::fs::OpenOptions,
+) -> Result<File, BackendError> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
     };
-    // FILE_SHARE_DELETE lets Drop remove the staging file while this writer
-    // handle is still open during task cancellation. Linux unlinks open files;
-    // without DELETE sharing Windows would leak the staging directory.
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .access_mode(GENERIC_WRITE | READ_CONTROL)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+    // Generic read and write both include READ_CONTROL. Keep Rust's default
+    // delete sharing so cancellation can clean up an open stream.
+    let file = options
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        .map_err(internal)?;
     let metadata = file
         .metadata()
         .map_err(|e| BackendError::Internal(Box::new(e)))?;
@@ -331,17 +332,18 @@ pub(super) fn open_verified_staged_writer(
             format!("staged file identity changed: {}", path.display()),
         ))));
     }
-    // Fail closed on the exact handle before any payload: the staged file must
-    // carry the single inherited OWNER RIGHTS allow ACE. The check runs through
-    // the audited Windows security boundary against the open handle, never a
-    // pathname, so a swapped or broadened DACL cannot reach the stream.
+    verify_private_file(&file).map_err(internal)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn verify_private_file(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsHandle;
     crate::common::windows_security_operation(
         crate::common::WindowsSecurityOperation::VerifyStagedWriterDacl {
             handle: file.as_handle(),
         },
     )
-    .map_err(|e| BackendError::Internal(Box::new(e)))?;
-    Ok(file)
 }
 
 impl Drop for WriteDestination {
@@ -362,86 +364,44 @@ impl Drop for WriteDestination {
 /// concurrent regular-file creator wins, update that file in place; links and
 /// non-regular entries are rejected. The final in-place write is not atomic,
 /// but cancellation during streaming leaves the existing destination untouched.
-#[cfg(not(windows))]
 fn commit_staged_overwrite(
     src: &Path,
     dst: &Path,
     expected: Option<&StableId>,
+    #[cfg(windows)] stage_id: &StableId,
+    #[cfg(windows)] parent_id: &StableId,
 ) -> Result<(), BackendError> {
-    if let Some(expected_id) = expected {
-        // Identity-bound overwrite selected against an existing regular file:
-        // reopen no-follow, compare identity on that same handle, and only
-        // then update the verified object in place. A disappeared or replaced
-        // target fails closed without creating a parent-DACL file or touching
-        // the racer.
-        return copy_staged_into_place(src, dst, Some(expected_id));
-    }
-    match std::fs::symlink_metadata(dst) {
-        Ok(_) => copy_staged_into_place(src, dst, None),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let install = rename_no_replace(src, dst);
-            match install {
-                Ok(()) => Ok(()),
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::AlreadyExists || is_occupied(dst) =>
-                {
-                    // Never replace a racer with the stage file's inherited metadata.
-                    copy_staged_into_place(src, dst, None)
+    if expected.is_none() {
+        match std::fs::symlink_metadata(dst) {
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                #[cfg(windows)]
+                let install = crate::common::finalize_staged_absent(
+                    src,
+                    dst,
+                    &stage_id.to_string(),
+                    &parent_id.to_string(),
+                );
+                #[cfg(not(windows))]
+                let install = rename_no_replace(src, dst);
+                match install {
+                    Ok(()) => return Ok(()),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::AlreadyExists || is_occupied(dst) =>
+                    {
+                        ()
+                    }
+                    Err(error) => return Err(internal(error)),
                 }
-                Err(error) => Err(BackendError::Internal(Box::new(error))),
             }
+            Err(error) => return Err(internal(error)),
         }
-        Err(error) => Err(BackendError::Internal(Box::new(error))),
     }
-}
-
-#[cfg(windows)]
-fn commit_staged_overwrite(
-    src: &Path,
-    dst: &Path,
-    expected: Option<&StableId>,
-    expected_stage: Option<&StableId>,
-    expected_parent: Option<&StableId>,
-) -> Result<(), BackendError> {
-    if let Some(expected_id) = expected {
-        // Identity-bound overwrite selected against an existing regular file:
-        // reopen no-follow, compare identity on that same handle, and only
-        // then update the verified object in place. A disappeared or replaced
-        // target fails closed without creating a parent-DACL file or touching
-        // the racer.
-        return copy_staged_into_place(src, dst, Some(expected_id));
-    }
-    let (stage_id, parent_id) = match (expected_stage, expected_parent) {
-        (Some(stage), Some(parent)) => (stage, parent),
-        _ => {
-            return Err(BackendError::Internal(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "staged finalization requires bound stage and parent identity",
-            ))));
-        }
-    };
-    match std::fs::symlink_metadata(dst) {
-        Ok(_) => copy_staged_into_place(src, dst, None),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let install = crate::common::finalize_staged_absent(
-                src,
-                dst,
-                &stage_id.to_string(),
-                &parent_id.to_string(),
-            );
-            match install {
-                Ok(()) => Ok(()),
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::AlreadyExists || is_occupied(dst) =>
-                {
-                    // Never replace a racer with the stage file's inherited metadata.
-                    copy_staged_into_place(src, dst, None)
-                }
-                Err(error) => Err(BackendError::Internal(Box::new(error))),
-            }
-        }
-        Err(error) => Err(BackendError::Internal(Box::new(error))),
-    }
+    #[cfg(windows)]
+    let staged = open_verified_stage(src, stage_id, File::options().read(true))?;
+    #[cfg(not(windows))]
+    let staged = File::open(src).map_err(internal)?;
+    copy_staged_into_place(staged, &src.with_file_name("original"), dst, expected)
 }
 
 /// Staged-install variant of conflict handling for `WriteDestination` only.
@@ -470,7 +430,7 @@ fn install_staged_with_conflict(
     expected_parent: &StableId,
 ) -> Result<PathBuf, BackendError> {
     if matches!(resolution, ConflictResolution::Overwrite) {
-        commit_staged_overwrite(src, dst, None, Some(expected_stage), Some(expected_parent))?;
+        commit_staged_overwrite(src, dst, None, expected_stage, expected_parent)?;
         return Ok(dst.to_path_buf());
     }
     let mut candidate = dst.to_path_buf();
@@ -620,11 +580,11 @@ fn stable_id_from_opened_target(
 }
 
 fn copy_staged_into_place(
-    src: &Path,
+    mut staged: File,
+    backup_path: &Path,
     dst: &Path,
     expected: Option<&StableId>,
 ) -> Result<(), BackendError> {
-    let mut staged = File::open(src).map_err(internal)?;
     let mut target =
         iris_platform_integration::copy::open_for_replacement(dst).map_err(internal)?;
     if let Some(id) = expected {
@@ -638,7 +598,7 @@ fn copy_staged_into_place(
     // Serialize cooperating writers across the entire backup and commit.
     target.try_lock().map_err(|e| internal(e.into()))?;
     let size = staged.metadata().map_err(internal)?.len();
-    replace_contents(&mut target, &src.with_file_name("original"), |file| {
+    replace_contents(&mut target, backup_path, |file| {
         write_exact_contents(&mut staged, file, size)
     })
 }
@@ -679,6 +639,12 @@ fn replace_contents(
         .create_new(true)
         .open(backup_path)
         .map_err(internal)?;
+    #[cfg(windows)]
+    if let Err(error) = verify_private_file(&original) {
+        drop(original);
+        let _ = std::fs::remove_file(backup_path);
+        return Err(internal(error));
+    }
     let result = match write_exact_contents(target, &mut original, meta.len()) {
         Err(error) => Err(internal(error)),
         Ok(()) => match write(target) {
@@ -800,7 +766,8 @@ fn failed_commit_restores_the_original_after_partial_progress() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("live");
-    let backup = dir.path().join("original");
+    let stage = WriteDestination::new_staged(&path).unwrap();
+    let backup = stage.path().with_file_name("original");
     std::fs::write(&path, b"old").unwrap();
     let mut file = File::options().read(true).write(true).open(&path).unwrap();
     let result = replace_contents(&mut file, &backup, |file| {

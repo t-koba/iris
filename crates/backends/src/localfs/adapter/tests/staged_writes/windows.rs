@@ -505,3 +505,16 @@ fn windows_parent_identity_mismatch_fails_closed_without_broaden() {
         "mismatched parent must leave only the reference file, found {entries:?}"
     );
 }
+
+#[test]
+fn overwrite_rejects_a_replaced_staged_payload() {
+    let temp = TempDir::new().unwrap();
+    let dst = temp.path().join("dst");
+    std::fs::write(&dst, b"original").unwrap();
+    let mode = ConflictResolution::Overwrite;
+    let target = WriteDestination::new_streamed(&dst, &mode, true).unwrap();
+    std::fs::rename(target.path(), temp.path().join("displaced")).unwrap();
+    std::fs::write(target.path(), b"substitute").unwrap();
+    assert!(target.install(&dst, &mode).is_err());
+    assert_eq!(std::fs::read(dst).unwrap(), b"original");
+}
