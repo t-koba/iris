@@ -99,8 +99,6 @@ async fn local_preview_probe<T: Send + 'static>(
 struct TestLocalMediaProbeOverrides {
     paths: Vec<PathBuf>,
     hydration_risk: bool,
-    #[cfg(target_os = "linux")]
-    shared_base: PathBuf,
     video_started: Arc<std::sync::atomic::AtomicBool>,
     video_result: Option<u64>,
     pdf_started: Arc<std::sync::atomic::AtomicBool>,
@@ -324,13 +322,18 @@ impl AppRuntime {
         // Hydration-risk sources are rejected before even the local existence
         // check: Windows/macOS use placeholder flags, while Linux requires a
         // recognized local or network filesystem before automatic content reads.
+        #[cfg(target_os = "linux")]
+        let shared_base = self.shared_thumbnail_base.as_ref().filter(|_| {
+            resolved.kind == VolumeKind::Local
+                && matches!(cache, Some(ThumbnailCache::Persistent(_)))
+        });
         let local_generated = if resolved.kind == VolumeKind::Local {
             let path = path.to_path_buf();
             let hint = hint.clone();
             let content_type = content_type.map(str::to_owned);
             let cancel_token = cancel_token.clone();
             #[cfg(target_os = "linux")]
-            let use_shared_cache = matches!(cache, Some(ThumbnailCache::Persistent(_)));
+            let shared_base = shared_base.cloned();
             tokio::task::spawn_blocking(move || {
                 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 if !local_source_may_be_opened(&path, local_source_may_hydrate) {
@@ -341,8 +344,8 @@ impl AppRuntime {
                 // Even a shared hit opens the source to verify read access.
                 // Keep that lookup behind the same guard as generation.
                 #[cfg(target_os = "linux")]
-                if use_shared_cache {
-                    if let Some(hit) = Self::load_shared_thumbnail(&path, &hint) {
+                if let Some(base) = shared_base {
+                    if let Some(hit) = Self::load_shared_thumbnail(&base, &path, &hint) {
                         return Ok(Some(hit));
                     }
                 }
@@ -402,7 +405,7 @@ impl AppRuntime {
         let thumbnail = Arc::clone(&generated);
         let runtime = Arc::clone(self);
         #[cfg(target_os = "linux")]
-        let local = resolved.kind == VolumeKind::Local;
+        let shared_base = shared_base.cloned();
         let _ = tokio::task::spawn_blocking(move || match target {
             ThumbnailCache::Session(key) => {
                 if let Some(session) = &runtime.session_cache {
@@ -412,16 +415,17 @@ impl AppRuntime {
             ThumbnailCache::Persistent(metadata) => {
                 let _ = runtime.store_persistent_thumbnail(dimension, &thumbnail, &metadata);
                 #[cfg(target_os = "linux")]
-                if local {
-                    if let (Some(mtime), Some(size)) = (metadata.mtime, metadata.size) {
-                        super::shared_thumbnail_cache::store_generated(
-                            Path::new(&metadata.display_path),
-                            dimension,
-                            &thumbnail,
-                            mtime,
-                            size,
-                        );
-                    }
+                if let (Some(base), Some(mtime), Some(size)) =
+                    (shared_base, metadata.mtime, metadata.size)
+                {
+                    super::shared_thumbnail_cache::store_generated_in(
+                        &base,
+                        Path::new(&metadata.display_path),
+                        dimension,
+                        &thumbnail,
+                        mtime,
+                        size,
+                    );
                 }
             }
         })
@@ -723,14 +727,13 @@ impl AppRuntime {
     }
 
     #[cfg(target_os = "linux")]
-    fn load_shared_thumbnail(path: &Path, hint: &ThumbnailHint) -> Option<ThumbnailResult> {
-        let base = super::shared_thumbnail_cache::cache_base_dir();
-        #[cfg(test)]
-        let base = test_local_media_probe_overrides_for(path)
-            .map(|o| o.shared_base.clone())
-            .or(base);
+    fn load_shared_thumbnail(
+        base: &Path,
+        path: &Path,
+        hint: &ThumbnailHint,
+    ) -> Option<ThumbnailResult> {
         let bytes =
-            super::shared_thumbnail_cache::load_verified_in(&base?, path, hint.max_dimension)?;
+            super::shared_thumbnail_cache::load_verified_in(base, path, hint.max_dimension)?;
         thumbnail_result_from_cached_bytes(path, bytes, Some(ImageFormat::Png))
     }
 

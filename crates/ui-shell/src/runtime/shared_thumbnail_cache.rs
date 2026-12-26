@@ -211,27 +211,6 @@ pub(crate) fn load_verified_in(base: &Path, source: &Path, max_dimension: u32) -
 /// step fails, or the source revision changed since `expected_*` was
 /// captured. Encrypted-cache sources must never reach this function; the
 /// bridge only calls it for plain local files.
-pub fn store_generated(
-    source: &Path,
-    max_dimension: u32,
-    generated: &ThumbnailResult,
-    expected_mtime: SystemTime,
-    expected_size: u64,
-) -> bool {
-    match cache_base_dir() {
-        Some(base) => store_generated_in(
-            &base,
-            source,
-            max_dimension,
-            generated,
-            expected_mtime,
-            expected_size,
-        ),
-        None => false,
-    }
-}
-
-/// [`store_generated`] with an explicit base directory.
 ///
 /// `expected_mtime`/`expected_size` describe the source revision that was
 /// actually decoded, captured before generation. The live stat must still

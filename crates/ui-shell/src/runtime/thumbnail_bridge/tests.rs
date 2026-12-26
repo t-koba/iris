@@ -7,6 +7,12 @@ async fn hydration_guard_skips_automatic_local_preview_reads() {
 
     let temp = tempfile::tempdir().unwrap();
     let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+    #[cfg(target_os = "linux")]
+    let runtime = {
+        let mut runtime = runtime;
+        Arc::get_mut(&mut runtime).unwrap().shared_thumbnail_base = Some(temp.path().to_owned());
+        runtime
+    };
     let object_for = |file_name: &str| {
         let path = temp.path().join(file_name);
         let resolved = runtime.resolve_backend(&path);
@@ -65,8 +71,6 @@ async fn hydration_guard_skips_automatic_local_preview_reads() {
                     PathBuf::from(&image.display_path),
                 ],
                 hydration_risk: verdict,
-                #[cfg(target_os = "linux")]
-                shared_base: temp.path().to_owned(),
                 video_started: Arc::clone(&video_started),
                 video_result: Some(42),
                 pdf_started: Arc::clone(&pdf_started),

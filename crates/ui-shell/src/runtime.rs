@@ -373,6 +373,8 @@ pub struct AppRuntime {
     direct_thumbnail: Mutex<DirectThumbnailLimits>,
     thumbnail_tasks: Mutex<HashMap<String, TrackedThumbnailTask>>,
     thumbnail_cache_writes: AtomicU64,
+    #[cfg(target_os = "linux")]
+    shared_thumbnail_base: Option<PathBuf>,
     known_remote_paths: Mutex<KnownRemotePaths>,
     negative_path_cache: Mutex<NegativePathCache>,
     /// User-configured remote transfer mappings (SMB/NFS mount -> SFTP).

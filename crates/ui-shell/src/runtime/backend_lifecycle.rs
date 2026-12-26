@@ -149,6 +149,13 @@ impl AppRuntime {
             direct_thumbnail: Mutex::default(),
             thumbnail_tasks: Mutex::new(HashMap::new()),
             thumbnail_cache_writes: AtomicU64::new(0),
+            // Test runtimes must explicitly supply an isolated shared cache.
+            #[cfg(target_os = "linux")]
+            shared_thumbnail_base: if cfg!(test) {
+                None
+            } else {
+                shared_thumbnail_cache::cache_base_dir()
+            },
             known_remote_paths: Mutex::new(HashMap::new()),
             negative_path_cache: Mutex::new(NegativePathCache::default()),
             remote_transport_mappings: Mutex::new(Vec::new()),
