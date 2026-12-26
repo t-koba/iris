@@ -27,6 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let local = tempfile::tempdir_in(output.parent().ok_or("missing parent")?)?;
     let remote_dir = tempfile::tempdir_in(mount)?;
     let moved = output.with_extension("moved");
+    let comparing = env::var_os("IRIS_PERF_SFTP_BASELINE").is_some_and(|path| !path.is_empty());
     let mut files = Vec::new();
     let mut moves = Vec::new();
     let mut add =
@@ -34,6 +35,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let name = files.len().to_string();
             let copy = local.path().join(&name);
             std::fs::copy(&source, &copy)?;
+            // Don't charge setup writeback to the first stage challenge.
+            if comparing {
+                std::fs::File::open(&copy)?.sync_all()?;
+            }
             moves.push((copy, remote_dir.path().join(name), returned));
             files.push((source, target, destination));
             Ok(())
@@ -126,6 +131,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             phases,
         );
         drop(client);
+        // As in compare-sftp.py, settle Copy outputs between measurements.
+        // All Move syncs remain inside the timed operations.
+        if comparing && !moving {
+            for (_, target, _) in &files {
+                std::fs::File::open(target)?.sync_all()?;
+            }
+        }
         // Each direction includes one login, even for the directory workload.
         let started = Instant::now();
         let client = SftpClient::connect(&options).await?;
@@ -134,16 +146,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         };
         bytes = 0;
-        for (_, target, destination) in files {
+        for (_, target, destination) in &files {
             let metadata = target.metadata()?;
-            let path = remote(mount, &target)?;
+            let path = remote(mount, target)?;
             let handle = client
                 .open_mapped_read(&path, metadata.len(), metadata.modified()?)
                 .await
                 .ok_or("mapped read unavailable")?;
             // Match the local relay's buffers instead of issuing a file write
             // for every 8 KiB returned by tokio::io::copy.
-            let file = tokio::fs::File::create_new(&destination).await?;
+            let file = tokio::fs::File::create_new(destination).await?;
             file.set_len(metadata.len()).await?;
             let capacity = file_buffer_capacity(handle.content_length);
             let mut input = BufReader::with_capacity(capacity, handle.stream);
@@ -175,7 +187,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     phases.writeback += start.elapsed();
                 }
                 let start = Instant::now();
-                check_download(hash, &destination, copied)?;
+                check_download(hash, destination, copied)?;
                 phases.verify += start.elapsed();
                 phases.sync(output.get_ref()).await?;
                 std::fs::remove_file(target)?;
@@ -188,6 +200,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             started,
             phases,
         );
+        if comparing && !moving {
+            for (_, _, destination) in &files {
+                std::fs::File::open(destination)?.sync_all()?;
+            }
+        }
     }
     Ok(())
 }

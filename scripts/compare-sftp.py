@@ -8,6 +8,7 @@ import sys
 
 
 root, port, candidate, baseline, large, count, small = sys.argv[1:]
+os.environ["IRIS_PERF_SFTP_BASELINE"] = baseline
 mount = Path(root) / "stages"
 
 
@@ -23,6 +24,16 @@ def create(path, size):
     with path.open("xb") as file:
         while size > 0:
             size -= file.write(os.urandom(min(size, 1024 * 1024)))
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def settle_copy(path):
+    # Match the candidate's between-direction barrier. Only sync files
+    # produced by this trial; never flush the runner's entire filesystem.
+    for item in path.iterdir() if path.is_dir() else [path]:
+        with item.open("rb") as file:
+            os.fsync(file.fileno())
 
 
 fixtures = Path(root) / "comparison"
@@ -51,7 +62,9 @@ for workload in ("large.bin", "small-files"):
                 if source.is_dir():
                     args.append("--dir")
                 rows = measure(*args, "--direction", "upload", "--local-path", source)
+                settle_copy(mount / output.name)
                 rows += measure(*args, "--direction", "download", "--local-path", output)
+                settle_copy(output)
             else:
                 rows = measure(candidate, port, source, mount, output)
                 subprocess.run(["diff", "-r", source, output.with_suffix(".moved")], check=True)
