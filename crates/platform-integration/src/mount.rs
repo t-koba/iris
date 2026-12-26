@@ -447,22 +447,43 @@ fn column_fields(line: &str) -> Vec<&str> {
 /// The share name in a `net view`/`smbclient` row whose type is Disk.
 fn disk_share_name(line: &str) -> Option<String> {
     let fields = column_fields(line);
-    if fields.len() >= 2 && fields[1] == "Disk" {
-        return Some(fields[0].to_string());
+    if fields.len() >= 2 {
+        return match fields[1] {
+            "Disk" => Some(fields[0].to_string()),
+            // A padded non-Disk row is settled by its Type column alone.
+            "IPC" | "Print" => None,
+            _ => disk_share_name_single_spaced(line),
+        };
     }
-    // A name wider than its column leaves only single-space separators.
-    for (index, _) in line.match_indices("Disk") {
-        let before = &line[..index];
-        let after = &line[index + 4..];
-        let name = before.trim_end();
-        if !name.is_empty()
-            && before.ends_with([' ', '\t'])
-            && (after.is_empty() || after.starts_with([' ', '\t']))
-        {
-            return Some(name.to_string());
-        }
+    disk_share_name_single_spaced(line)
+}
+
+/// Fallback for rows whose separators collapsed to single spaces: the Type
+/// token is the last standalone "Disk" with no later standalone IPC/Print.
+fn disk_share_name_single_spaced(line: &str) -> Option<String> {
+    fn standalone(line: &str, word: &str) -> Vec<usize> {
+        line.match_indices(word)
+            .map(|(index, _)| index)
+            .filter(|&index| {
+                let before = &line[..index];
+                let after = &line[index + word.len()..];
+                (index == 0 || before.ends_with([' ', '\t']))
+                    && (after.is_empty() || after.starts_with([' ', '\t']))
+            })
+            .collect()
     }
-    None
+    let later_type = standalone(line, "IPC")
+        .into_iter()
+        .chain(standalone(line, "Print"))
+        .max();
+    standalone(line, "Disk")
+        .into_iter()
+        .rev()
+        .find(|&index| later_type.is_none_or(|type_index| index > type_index))
+        .and_then(|index| {
+            let name = line[..index].trim_end();
+            (!name.is_empty()).then(|| name.to_string())
+        })
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1346,6 +1367,12 @@ mod tests {
             Some("A very long share name")
         );
         assert_eq!(disk_share_name("IPC$  IPC  IPC Service"), None);
+        assert_eq!(
+            disk_share_name("My Disk Station Backup Disk").as_deref(),
+            Some("My Disk Station Backup")
+        );
+        assert_eq!(disk_share_name("My Disk        IPC       Remote IPC"), None);
+        assert_eq!(disk_share_name("My Disk IPC Remote IPC"), None);
         assert_eq!(disk_share_name("NoTypeHere"), None);
     }
 
