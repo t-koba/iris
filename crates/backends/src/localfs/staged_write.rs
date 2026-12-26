@@ -190,6 +190,34 @@ impl WriteDestination {
         &self.path
     }
 
+    /// The transport checked its server handle before close. Refresh the
+    /// mounted view too: a cached zero length must never drive an overwrite.
+    pub(super) fn refresh_upload(&mut self, length: u64) -> Result<(), BackendError> {
+        #[cfg(unix)]
+        let file = self.stage.refresh().map_err(internal)?;
+        #[cfg(windows)]
+        let file =
+            open_verified_stage(&self.path, &self.stage_identity, File::options().read(true))?;
+        #[cfg(target_os = "linux")]
+        let complete = {
+            use rustix::fs::{statx, AtFlags, StatxFlags};
+            let stat = statx(
+                file,
+                "",
+                AtFlags::EMPTY_PATH | AtFlags::STATX_FORCE_SYNC,
+                StatxFlags::SIZE,
+            )
+            .map_err(|e| internal(e.into()))?;
+            stat.stx_mask & StatxFlags::SIZE.bits() != 0 && stat.stx_size == length
+        };
+        #[cfg(not(target_os = "linux"))]
+        let complete = file.metadata().map_err(internal)?.len() == length;
+        if !complete {
+            return Err(internal(io::Error::other("mounted stage length changed")));
+        }
+        Ok(())
+    }
+
     /// Bind Copy Undo to the staged file, never to a later occupant of the public path.
     pub(super) fn install_id(&self, resolution: &ConflictResolution) -> Option<StableId> {
         if matches!(resolution, ConflictResolution::Overwrite) {

@@ -126,13 +126,22 @@ impl Stage {
             .ok_or_else(|| io::Error::other("missing staged payload"))
     }
 
-    pub fn writer(&self) -> io::Result<File> {
-        // Independent offsets for concurrent ranges, never truncate before verification.
-        let file = self.open_data(OFlags::WRONLY)?;
+    fn reopen(&self, access: OFlags) -> io::Result<File> {
+        let file = self.open_data(access)?;
         if !same(&file.metadata()?, &self.data()?.metadata()?) {
             return Err(io::Error::other("staged payload changed"));
         }
         Ok(file)
+    }
+
+    pub fn writer(&self) -> io::Result<File> {
+        // Independent offsets for concurrent ranges, never truncate before verification.
+        self.reopen(OFlags::WRONLY)
+    }
+
+    pub fn refresh(&mut self) -> io::Result<&File> {
+        self.data = Some(self.reopen(OFlags::RDONLY)?);
+        self.data()
     }
 
     pub fn reader(&self) -> io::Result<File> {

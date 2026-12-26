@@ -220,41 +220,35 @@ impl BackendAdapter for LocalFsAdapter {
         })
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))??;
-        if let Some((transport, length)) = transport {
+        let uploaded = if let Some((transport, length)) = transport {
             let mut stage = fs::File::from_std(file);
             if transport
                 .try_write(target.path(), &mut stage, reader.as_mut(), length)
                 .await
                 .map_err(|e| BackendError::Internal(Box::new(e)))?
             {
-                stage
-                    .sync_all()
-                    .await
-                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
-                if stage
-                    .metadata()
-                    .await
-                    .map_err(|e| BackendError::Internal(Box::new(e)))?
-                    .len()
-                    != length
-                {
-                    return Err(BackendError::Internal(Box::new(std::io::Error::other(
-                        "mounted stage length changed",
-                    ))));
-                }
+                Some(length)
             } else {
                 write_stream_to_open_file(stage.into_std().await, reader, content_length).await?;
+                None
             }
         } else {
             write_stream_to_open_file(file, reader, content_length).await?;
-        }
+            None
+        };
         let overwrite = matches!(on_conflict, ConflictResolution::Overwrite);
-        let staged_id = target.install_id(&on_conflict);
-        let install_path = dst_path.clone();
-        let installed_path =
-            tokio::task::spawn_blocking(move || target.install(&install_path, &on_conflict))
-                .await
-                .map_err(|e| BackendError::Internal(Box::new(e)))??;
+        let (installed_path, staged_id) = tokio::task::spawn_blocking(move || {
+            let mut target = target;
+            if let Some(length) = uploaded {
+                target.refresh_upload(length)?;
+            }
+            let staged_id = target.install_id(&on_conflict);
+            target
+                .install(&dst_path, &on_conflict)
+                .map(|path| (path, staged_id))
+        })
+        .await
+        .map_err(|e| BackendError::Internal(Box::new(e)))??;
         let stable_id = if !self.network_mount && cfg!(any(unix, windows)) {
             if overwrite {
                 Some(get_stable_id(&installed_path)?)

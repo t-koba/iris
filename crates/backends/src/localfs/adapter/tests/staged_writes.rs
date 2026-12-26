@@ -20,6 +20,21 @@ fn dir_entry_names(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn external_stage_writes_must_be_complete_before_overwrite() {
+    let dir = TempDir::new().unwrap();
+    let dst = dir.path().join("photo");
+    std::fs::write(&dst, b"original").unwrap();
+    let mode = ConflictResolution::Overwrite;
+    let mut stage = WriteDestination::new(&dst, &mode).unwrap();
+    std::fs::write(stage.path(), b"new").unwrap();
+    assert!(stage.refresh_upload(4).is_err());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"original");
+    stage.refresh_upload(3).unwrap();
+    stage.install(&dst, &mode).unwrap();
+    assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+}
+
 #[tokio::test]
 async fn streamed_write_returns_native_identity_for_the_committed_file() {
     let temp = TempDir::new().expect("tempdir");
