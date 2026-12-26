@@ -191,22 +191,16 @@ impl AppRuntime {
         let dst = self.require_drive_move_local(&target)?;
         ensure_local_volume(&parent).await?;
         let parent_id = identity(&parent, true).await?;
-        if matches!(resolution, ConflictResolution::Skip) && !absent(&target).await? {
-            return Ok(TransferItemOutcome {
-                bytes_completed: 0,
-                applied: false,
-                installed_path: None,
-                undoable: false,
-                exact_move: None,
-                install_receipt: None,
-            });
-        }
-        let destination = self
-            .resolve_destination_path_async(&target, &resolution, guidance)
-            .await?;
-        if !absent(&destination).await? {
-            return Err("Google Drive Move will not replace an existing local entry".into());
-        }
+        let destination = match self
+            .choose_destination(&target, &resolution, guidance)
+            .await?
+        {
+            DestinationChoice::Skip => return Ok(TransferItemOutcome::skipped()),
+            DestinationChoice::Overwrite => {
+                return Err("Google Drive Move will not replace an existing local entry".into())
+            }
+            DestinationChoice::Vacant(path) => path,
+        };
         let src_backend = resolved.adapter.as_ref();
         let src = self.source_object_ref(source, resolved)?;
         let drive = adapter(src_backend)?;

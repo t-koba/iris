@@ -846,26 +846,21 @@ impl AppRuntime {
             .is_some())
     }
 
-    pub(super) async fn resolve_destination_path_async(
+    pub(super) async fn choose_destination(
         &self,
         requested_dst: &Path,
         resolution: &ConflictResolution,
         guidance: &BackendErrorGuidance,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<DestinationChoice, String> {
         if !self
             .destination_entry_exists(requested_dst, guidance)
             .await?
         {
-            return Ok(requested_dst.to_path_buf());
+            return Ok(DestinationChoice::Vacant(requested_dst.to_path_buf()));
         }
-        if !self.is_virtual_display_path(requested_dst.to_string_lossy().as_ref()) {
-            return resolve_destination_path(requested_dst, resolution);
-        }
-
         match resolution {
-            ConflictResolution::Overwrite | ConflictResolution::Skip => {
-                Ok(requested_dst.to_path_buf())
-            }
+            ConflictResolution::Overwrite => Ok(DestinationChoice::Overwrite),
+            ConflictResolution::Skip => Ok(DestinationChoice::Skip),
             ConflictResolution::Fail => Err(format!(
                 "destination already exists: {}",
                 requested_dst.display()
@@ -903,7 +898,7 @@ impl AppRuntime {
                         numbered_sibling_path(requested_dst, index)
                     };
                     if !self.destination_entry_exists(&candidate, guidance).await? {
-                        return Ok(candidate);
+                        return Ok(DestinationChoice::Vacant(candidate));
                     }
                     index += 1;
                 }

@@ -52,25 +52,17 @@ impl AppRuntime {
                     .await;
             }
 
-            if matches!(resolution, ConflictResolution::Skip)
-                && self
-                    .destination_entry_exists(dst_path, context.guidance)
-                    .await?
+            let (final_dst, occupied) = match self
+                .choose_destination(dst_path, &resolution, context.guidance)
+                .await?
             {
-                self.update_task_state(job_id, task_index, TaskState::Skipped, None);
-                return Ok(TransferItemOutcome {
-                    bytes_completed: 0,
-                    applied: false,
-                    installed_path: None,
-                    undoable: false,
-                    exact_move: None,
-                    install_receipt: None,
-                });
-            }
-
-            let final_dst = self
-                .resolve_destination_path_async(dst_path, &resolution, context.guidance)
-                .await?;
+                DestinationChoice::Skip => {
+                    self.update_task_state(job_id, task_index, TaskState::Skipped, None);
+                    return Ok(TransferItemOutcome::skipped());
+                }
+                DestinationChoice::Overwrite => (dst_path.to_path_buf(), true),
+                DestinationChoice::Vacant(path) => (path, false),
+            };
             // Record the exact installed path, including when it equals the requested
             // destination: a completion without this proof cannot support Undo later.
             let installed_path = Some(final_dst.to_string_lossy().into_owned());
@@ -92,10 +84,7 @@ impl AppRuntime {
             let local_overwrite_requested = !is_move
                 && local_destination
                 && matches!(&resolution, ConflictResolution::Overwrite);
-            let local_copy_overwrite = local_overwrite_requested
-                && self
-                    .destination_entry_exists(&final_dst, context.guidance)
-                    .await?;
+            let local_copy_overwrite = local_overwrite_requested && occupied;
             if local_overwrite_requested && !local_copy_overwrite {
                 // Overwrite may have been chosen for another item in the batch. For a new
                 // destination, fail rather than replacing a file created after this check.

@@ -33,37 +33,6 @@ async fn dangling_destination_symlink_honors_copy_conflict_policies() {
             .await
             .unwrap()
             .is_none());
-        assert!(runtime
-            .destination_entry_exists(&destination, &runtime.backend_error_guidance())
-            .await
-            .unwrap());
-        assert!(!runtime
-            .destination_entry_exists(&renamed, &runtime.backend_error_guidance())
-            .await
-            .unwrap());
-        let sync = resolve_destination_path(&destination, &resolution);
-        let asynchronous = runtime
-            .resolve_destination_path_async(
-                &destination,
-                &resolution,
-                &runtime.backend_error_guidance(),
-            )
-            .await;
-        if matches!(resolution, ConflictResolution::Fail) {
-            assert!(sync.unwrap_err().contains("destination already exists"));
-            assert!(asynchronous
-                .unwrap_err()
-                .contains("destination already exists"));
-        } else {
-            let expected = if matches!(resolution, ConflictResolution::Rename) {
-                &renamed
-            } else {
-                &destination
-            };
-            assert_eq!(sync.unwrap(), *expected);
-            assert_eq!(asynchronous.unwrap(), *expected);
-        }
-
         let result = Arc::clone(runtime)
             .apply_pending_item(
                 JobId(9_000_010 + index as u64),
@@ -155,15 +124,6 @@ async fn destination_probe_errors_are_not_absence() {
         ConflictResolution::Rename,
         ConflictResolution::Overwrite,
     ] {
-        assert!(resolve_destination_path(&destination, &resolution).is_err());
-        assert!(app_runtime()
-            .resolve_destination_path_async(
-                &destination,
-                &resolution,
-                &app_runtime().backend_error_guidance()
-            )
-            .await
-            .is_err());
         assert!(Arc::clone(app_runtime())
             .apply_pending_item(
                 JobId(9_000_020),

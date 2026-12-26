@@ -705,30 +705,24 @@ fn directory_entry_exists(metadata: std::io::Result<std::fs::Metadata>) -> Resul
     }
 }
 
-fn resolve_destination_path(
-    requested_dst: &Path,
-    resolution: &ConflictResolution,
-) -> Result<PathBuf, String> {
-    if !directory_entry_exists(std::fs::symlink_metadata(requested_dst))? {
-        return Ok(requested_dst.to_path_buf());
-    }
+// One fresh occupancy check per candidate. The actual installation must
+// still guard the name against arrivals after this decision.
+enum DestinationChoice {
+    Vacant(PathBuf),
+    Overwrite,
+    Skip,
+}
 
-    match resolution {
-        ConflictResolution::Overwrite | ConflictResolution::Skip => Ok(requested_dst.to_path_buf()),
-        ConflictResolution::Rename => {
-            let mut index = 1u64;
-            loop {
-                let candidate = numbered_sibling_path(requested_dst, index);
-                if !directory_entry_exists(std::fs::symlink_metadata(&candidate))? {
-                    return Ok(candidate);
-                }
-                index += 1;
-            }
+impl TransferItemOutcome {
+    fn skipped() -> Self {
+        Self {
+            bytes_completed: 0,
+            applied: false,
+            installed_path: None,
+            undoable: false,
+            exact_move: None,
+            install_receipt: None,
         }
-        ConflictResolution::Fail => Err(format!(
-            "destination already exists: {}",
-            requested_dst.display()
-        )),
     }
 }
 
