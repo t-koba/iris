@@ -591,7 +591,18 @@ jobs:
           git archive "$baseline" | tar -x -C "$scratch"
           (cd "$scratch" && cargo build --locked --release -p iris-remote-transport --example sftp_perf_transfer --target-dir target)
           export IRIS_PERF_SFTP_BASELINE="$scratch/target/release/examples/sftp_perf_transfer"
-          bash ./scripts/perf-transfer-containers.sh
+          set -o pipefail
+          bash ./scripts/perf-transfer-containers.sh | grep -E '^(fixture=|kind=sftp )' | tee sftp-rates.txt
+          test "$(grep -c ' mapped_over_dev=' sftp-rates.txt)" -eq 8
+
+      - name: Preserve paired rates separately from verbose fuzz logs
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sftp-rates
+          path: sftp-rates.txt
+          if-no-files-found: error
+          retention-days: 7
 
       - name: SFTP legacy DH and rekey compatibility
         env:
