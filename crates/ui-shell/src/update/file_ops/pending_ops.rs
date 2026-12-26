@@ -23,30 +23,30 @@ pub fn start_pending_file_operation_with_undo_action(
     is_move: bool,
     undo_action: Option<PendingUndoAction>,
 ) -> Task<Message> {
-    if items.is_empty() {
-        return Task::none();
-    }
-    if state.pending_operation.is_some() {
-        // One operation owns the lifecycle at a time. Reject a second start
-        // (for example a drop during a running transfer) instead of replacing
-        // the running pending operation.
-        state.add_notification(
-            NotificationSeverity::Warning,
-            tr("notification-operation-busy-title"),
-            tr("notification-operation-busy-message"),
-            vec![],
-        );
-        return Task::none();
-    }
+    // A retained move reserves the next job identity until its prompt resolves.
+    let busy = state.pending_operation.is_some();
     #[cfg(windows)]
-    if state.retained_move_preparing.is_some()
+    let busy = busy
+        || state.retained_move_preparing.is_some()
         || matches!(
-            &state.active_dialog,
+            state.active_dialog,
             Some(crate::state::DialogState::RetainedMoveConfirm { .. })
-        )
-    {
-        // One retained prompt owns the next job identity until it resolves;
-        // starting another transfer here could reuse that identity.
+        );
+    if busy || items.is_empty() {
+        // Replay already popped its entry. No job will own it or report completion.
+        match undo_action {
+            Some(PendingUndoAction::RecordOp(op)) => state.undo_journal.push_redo(op),
+            Some(PendingUndoAction::PushRedo(op)) => state.undo_journal.push_undo_from_redo(op),
+            Some(PendingUndoAction::RecordTransfer) | None => {}
+        }
+        if busy {
+            state.add_notification(
+                NotificationSeverity::Warning,
+                tr("notification-operation-busy-title"),
+                tr("notification-operation-busy-message"),
+                vec![],
+            );
+        }
         return Task::none();
     }
     #[cfg(windows)]

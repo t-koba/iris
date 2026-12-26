@@ -7,28 +7,7 @@ fn replay_transfer_with_second_item(
 ) -> AppState {
     let mut state = AppState::default();
     let job_id = running_transfer(&mut state, 2, 2);
-    let op = UndoableOp {
-        kind: UndoOpKind::Move,
-        items: (0..2)
-            .map(|index| UndoItem {
-                source_path: PathBuf::from(format!("/src/{index}")),
-                destination_path: PathBuf::from(format!("/dst/{index}")),
-                size: None,
-                mtime: None,
-                source_size: None,
-                source_mtime: None,
-                trashed_path: None,
-                trash_id: None,
-                normalized_path: None,
-                deletion_instance: None,
-                drive_overwrite: None,
-                drive_transfer_move: None,
-                exact_move: None,
-                copy_undo_guard: None,
-            })
-            .collect(),
-        performed_at: std::time::SystemTime::UNIX_EPOCH,
-    };
+    let op = two_item_replay_op();
     let action = if push_redo {
         PendingUndoAction::PushRedo(op)
     } else {
@@ -141,6 +120,23 @@ fn replay_op() -> UndoableOp {
     undo_op(UndoOpKind::Move, vec![undo_item("/src/0", "/dst/0")])
 }
 
+#[test]
+fn busy_transfer_preserves_rejected_undo_and_redo() {
+    let mut state = AppState::default();
+    let job = running_transfer(&mut state, 1, 1);
+    let undo = replay_op();
+    let redo = undo_op(UndoOpKind::Copy, vec![undo_item("/src/1", "/dst/1")]);
+    state.undo_journal.record(undo.clone());
+    state.undo_journal.push_redo(redo.clone());
+
+    let _ = update(&mut state, Message::Undo);
+    let _ = update(&mut state, Message::Redo);
+
+    assert_eq!(state.pending_operation.as_ref().unwrap().job_id, job);
+    assert_eq!(state.undo_journal.pop_undo(), Some(undo));
+    assert_eq!(state.undo_journal.pop_redo(), Some(redo));
+}
+
 fn unstarted_replay_for_persistence_failure(redo_replay: bool) -> (AppState, JobId, UndoableOp) {
     let mut state = AppState::default();
     let op = replay_op();
@@ -241,14 +237,10 @@ fn runtime_cancel_of_unwritten_replay(op: UndoableOp, push_redo: bool) -> AppSta
 }
 
 fn two_item_replay_op() -> UndoableOp {
-    let mut op = replay_op();
-    let first = op.items[0].clone();
-    op.items.push(UndoItem {
-        source_path: PathBuf::from("/src/1"),
-        destination_path: PathBuf::from("/dst/1"),
-        ..first
-    });
-    op
+    undo_op(
+        UndoOpKind::Move,
+        vec![undo_item("/src/0", "/dst/0"), undo_item("/src/1", "/dst/1")],
+    )
 }
 
 fn runtime_cancel_of_may_have_written_replay(op: UndoableOp, push_redo: bool) -> AppState {
