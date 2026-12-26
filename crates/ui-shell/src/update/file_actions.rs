@@ -116,6 +116,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         | Message::ConfirmRemoteUndo
         | Message::Redo
         | Message::RecordUndoOp { .. }
+        | Message::ReplayChecked { .. }
         | Message::UndoCompleted { .. }
         | Message::RedoCompleted { .. }) => return undo::handle(state, m),
         Message::OpenSelected => {

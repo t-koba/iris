@@ -397,6 +397,7 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         | Message::OpenObjectCompleted(..)
         | Message::DeleteCompleted { .. }
         | Message::RecordUndoOp { .. }
+        | Message::ReplayChecked { .. }
         | Message::UndoCompleted { .. }
         | Message::RedoCompleted { .. }
         | Message::DriveTransferReceiptsCompleted(..)

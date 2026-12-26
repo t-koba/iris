@@ -565,6 +565,11 @@ pub enum Message {
         items: Vec<UndoItem>,
     },
     /// On error `op` holds only retries; `redo_op` contains only confirmed successes.
+    ReplayChecked {
+        op: crate::undo::UndoableOp,
+        undo: bool,
+        result: Result<(), String>,
+    },
     UndoCompleted {
         op: crate::undo::UndoableOp,
         redo_op: Option<crate::undo::UndoableOp>,

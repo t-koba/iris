@@ -118,7 +118,6 @@ async fn undo_copies(
     op: &UndoableOp,
     guidance: &BackendErrorGuidance,
 ) -> Result<(), (std::ops::Range<usize>, String)> {
-    validate_undo_op(op, UndoValidationTarget::Destination).map_err(|error| (0..0, error))?;
     for (index, item) in op.items.iter().enumerate() {
         let receipt = item
             .install_receipt
@@ -132,16 +131,75 @@ async fn undo_copies(
     Ok(())
 }
 
-pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message> {
+// Validate the whole batch before any item runs. Keep ownership of the
+// journal entry even if the blocking worker fails to return normally.
+pub(crate) fn prepare_replay(state: &mut AppState, op: UndoableOp, undo: bool) -> Task<Message> {
+    if !matches!(
+        op.kind,
+        UndoOpKind::Copy
+            | UndoOpKind::Move
+            | UndoOpKind::Rename
+            | UndoOpKind::DriveMove
+            | UndoOpKind::CreateFolder
+    ) {
+        return run_replay(state, op, undo, Ok(()));
+    }
+    Task::perform(
+        async move {
+            let op = std::sync::Arc::new(op);
+            let check = op.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                if undo {
+                    validate_undo_op(&check, UndoValidationTarget::Destination)
+                } else if check.kind == UndoOpKind::CreateFolder {
+                    if let Some(item) = check
+                        .items
+                        .first()
+                        .filter(|item| item.destination_path.exists())
+                    {
+                        return Err(format!(
+                            "{} already exists",
+                            item.destination_path.display()
+                        ));
+                    }
+                    Ok(())
+                } else {
+                    validate_undo_op(&check, UndoValidationTarget::Source)
+                }
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            Message::ReplayChecked {
+                op: std::sync::Arc::unwrap_or_clone(op),
+                undo,
+                result,
+            }
+        },
+        |message| message,
+    )
+}
+
+pub(crate) fn run_replay(
+    state: &mut AppState,
+    op: UndoableOp,
+    undo: bool,
+    result: Result<(), String>,
+) -> Task<Message> {
+    match (undo, result) {
+        (true, Err(error)) => undo_failure_task(op, error),
+        (false, Err(error)) => redo_failure_task(op, error),
+        (true, Ok(())) => perform_undo(state, op),
+        (false, Ok(())) => perform_redo(state, op),
+    }
+}
+
+fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message> {
     match op.kind {
         UndoOpKind::DriveOverwrite | UndoOpKind::DriveMoveOverwrite => {
             replay_drive_overwrite(op, true)
         }
         UndoOpKind::DriveTransferMove => replay_drive_transfer_move(op, true),
         UndoOpKind::Move => {
-            if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Destination) {
-                return undo_failure_task(op, error);
-            }
             let items = replay_items(&op, true);
             if items.is_empty() {
                 return undo_failure_task(op, "nothing to undo".to_string());
@@ -165,9 +223,6 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
             )
         }
         UndoOpKind::DriveMove | UndoOpKind::Rename => {
-            if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Destination) {
-                return undo_failure_task(op, error);
-            }
             if op.items.is_empty() {
                 return undo_failure_task(op, "nothing to undo".to_string());
             }
@@ -180,9 +235,6 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
         }
         UndoOpKind::CreateDriveFolder { .. } => replay_drive_folder(op, true),
         UndoOpKind::CreateFolder => {
-            if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Destination) {
-                return undo_failure_task(op, error);
-            }
             let paths = op
                 .items
                 .iter()
@@ -214,16 +266,13 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
     }
 }
 
-pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message> {
+fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message> {
     match op.kind {
         UndoOpKind::DriveTransferMove => replay_drive_transfer_move(op, false),
         UndoOpKind::DriveOverwrite | UndoOpKind::DriveMoveOverwrite => {
             replay_drive_overwrite(op, false)
         }
         UndoOpKind::Copy | UndoOpKind::Move => {
-            if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Source) {
-                return redo_failure_task(op, error);
-            }
             let items = replay_items(&op, false);
             if items.is_empty() {
                 return redo_failure_task(op, "nothing to redo".to_string());
@@ -237,9 +286,6 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
             )
         }
         UndoOpKind::DriveMove | UndoOpKind::Rename => {
-            if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Source) {
-                return redo_failure_task(op, error);
-            }
             if op.items.is_empty() {
                 return redo_failure_task(op, "nothing to redo".to_string());
             }
@@ -255,12 +301,6 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
             let Some(item) = op.items.first().cloned() else {
                 return redo_failure_task(op, "nothing to redo".to_string());
             };
-            if item.destination_path.exists() {
-                return redo_failure_task(
-                    op,
-                    format!("{} already exists", item.destination_path.display()),
-                );
-            }
             let failure_title = tr("notification-redo-failed-title");
             let guidance = app_runtime().backend_error_guidance();
             Task::perform(

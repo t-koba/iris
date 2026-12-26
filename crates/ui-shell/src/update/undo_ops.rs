@@ -10,7 +10,7 @@ use crate::undo::{InstallReceipt, UndoItem, UndoOpKind, UndoableOp};
 use fluent_bundle::FluentArgs;
 use iced::Task;
 use iris_core_domain::types::object::ObjectRef;
-pub(crate) use replay::{perform_redo, perform_undo};
+pub(crate) use replay::{prepare_replay, run_replay};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 

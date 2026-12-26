@@ -322,8 +322,8 @@ fn remote_copy_without_revision_guard_is_left_untouched_and_not_offered_for_undo
     );
 }
 
-#[test]
-fn repeated_shortcuts_leave_history_in_order_until_replay_completes() {
+#[tokio::test]
+async fn repeated_shortcuts_leave_history_in_order_until_replay_completes() {
     let mut state = AppState::default();
     let earlier = replay_op();
     let op = undo_op(UndoOpKind::Copy, vec![guarded_remote_copy_item()]);
@@ -357,29 +357,35 @@ fn repeated_shortcuts_leave_history_in_order_until_replay_completes() {
         state.notifications.last().unwrap().severity,
         NotificationSeverity::Info
     );
+    let check = update(&mut state, Message::Redo);
+    assert!(state.file_operation_busy(None));
     let _ = update(&mut state, Message::Redo);
+    let checked = collect_task_messages(check).await.pop().unwrap();
+    let _ = update(&mut state, checked);
+    assert!(!state.replay_in_progress);
     assert!(state.pending_operation.is_some());
     assert_eq!(state.undo_journal.pop_redo(), Some(later));
 }
 
-#[test]
-fn failed_redo_keeps_operation_available_for_retry() {
+#[tokio::test]
+async fn failed_redo_keeps_operation_available_for_retry() {
     let mut state = AppState::default();
+    let existing = tempfile::tempdir().unwrap();
+    let path = existing.path();
     let op = undo_op(
         UndoOpKind::CreateFolder,
-        vec![undo_item("/tmp/parent", "/tmp/parent/new")],
+        vec![undo_item(
+            path.parent().unwrap().to_str().unwrap(),
+            path.to_str().unwrap(),
+        )],
     );
-
-    let _ = update(
-        &mut state,
-        Message::RedoCompleted {
-            op: op.clone(),
-            undo_op: None,
-            failure_title: tr("notification-redo-failed-title"),
-            result: Err("create failed".to_string()),
-        },
-    );
-
+    state.undo_journal.push_redo(op.clone());
+    let task = update(&mut state, Message::Redo);
+    let checked = collect_task_messages(task).await.pop().unwrap();
+    let failure = update(&mut state, checked);
+    let completed = collect_task_messages(failure).await.pop().unwrap();
+    let _ = update(&mut state, completed);
+    assert!(!state.file_operation_busy(None));
     assert_eq!(state.undo_journal.pop_redo(), Some(op));
 }
 

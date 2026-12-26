@@ -5,7 +5,7 @@ use crate::i18n::tr;
 use crate::messages::Message;
 use crate::state::{AppState, DialogState, NotificationAction, NotificationSeverity};
 use crate::update::undo_ops::{
-    perform_redo, perform_undo, record_undo_op, redo_success_message, remote_copy_undo_unavailable,
+    prepare_replay, record_undo_op, redo_success_message, remote_copy_undo_unavailable, run_replay,
     undo_requires_remote_confirmation, undo_success_message,
 };
 use iced::Task;
@@ -44,7 +44,7 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
             let Some(op) = state.undo_journal.pop_undo() else {
                 return Task::none();
             };
-            perform_undo(state, op)
+            prepare_replay(state, op, true)
         }
         Message::ConfirmRemoteUndo => {
             let Some(DialogState::RemoteUndoConfirmation { op, .. }) = &state.active_dialog else {
@@ -59,13 +59,19 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
                 .undo_journal
                 .pop_undo()
                 .expect("confirmed journal entry");
-            perform_undo(state, expected_op)
+            prepare_replay(state, expected_op, true)
         }
         Message::Redo => {
             let Some(op) = state.undo_journal.pop_redo() else {
                 return Task::none();
             };
-            perform_redo(state, op)
+            prepare_replay(state, op, false)
+        }
+        Message::ReplayChecked { op, undo, result } => {
+            if !std::mem::take(&mut state.replay_in_progress) {
+                return Task::none();
+            }
+            run_replay(state, op, undo, result)
         }
         Message::RecordUndoOp { kind, items } => {
             record_undo_op(state, kind, items);
@@ -140,8 +146,8 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
             return Task::none();
         }
     };
-    // Transfers install their own lifecycle synchronously. All other replays,
-    // including validation errors, return exactly one completion message.
+    // Hold the mutation slot through validation until a pending transfer
+    // takes ownership or a standalone completion releases it.
     state.replay_in_progress = state.pending_operation.is_none();
     task
 }

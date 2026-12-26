@@ -414,7 +414,8 @@ async fn drain_completion_tasks(task: Task<Message>, state: &mut AppState) {
                 continue;
             };
             match message {
-                Message::Job(JobMessage::ResumeReady(..))
+                Message::ReplayChecked { .. }
+                | Message::Job(JobMessage::ResumeReady(..))
                 | Message::Job(JobMessage::Persisted(_))
                 | Message::ConflictCheckCompleted(..)
                 | Message::PendingItemCompleted(..)
@@ -1146,7 +1147,9 @@ async fn renamed_conflict_destination_is_journaled_and_undone() {
 
     // Stop after Redo preflight and persistence. A replacement while Iris is
     // closed must not be moved by the restored job.
-    let start = update(&mut state, Message::Redo);
+    let check = update(&mut state, Message::Redo);
+    let checked = collect_task_messages(check).await.pop().unwrap();
+    let start = update(&mut state, checked);
     let job_id = state.pending_operation.as_ref().unwrap().job_id.clone();
     assert!(collect_task_messages(start)
         .await
