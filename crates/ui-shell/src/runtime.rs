@@ -750,46 +750,6 @@ pub(crate) fn local_backend_for_path(path: &Path) -> (BackendId, PathBuf) {
     let root_path = PathBuf::from(&disk);
     (BackendId(format!("local:{}", disk)), root_path)
 }
-enum RsyncStrategy {
-    Ssh,
-}
-
-impl RsyncStrategy {
-    fn remote_spec(
-        &self,
-        map: &crate::remote_transport::RemoteTransportMapping,
-        local: &Path,
-    ) -> Option<String> {
-        match self {
-            Self::Ssh => map.rsync_ssh_spec_for(local),
-        }
-    }
-
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Ssh => "ssh",
-        }
-    }
-}
-
-async fn rsync_binary_available() -> bool {
-    static CACHE: OnceLock<bool> = OnceLock::new();
-    if let Some(&cached) = CACHE.get() {
-        return cached;
-    }
-    #[cfg(target_os = "windows")]
-    let locator = ("where", "rsync.exe");
-    #[cfg(not(target_os = "windows"))]
-    let locator = ("which", "rsync");
-    let available = tokio::process::Command::new(locator.0)
-        .arg(locator.1)
-        .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    let _ = CACHE.set(available);
-    available
-}
 
 async fn sum_transferred_bytes(items: &[PendingFileItem]) -> u64 {
     let mut total = 0u64;

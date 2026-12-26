@@ -1,7 +1,6 @@
 use super::*;
 
 struct RsyncBatchRequest<'a> {
-    strategy: RsyncStrategy,
     items: &'a [PendingFileItem],
     dest_dir: &'a Path,
     is_move: bool,
@@ -148,69 +147,42 @@ impl AppRuntime {
 
         let src_path0 = Path::new(&items[0].source.display_path);
         let (dst_mapping, src_mapping) = self.lookup_transport_mappings(&dest_dir, src_path0);
-        if dst_mapping.is_none() && src_mapping.is_none() {
-            return Ok(None);
-        }
-
         let Some(primary_mapping) = dst_mapping.as_ref().or(src_mapping.as_ref()) else {
             return Ok(None);
         };
-        let resolved_transport = match primary_mapping.transport {
-            RemoteTransportKind::Disabled => return Ok(None),
-            RemoteTransportKind::RsyncSsh => {
-                // Native SFTP uses the explicit destination in its plan. Only rsync loses the
-                // requested per-item name, so decline a wrong-sibling batch before validation
-                // and before any destination mutation.
-                if !rsync_batch_preserves_names(items) {
-                    return Ok(None);
-                }
-                self.validate_batch(items).await?;
-                ensure_not_canceled(self, &cancellation)?;
-                RemoteTransportKind::RsyncSsh
-            }
-            RemoteTransportKind::Sftp | RemoteTransportKind::Auto => {
-                self.validate_batch(items).await?;
-                ensure_not_canceled(self, &cancellation)?;
-                primary_mapping.transport
-            }
-        };
-
-        let strategy = match resolved_transport {
-            RemoteTransportKind::RsyncSsh => RsyncStrategy::Ssh,
-            RemoteTransportKind::Sftp | RemoteTransportKind::Auto => {
-                ensure_not_canceled(self, &cancellation)?;
-                if let Some(bytes) = self
-                    .run_sftp_batch(
-                        items,
-                        is_move,
-                        resolution,
-                        src_mapping.as_ref(),
-                        dst_mapping.as_ref(),
-                        cancellation,
-                    )
-                    .await?
-                {
-                    return Ok(Some(bytes));
-                }
-                // Direct SFTP does not fall back to rsync; only Auto does.
-                if resolved_transport == RemoteTransportKind::Sftp {
-                    return Ok(None);
-                }
-                // Native SFTP declined the batch; check before switching transports.
-                ensure_not_canceled(self, &cancellation)?;
-                // As for a direct rsync batch, never let the fallback write a different
-                // basename than the one recorded for the item.
-                if !rsync_batch_preserves_names(items) {
-                    return Ok(None);
-                }
-                RsyncStrategy::Ssh
-            }
-            RemoteTransportKind::Disabled => return Ok(None),
-        };
-
+        let transport = primary_mapping.transport;
+        // Only rsync discards per-item destination names. Decline a renamed batch
+        // before validation for direct rsync, or before switching from native SFTP.
+        if transport == RemoteTransportKind::Disabled
+            || (transport == RemoteTransportKind::RsyncSsh && !rsync_batch_preserves_names(items))
+        {
+            return Ok(None);
+        }
+        self.validate_batch(items).await?;
         ensure_not_canceled(self, &cancellation)?;
+        if matches!(
+            transport,
+            RemoteTransportKind::Sftp | RemoteTransportKind::Auto
+        ) {
+            if let Some(bytes) = self
+                .run_sftp_batch(
+                    items,
+                    is_move,
+                    resolution,
+                    src_mapping.as_ref(),
+                    dst_mapping.as_ref(),
+                    cancellation,
+                )
+                .await?
+            {
+                return Ok(Some(bytes));
+            }
+            if transport == RemoteTransportKind::Sftp || !rsync_batch_preserves_names(items) {
+                return Ok(None);
+            }
+            ensure_not_canceled(self, &cancellation)?;
+        }
         self.run_rsync_batch(RsyncBatchRequest {
-            strategy,
             items,
             dest_dir: &dest_dir,
             is_move,
@@ -259,7 +231,6 @@ impl AppRuntime {
 
     async fn run_rsync_batch(&self, request: RsyncBatchRequest<'_>) -> Result<Option<u64>, String> {
         let RsyncBatchRequest {
-            strategy,
             items,
             dest_dir,
             is_move,
@@ -268,9 +239,6 @@ impl AppRuntime {
             dst_mapping,
             cancellation,
         } = request;
-        if !rsync_binary_available().await {
-            return Ok(None);
-        }
 
         // A Move batch passes --remove-source-files, so source sizes must be captured
         // before rsync runs; the aggregate completion reports these bytes to job progress.
@@ -288,15 +256,13 @@ impl AppRuntime {
         // If the task is dropped mid-execution, kill the child instead of leaving rsync
         // to finish a write or a source removal after Cancel.
         cmd.kill_on_drop(true);
-        cmd.arg("-a").arg("--protect-args").arg("--info=progress2");
+        cmd.arg("-a").arg("--protect-args");
 
-        if matches!(strategy, RsyncStrategy::Ssh) {
-            let shell_opt = dst_mapping
-                .and_then(|m| m.rsync_ssh_remote_shell())
-                .or_else(|| src_mapping.and_then(|m| m.rsync_ssh_remote_shell()));
-            if let Some(shell) = shell_opt {
-                cmd.arg("-e").arg(shell);
-            }
+        let shell_opt = dst_mapping
+            .and_then(|m| m.rsync_ssh_remote_shell())
+            .or_else(|| src_mapping.and_then(|m| m.rsync_ssh_remote_shell()));
+        if let Some(shell) = shell_opt {
+            cmd.arg("-e").arg(shell);
         }
 
         if matches!(resolution, ConflictResolution::Skip) {
@@ -309,7 +275,7 @@ impl AppRuntime {
         for item in items {
             let src_path = Path::new(&item.source.display_path);
             if let Some(map) = src_mapping {
-                let Some(spec) = strategy.remote_spec(map, src_path) else {
+                let Some(spec) = map.rsync_ssh_spec_for(src_path) else {
                     return Ok(None);
                 };
                 cmd.arg(spec);
@@ -319,7 +285,7 @@ impl AppRuntime {
         }
 
         if let Some(map) = dst_mapping {
-            let Some(spec) = strategy.remote_spec(map, dest_dir) else {
+            let Some(spec) = map.rsync_ssh_spec_for(dest_dir) else {
                 return Ok(None);
             };
             cmd.arg(format!("{}/", spec));
@@ -327,17 +293,21 @@ impl AppRuntime {
             cmd.arg(format!("{}/", dest_dir.display()));
         }
 
-        let label = strategy.label();
-        tracing::info!("rsync ({}) command: {:?}", label, cmd);
-        let output = cmd
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
+        // Both arguments and child diagnostics can contain private paths and SSH details.
+        tracing::info!(entries = items.len(), "executing rsync over SSH");
+        let status = match cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
             .await
-            .map_err(|e| format!("rsync {} launch failed: {}", label, e))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::warn!("rsync ({}) failed, falling back: {}", label, stderr);
+        {
+            Ok(status) => status,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("rsync ssh launch failed: {e}")),
+        };
+        if !status.success() {
+            tracing::warn!(%status, "rsync over SSH failed, falling back");
             return Ok(None);
         }
         Ok(Some(transferred_bytes))
@@ -361,7 +331,6 @@ impl AppRuntime {
         tracing::info!(
             direction = ?plan.transfer.direction,
             entries = plan.transfer.entries.len(),
-            host = %plan.transfer.mapping.host,
             "executing native SFTP batch"
         );
         let transferred_bytes = sum_transferred_bytes(items).await;
@@ -374,9 +343,12 @@ impl AppRuntime {
             return tests::simulate_batch_effect(items, is_move).await;
         }
         let started = std::time::Instant::now();
-        if let Err(error) = crate::remote_transport::execute_sftp_plan(&plan.transfer).await {
+        if crate::remote_transport::execute_sftp_plan(&plan.transfer)
+            .await
+            .is_err()
+        {
             iris_transfer::method_selector::observe_backend_sample("sftp", started.elapsed(), 0);
-            tracing::warn!("native sftp batch failed, falling back: {error}");
+            tracing::warn!("native sftp batch failed, falling back");
             return Ok(None);
         }
 
