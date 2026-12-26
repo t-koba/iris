@@ -274,40 +274,33 @@ async fn partial_trash_redo_keeps_stale_items_retryable_and_fresh_receipts_undoa
 }
 
 #[tokio::test]
-async fn undo_metadata_enrichment_and_validation_rejects_changes() {
+async fn copy_undo_rejects_replacement_before_batch_completion() {
     let dir = TempDir::new().unwrap();
-    let path = dir.path().join("target.txt");
-    fs::write(&path, "before").unwrap();
-
-    let mut state = AppState::default();
-    let items = enrich_undo_items(
-        UndoOpKind::Copy,
-        vec![UndoItem {
-            source_path: dir.path().join("source.txt"),
-            destination_path: path.clone(),
-            size: None,
-            mtime: None,
-            source_size: None,
-            source_mtime: None,
-            trashed_path: None,
-            trash_id: None,
-            normalized_path: None,
-            deletion_instance: None,
-            drive_overwrite: None,
-            drive_transfer_move: None,
-            exact_move: None,
-            copy_undo_guard: None,
-        }],
-    )
-    .await;
-    record_undo_op(&mut state, UndoOpKind::Copy, items);
-
-    let op = state.undo_journal.pop_undo().unwrap();
-    assert_eq!(op.items[0].size, Some(6));
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    let install = |path: &Path| {
+        fs::write(path, b"copied").unwrap();
+        let mut item = UndoItem::installed(dir.path().join("source"), path.into(), None);
+        item.copy_undo_guard = CopyReceipt::local(path, false);
+        item
+    };
+    let a = install(&first);
+    fs::remove_file(&first).unwrap();
+    fs::create_dir(&first).unwrap();
+    let unrelated = first.join("unrelated");
+    fs::write(&unrelated, b"keep").unwrap();
+    let b = install(&second);
+    let items = enrich_undo_items(UndoOpKind::Copy, vec![a, b]).await;
+    let mut op = UndoableOp {
+        kind: UndoOpKind::Copy,
+        items,
+        performed_at: std::time::SystemTime::now(),
+    };
+    assert!(validate_undo_op(&op, UndoValidationTarget::Destination).is_err());
+    assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+    op.items.remove(0);
     assert!(validate_undo_op(&op, UndoValidationTarget::Destination).is_ok());
-
-    fs::write(&path, "after-change").unwrap();
-
+    fs::write(second, b"after-change").unwrap();
     assert!(validate_undo_op(&op, UndoValidationTarget::Destination).is_err());
 }
 
@@ -333,19 +326,11 @@ async fn copy_redo_validation_uses_source_metadata_not_destination_metadata() {
         .set_times(fs::FileTimes::new().set_modified(destination_time))
         .unwrap();
 
-    let items = enrich_undo_items(
-        UndoOpKind::Copy,
-        vec![UndoItem::installed(
-            source.clone(),
-            destination.clone(),
-            None,
-        )],
-    )
-    .await;
-    let item = items.into_iter().next().expect("one copy item");
+    let mut item = UndoItem::installed(source.clone(), destination.clone(), None);
+    item.copy_undo_guard = CopyReceipt::local(&destination, false);
+    let item = enrich_undo_item_async(UndoOpKind::Copy, item).await;
     assert_eq!(item.source_size, Some(6));
-    assert_eq!(item.size, Some(6));
-    assert_ne!(item.source_mtime, item.mtime);
+    assert_eq!(item.source_mtime, Some(source_time));
     let op = UndoableOp {
         kind: UndoOpKind::Copy,
         items: vec![item],
@@ -357,33 +342,17 @@ async fn copy_redo_validation_uses_source_metadata_not_destination_metadata() {
     assert!(validate_undo_op(&op, UndoValidationTarget::Source).is_err());
 }
 
-#[tokio::test]
-async fn undo_validation_accepts_a_path_without_local_metadata() {
-    // A copy to a virtual backend records no size or mtime (the path is not
-    // on the local filesystem), so validation must not demand local metadata.
+#[test]
+fn copy_undo_refuses_a_path_without_an_install_receipt() {
     let dir = TempDir::new().unwrap();
+    let path = dir.path().join("replacement");
+    fs::write(&path, b"keep").unwrap();
     let op = UndoableOp {
         kind: UndoOpKind::Copy,
-        items: vec![UndoItem {
-            source_path: dir.path().join("source.txt"),
-            destination_path: dir.path().join("remote-only.txt"),
-            size: None,
-            mtime: None,
-            source_size: None,
-            source_mtime: None,
-            trashed_path: None,
-            trash_id: None,
-            normalized_path: None,
-            deletion_instance: None,
-            drive_overwrite: None,
-            drive_transfer_move: None,
-            exact_move: None,
-            copy_undo_guard: None,
-        }],
+        items: vec![UndoItem::installed(dir.path().join("source"), path, None)],
         performed_at: std::time::SystemTime::now(),
     };
-
-    assert!(validate_undo_op(&op, UndoValidationTarget::Destination).is_ok());
+    assert!(validate_undo_op(&op, UndoValidationTarget::Destination).is_err());
 }
 
 #[test]

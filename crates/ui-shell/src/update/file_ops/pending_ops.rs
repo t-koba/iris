@@ -234,18 +234,16 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
 
     // rsync fast path for all remaining files: only for a fresh start (nothing in flight or to
     // retry), when both ends are local-mount paths, rsync is available, and the policy is not
-    // Rename (rsync cannot rename). A batch reports only aggregate success, so Skip and undoable
-    // Copy Overwrite must use the per-item path to retain safe journal decisions.
+    // Rename (rsync cannot rename). Aggregate success cannot prove per-item installations
+    // for Copy Undo or tell us which Move items were skipped.
     let remaining = pending.items.len() - pending.current_index;
     if remaining >= 2
         && pending.remaining_are_runnable()
         && pending.in_flight == 0
         && pending.retry.is_empty()
         && !matches!(resolution, ConflictResolution::Rename)
-        && !(pending.undo_action.is_some() && matches!(resolution, ConflictResolution::Skip))
         && !(pending.undo_action.is_some()
-            && !pending.is_move
-            && matches!(resolution, ConflictResolution::Overwrite))
+            && (!pending.is_move || matches!(resolution, ConflictResolution::Skip)))
         && !pending.rsync_failed
     {
         let items = pending.items[pending.current_index..].to_vec();
@@ -431,7 +429,13 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
                         receipt,
                     );
                     undo_item.copy_undo_guard = pending.copy_undo_guards.get(&index).cloned();
-                    items.push(undo_item);
+                    // A restart recovers completed paths, not their in-memory install receipts.
+                    if pending.is_move
+                        || undo_item.copy_undo_guard.is_some()
+                        || undo_item.exact_move.is_some()
+                    {
+                        items.push(undo_item);
+                    }
                 }
             }
             completion_tasks.push(record_undo_op_task(undo_kind, undo_items));

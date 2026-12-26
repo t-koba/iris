@@ -207,7 +207,7 @@ pub(super) async fn relay_copy_data(
                 unpinned_metadata.and_then(|metadata| metadata.etag.clone()),
             )
         });
-        copy_chunked_with_range_writes(ChunkedRangeWriteRequest {
+        let install_id = copy_chunked_with_range_writes(ChunkedRangeWriteRequest {
             src_backend,
             src: src.clone(),
             dst_backend,
@@ -223,7 +223,11 @@ pub(super) async fn relay_copy_data(
             retry_policy,
         })
         .await?;
-        return Ok(finish_file(progress_tx, total_bytes, Some(dst.clone())));
+        let mut installed = dst.clone();
+        if let Some(id) = install_id {
+            installed.key.stable_id = id;
+        }
+        return Ok(finish_file(progress_tx, total_bytes, Some(installed)));
     }
     if let Some(context) = resumable {
         reconcile_multipart_before_stream(

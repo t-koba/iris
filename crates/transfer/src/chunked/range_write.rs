@@ -128,7 +128,7 @@ async fn seed_resumed_ranges(
 
 pub(crate) async fn copy_chunked_with_range_writes(
     request: ChunkedRangeWriteRequest<'_>,
-) -> Result<(), BackendError> {
+) -> Result<Option<iris_core_domain::types::object::StableId>, BackendError> {
     let ChunkedRangeWriteRequest {
         src_backend,
         src,
@@ -450,7 +450,9 @@ pub(crate) async fn copy_chunked_with_range_writes(
                 ))));
             }
         }
-        staging.complete().await
+        let id = staging.install_id();
+        staging.complete().await?;
+        Ok(id)
     }
     .await;
     // Cancellation (including a dropped future), transport errors and resource

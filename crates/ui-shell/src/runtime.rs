@@ -128,7 +128,7 @@ pub struct TransferItemOutcome {
     pub installed_path: Option<String>,
     pub(crate) exact_move: Option<Box<ExactMove>>,
     /// Backend guard for deleting only a remote copy's exact installed revision.
-    pub(crate) copy_undo_guard: Option<iris_core_domain::types::operation::CopyUndoGuard>,
+    pub(crate) copy_undo_guard: Option<crate::undo::CopyReceipt>,
     /// Whether Iris owns the installed item well enough to put it in the Undo journal. A
     /// folder merged into a pre-existing destination is applied but not owned as a whole.
     pub undoable: bool,

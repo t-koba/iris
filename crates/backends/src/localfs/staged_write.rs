@@ -192,6 +192,21 @@ impl WriteDestination {
         &self.path
     }
 
+    /// Bind Copy Undo to the staged file, never to a later occupant of the public path.
+    pub(super) fn install_id(&self, resolution: &ConflictResolution) -> Option<StableId> {
+        if self.staging_dir.is_none() || matches!(resolution, ConflictResolution::Overwrite) {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            self.stage_identity.clone()
+        }
+        #[cfg(not(windows))]
+        {
+            super::stable_id::get_stable_id(self.path()).ok()
+        }
+    }
+
     pub(super) fn install(
         self,
         dst: &Path,

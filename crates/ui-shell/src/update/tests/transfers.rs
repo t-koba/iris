@@ -92,7 +92,7 @@ async fn complete_remote_copy(
                 installed_path: Some("/__iris_remote__/s3:test/copied.txt".into()),
                 undoable,
                 exact_move: None,
-                copy_undo_guard: guard,
+                copy_undo_guard: guard.map(crate::undo::CopyReceipt::Remote),
                 drive_overwrite_undo_recorded: false,
             }),
         ),
@@ -107,7 +107,10 @@ async fn guarded_remote_copy_records_revision_for_confirmed_undo() {
     complete_remote_copy(&mut state, Some(guard.clone())).await;
 
     let undo = state.undo_journal.peek_undo().expect("guarded copy undo");
-    assert_eq!(undo.items[0].copy_undo_guard, Some(guard));
+    assert_eq!(
+        undo.items[0].copy_undo_guard,
+        Some(crate::undo::CopyReceipt::Remote(guard))
+    );
     let _ = update(&mut state, Message::Undo);
     assert!(matches!(
         state.active_dialog,
@@ -123,7 +126,7 @@ async fn copy_redo_records_the_new_revision_guard() {
         PathBuf::from("/__iris_remote__/s3:test/copied.txt"),
         None,
     );
-    original.copy_undo_guard = Some(remote_copy_guard());
+    original.copy_undo_guard = Some(crate::undo::CopyReceipt::Remote(remote_copy_guard()));
     let op = UndoableOp {
         kind: UndoOpKind::Copy,
         items: vec![original],
@@ -150,7 +153,7 @@ async fn copy_redo_records_the_new_revision_guard() {
                 installed_path: Some("/__iris_remote__/s3:test/copied.txt".into()),
                 undoable: true,
                 exact_move: None,
-                copy_undo_guard: Some(next_guard.clone()),
+                copy_undo_guard: Some(crate::undo::CopyReceipt::Remote(next_guard.clone())),
                 drive_overwrite_undo_recorded: false,
             }),
         ),
@@ -158,7 +161,10 @@ async fn copy_redo_records_the_new_revision_guard() {
     drain_completion_tasks(task, &mut state).await;
 
     let undo = state.undo_journal.peek_undo().expect("redone copy undo");
-    assert_eq!(undo.items[0].copy_undo_guard, Some(next_guard));
+    assert_eq!(
+        undo.items[0].copy_undo_guard,
+        Some(crate::undo::CopyReceipt::Remote(next_guard))
+    );
 }
 
 #[tokio::test]
@@ -1140,7 +1146,7 @@ async fn renamed_conflict_destination_is_journaled_and_undone() {
 }
 
 #[tokio::test]
-async fn restarted_multi_item_copy_undo_targets_installed_conflict_sibling() {
+async fn restarted_copy_retains_conflict_path_but_only_undoes_fresh_installs() {
     static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_400_000);
     let mut state = AppState::default();
     let base = JobId(NEXT_TEST_JOB.fetch_add(2, Ordering::Relaxed));
@@ -1260,11 +1266,14 @@ async fn restarted_multi_item_copy_undo_targets_installed_conflict_sibling() {
     assert_eq!(std::fs::read(&second_destination).unwrap(), second_payload);
     let undo = state.undo_journal.peek_undo().expect("an undo record");
     assert_eq!(undo.kind, UndoOpKind::Copy);
-    assert_eq!(undo.items.len(), 2);
-    assert_eq!(undo.items[0].source_path, first_source);
-    assert_eq!(undo.items[0].destination_path, renamed);
-    assert_ne!(undo.items[0].destination_path, requested);
-    assert_eq!(undo.items[1].destination_path, second_destination);
+    assert_eq!(
+        undo.items.len(),
+        1,
+        "a restored path is not proof of ownership"
+    );
+    assert_eq!(undo.items[0].source_path, second_source);
+    assert_eq!(undo.items[0].destination_path, second_destination);
+    assert!(undo.items[0].copy_undo_guard.is_some());
     assert_eq!(
         std::fs::read(&requested).unwrap(),
         sentinel,

@@ -39,6 +39,11 @@ pub trait RangeWriteSession: Send + Sync {
         Ok(None)
     }
 
+    /// Native ID retained by a no-replace installation, when known before commit.
+    fn install_id(&self) -> Option<StableId> {
+        None
+    }
+
     /// Installed recovery is read-only and requires every journaled range to verify.
     fn is_installed(&self) -> bool {
         false

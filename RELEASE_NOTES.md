@@ -16,7 +16,7 @@ Release-package startup checks passed on Ubuntu 24.04 LTS (x86_64), macOS 26.7.3
 
 ## Before using it with important files
 
-This is Iris's first public release. Native screen-reader support is not available yet. PDF text search does not perform OCR and may not extract every document's text; supported operations also vary by connection. When Iris performs a copy-delete move, it verifies the destination before deleting the source. S3 moves have additional restrictions, require a non-null version ID on standard AWS endpoints, and cannot be undone. Keep backups of irreplaceable data and try expected operations with noncritical copies first. Decoder panics are isolated to the affected preview; they do not close Iris.
+This is Iris's first public release. Native screen-reader support is not available yet. PDF text search does not perform OCR and may not extract every document's text; supported operations also vary by connection. When Iris performs a copy-delete move, it verifies the destination before deleting the source. S3 moves have additional restrictions, require a non-null version ID on standard AWS endpoints, and cannot be undone. Undo checks each new local copy against the file Iris installed. Copies completed before a restart are not undoable. Keep backups of irreplaceable data and try expected operations with noncritical copies first. Decoder panics are isolated to the affected preview; they do not close Iris.
 
 ## 日本語
 
@@ -36,4 +36,4 @@ Iris は、ローカルディスク、ネットワーク共有、クラウドス
 
 ### 大切なファイルを扱う前に
 
-初めての公開リリースです。ネイティブのスクリーンリーダー対応はまだありません。PDF 本文検索は OCR を行わず、文書のテキストをすべて抽出できるとは限りません。接続先によって利用できる操作も異なります。コピー後に元を削除する Move では、削除前にコピー先を検証します。S3 の Move には追加の制限があり、標準 AWS エンドポイントで null ではないバージョン ID が必要で、元に戻せません。重要なデータはバックアップし、使い捨て可能なコピーで操作を試してください。デコーダがパニックしても影響はそのプレビューに限られ、Iris は終了しません。
+初めての公開リリースです。ネイティブのスクリーンリーダー対応はまだありません。PDF 本文検索は OCR を行わず、文書のテキストをすべて抽出できるとは限りません。接続先によって利用できる操作も異なります。コピー後に元を削除する Move では、削除前にコピー先を検証します。S3 の Move には追加の制限があり、標準 AWS エンドポイントで null ではないバージョン ID が必要で、元に戻せません。ローカルへの新規コピーを元に戻す前に、Iris はコピー先のファイルが変わっていないかを確認します。再起動前に完了したコピーは元に戻せません。重要なデータはバックアップし、使い捨て可能なコピーで操作を試してください。デコーダがパニックしても影響はそのプレビューに限られ、Iris は終了しません。

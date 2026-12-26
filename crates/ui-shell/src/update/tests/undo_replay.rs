@@ -276,13 +276,15 @@ fn runtime_cancel_of_may_have_written_replay(op: UndoableOp, push_redo: bool) ->
 
 fn guarded_remote_copy_item() -> UndoItem {
     let mut item = undo_item("/tmp/source.txt", "/__iris_remote__/s3:test/copied.txt");
-    item.copy_undo_guard = Some(iris_core_domain::types::operation::CopyUndoGuard {
-        object: iris_core_domain::types::object::ObjectKey {
-            backend_id: iris_core_domain::types::object::BackendId("s3:test".into()),
-            stable_id: iris_core_domain::types::object::StableId("copied.txt".into()),
+    item.copy_undo_guard = Some(crate::undo::CopyReceipt::Remote(
+        iris_core_domain::types::operation::CopyUndoGuard {
+            object: iris_core_domain::types::object::ObjectKey {
+                backend_id: iris_core_domain::types::object::BackendId("s3:test".into()),
+                stable_id: iris_core_domain::types::object::StableId("copied.txt".into()),
+            },
+            revision: "copy-v1".into(),
         },
-        revision: "copy-v1".into(),
-    });
+    ));
     item
 }
 

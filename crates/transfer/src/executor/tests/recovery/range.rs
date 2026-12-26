@@ -40,6 +40,7 @@ async fn owned_range_attempt(
         },
     })
     .await
+    .map(|_| ())
 }
 
 #[tokio::test]

@@ -33,6 +33,13 @@ impl RangeWriteSession for PersistentLocalRangeWrite {
         .map_err(|e| BackendError::Internal(Box::new(e)))
     }
 
+    fn install_id(&self) -> Option<StableId> {
+        match &*self.stage {
+            PersistentRangeFile::Staged(stage) => get_stable_id(&stage.path()).ok(),
+            PersistentRangeFile::Installed(_) => None,
+        }
+    }
+
     fn is_installed(&self) -> bool {
         matches!(&*self.stage, PersistentRangeFile::Installed(_))
     }
@@ -131,6 +138,10 @@ pub(super) struct LocalRangeWrite {
 
 #[async_trait]
 impl RangeWriteSession for LocalRangeWrite {
+    fn install_id(&self) -> Option<StableId> {
+        self.target.install_id(&self.on_conflict)
+    }
+
     async fn write_range(
         &self,
         reader: Pin<Box<dyn AsyncRead + Send>>,

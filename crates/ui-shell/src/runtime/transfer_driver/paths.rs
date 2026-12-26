@@ -1,6 +1,7 @@
 //! Path and directory transfer execution.
 
 use super::*;
+use crate::undo::CopyReceipt;
 
 impl AppRuntime {
     pub(super) fn transfer_path<'a>(
@@ -184,15 +185,21 @@ impl AppRuntime {
                 .await?
             {
                 SymlinkTransfer::Recreated => {
+                    let copy_undo_guard = if !is_move && local_destination && !local_copy_overwrite
+                    {
+                        CopyReceipt::local(&final_dst, true)
+                    } else {
+                        None
+                    };
                     context.record_drive_move_file(source, None, None, None);
                     evidence.applied(installed_path.clone());
                     return Ok(TransferItemOutcome {
                         bytes_completed: 0,
                         applied: true,
                         installed_path,
-                        undoable: is_move || (local_destination && !local_copy_overwrite),
+                        undoable: is_move || copy_undo_guard.is_some(),
                         exact_move: None,
-                        copy_undo_guard: None,
+                        copy_undo_guard,
                     });
                 }
                 SymlinkTransfer::LinksToAncestor => {
@@ -238,15 +245,21 @@ impl AppRuntime {
                 .transfer_file(context, source, &final_dst, is_move, resolution)
                 .await
                 .inspect(|result| {
-                    evidence.applied(result.destination.as_ref().map_or_else(
-                        || installed_path.clone(),
-                        |destination| {
-                            Some(self.absolute_display_path(
-                                &destination.key.backend_id,
-                                &destination.display_path,
-                            ))
-                        },
-                    ));
+                    evidence.applied(
+                        result
+                            .destination
+                            .as_ref()
+                            .filter(|_| !local_destination)
+                            .map_or_else(
+                                || installed_path.clone(),
+                                |destination| {
+                                    Some(self.absolute_display_path(
+                                        &destination.key.backend_id,
+                                        &destination.display_path,
+                                    ))
+                                },
+                            ),
+                    );
                 });
             // Test-only: inject a cancellation observed after the real destination write.
             #[cfg(test)]
@@ -258,16 +271,33 @@ impl AppRuntime {
                     None,
                     result.source_etag,
                 );
+                // Capture final timestamps after preservation but before reporting completion.
+                let copy_undo_guard = if !is_move && local_destination && !local_copy_overwrite {
+                    result.destination.as_ref().and_then(|installed| {
+                        let receipt = CopyReceipt::local(&final_dst, false)?;
+                        match &receipt {
+                            CopyReceipt::Local { id, size, .. }
+                                if *id == installed.key.stable_id
+                                    && *size == result.bytes_transferred =>
+                            {
+                                Some(receipt)
+                            }
+                            _ => None,
+                        }
+                    })
+                } else {
+                    result.copy_undo_guard.map(CopyReceipt::Remote)
+                };
                 let undoable = !result.removed_pinned_source
                     && !local_copy_overwrite
-                    && (is_move || local_destination || result.copy_undo_guard.is_some());
+                    && (is_move || copy_undo_guard.is_some());
                 TransferItemOutcome {
                     bytes_completed: result.bytes_transferred,
                     applied: true,
                     installed_path,
                     undoable,
                     exact_move: None,
-                    copy_undo_guard: result.copy_undo_guard,
+                    copy_undo_guard,
                 }
             })
         })

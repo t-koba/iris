@@ -528,47 +528,15 @@ fn handle_rsync_batch_completed(state: &mut AppState, message: Message) -> Task<
             if let Some(pending) = &mut state.pending_operation {
                 if pending.job_id == job_id {
                     pending.in_flight = pending.in_flight.saturating_sub(1);
-                    // The batch branch of `process_pending_operation` excludes Rename
-                    // and Skip, so every item it sent is installed at exactly its requested
-                    // destination. Local copies can be undone by path; mapped remote copies
-                    // need per-object revision guards and must remain in place.
+                    // An aggregate completion cannot prove individual Copy installations.
                     if let Some(first) = pending.current_index.checked_sub(item_count) {
-                        let range = first..pending.current_index;
-                        let is_move = pending.is_move;
-                        // An overwrite batch reports only aggregate success and retains no
-                        // previous destination contents, so its Copy entries cannot be undone.
-                        let copy_overwrite_batch = !is_move
-                            && matches!(
-                                pending.remember_resolution.as_ref(),
-                                Some(&ConflictResolution::Overwrite)
-                            );
-                        let remote_copy_destinations = pending
-                            .items
-                            .get(range.clone())
-                            .map(|batch| {
-                                batch
-                                    .iter()
-                                    .map(|item| {
-                                        !is_move
-                                            && app_runtime()
-                                                .has_remote_destination_transport_mapping(
-                                                    Path::new(&item.destination_path),
-                                                )
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        if let Some(batch) = pending.items.get_mut(range) {
-                            for (item, remote_destination) in
-                                batch.iter_mut().zip(&remote_copy_destinations)
-                            {
+                        if let Some(batch) = pending.items.get_mut(first..pending.current_index) {
+                            for item in batch {
                                 item.installed_path = Some(item.destination_path.clone());
-                                item.undoable =
-                                    is_move || (!remote_destination && !copy_overwrite_batch);
+                                item.undoable = pending.is_move;
                             }
                         }
-                        pending.copy_undo_unavailable |= copy_overwrite_batch
-                            || remote_copy_destinations.iter().any(|remote| *remote);
+                        pending.copy_undo_unavailable |= !pending.is_move;
                     }
                 }
             }
@@ -662,7 +630,10 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
             }
             let drive_overwrite_undo_recorded = item_result.drive_overwrite_undo_recorded;
             let remote_copy_without_guard = item_result.applied
-                && item_result.copy_undo_guard.is_none()
+                && !matches!(
+                    item_result.copy_undo_guard,
+                    Some(crate::undo::CopyReceipt::Remote(_))
+                )
                 && state
                     .pending_operation
                     .as_ref()

@@ -136,21 +136,15 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
             )
         }
         UndoOpKind::Copy => {
-            if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Destination) {
-                return undo_failure_task(op, error);
-            }
             let op_for_task = op.clone();
             let failure_title = tr("notification-undo-failed-title");
             let guidance = app_runtime().backend_error_guidance();
             Task::perform(
                 async move {
+                    validate_undo_op(&op_for_task, UndoValidationTarget::Destination)?;
                     let mut local_paths = Vec::new();
                     for item in &op_for_task.items {
-                        if is_remote_undo_path(&item.destination_path) {
-                            let guard = item.copy_undo_guard.as_ref().ok_or_else(|| {
-                                "remote Copy Undo requires an exact installed-revision guard"
-                                    .to_string()
-                            })?;
+                        if let Some(CopyReceipt::Remote(guard)) = &item.copy_undo_guard {
                             app_runtime()
                                 .delete_copy_revision(&item.destination_path, guard, &guidance)
                                 .await?;

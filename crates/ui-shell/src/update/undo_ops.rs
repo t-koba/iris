@@ -6,7 +6,7 @@ use crate::i18n::tr;
 use crate::messages::Message;
 use crate::runtime::{app_runtime, BackendErrorGuidance, CreatedFolder};
 use crate::state::{AppState, PendingFileItem, PendingUndoAction};
-use crate::undo::{UndoItem, UndoOpKind, UndoableOp};
+use crate::undo::{CopyReceipt, UndoItem, UndoOpKind, UndoableOp};
 use fluent_bundle::FluentArgs;
 use iced::Task;
 use iris_core_domain::types::object::ObjectRef;
@@ -100,6 +100,7 @@ async fn enrich_undo_item_async(kind: UndoOpKind, mut item: UndoItem) -> UndoIte
             item.source_size = Some(metadata.len());
             item.source_mtime = metadata.modified().ok();
         }
+        return item;
     }
     if let Ok(metadata) = tokio::fs::metadata(path).await {
         item.size = Some(metadata.len());
@@ -132,7 +133,7 @@ pub(crate) fn undo_requires_remote_confirmation(op: &UndoableOp) -> bool {
 
 fn validate_undo_op(op: &UndoableOp, target: UndoValidationTarget) -> Result<(), String> {
     for item in &op.items {
-        if item.exact_move.is_some() {
+        if item.exact_move.is_some() && op.kind != UndoOpKind::Copy {
             continue;
         }
         if op.kind == UndoOpKind::DriveMove {
@@ -143,11 +144,22 @@ fn validate_undo_op(op: &UndoableOp, target: UndoValidationTarget) -> Result<(),
             UndoValidationTarget::Destination => &item.destination_path,
         };
         if op.kind == UndoOpKind::Copy {
-            if matches!(target, UndoValidationTarget::Destination)
-                && is_remote_undo_path(path)
-                && item.copy_undo_guard.is_none()
-            {
-                return Err("remote Copy Undo requires an exact installed-revision guard".into());
+            if matches!(target, UndoValidationTarget::Destination) {
+                match &item.copy_undo_guard {
+                    Some(CopyReceipt::Remote(_)) if is_remote_undo_path(path) => continue,
+                    Some(CopyReceipt::Local { link, .. })
+                        if !is_remote_undo_path(path)
+                            && CopyReceipt::local(path, *link) == item.copy_undo_guard =>
+                    {
+                        continue
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{} changed since the operation or lacks a copy receipt",
+                            path.display()
+                        ))
+                    }
+                }
             }
             // Copy source and installed-destination snapshots are independent. A remote
             // source cannot be checked with local filesystem metadata during Redo; the backend

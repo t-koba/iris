@@ -5,6 +5,40 @@ use std::time::SystemTime;
 
 const DEFAULT_UNDO_LIMIT: usize = 100;
 
+/// Evidence from the individual install. A persisted path alone is not a receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopyReceipt {
+    Remote(iris_core_domain::types::operation::CopyUndoGuard),
+    Local {
+        id: StableId,
+        link: bool,
+        size: u64,
+        modified: SystemTime,
+        #[cfg(unix)]
+        changed: (i64, i64),
+    },
+}
+
+impl CopyReceipt {
+    pub(crate) fn local(path: &std::path::Path, link: bool) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        // Windows native ID lookup follows links; never take the target's ID.
+        if (link && (!cfg!(unix) || !meta.is_symlink())) || (!link && !meta.is_file()) {
+            return None;
+        }
+        Some(Self::Local {
+            id: iris_backends::localfs::stable_id::get_stable_id_from_metadata(path, &meta).ok()?,
+            link,
+            size: meta.len(),
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UndoOpKind {
     Copy,
@@ -39,7 +73,7 @@ pub struct UndoItem {
     /// Nonce binding the undo entry to one specific system Trash deletion.
     pub deletion_instance: Option<String>,
     pub(crate) exact_move: Option<Box<iris_core_domain::types::operation::ExactMove>>,
-    pub(crate) copy_undo_guard: Option<iris_core_domain::types::operation::CopyUndoGuard>,
+    pub(crate) copy_undo_guard: Option<crate::undo::CopyReceipt>,
     pub(crate) drive_transfer_move: Option<crate::runtime::drive_transfer_move::DriveTransferMove>,
     pub(crate) drive_overwrite: Option<crate::runtime::drive_overwrite::DriveOverwrite>,
 }

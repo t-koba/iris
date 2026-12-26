@@ -244,13 +244,19 @@ impl BackendAdapter for LocalFsAdapter {
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))??;
         write_stream_to_open_file(file, reader, content_length).await?;
+        let overwrite = matches!(on_conflict, ConflictResolution::Overwrite);
+        let staged_id = target.install_id(&on_conflict);
         let install_path = dst_path.clone();
         let installed_path =
             tokio::task::spawn_blocking(move || target.install(&install_path, &on_conflict))
                 .await
                 .map_err(|e| BackendError::Internal(Box::new(e)))??;
         let stable_id = if !self.network_mount && cfg!(any(unix, windows)) {
-            Some(get_stable_id(&installed_path)?)
+            if overwrite {
+                Some(get_stable_id(&installed_path)?)
+            } else {
+                staged_id
+            }
         } else {
             None
         };
@@ -446,6 +452,19 @@ impl BackendAdapter for LocalFsAdapter {
         dst: &ObjectRef,
         options: CopyOptions,
     ) -> Result<OperationTicket, BackendError> {
+        Ok(self
+            .copy_with_undo_guard(src, dst, options, None)
+            .await?
+            .ticket)
+    }
+
+    async fn copy_with_undo_guard(
+        &self,
+        src: &ObjectRef,
+        dst: &ObjectRef,
+        options: CopyOptions,
+        _control: Option<&dyn iris_core_domain::backend_adapter::CopyControl>,
+    ) -> Result<iris_core_domain::types::operation::CopyOutcome, BackendError> {
         reject_pinned_path_operation(src)?;
         reject_pinned_path_operation(dst)?;
         let src_path = self.resolve(src)?;
@@ -463,9 +482,15 @@ impl BackendAdapter for LocalFsAdapter {
         let copy_display = dst.display_path.clone();
         // The worker owns staging until copying and installation finish, even if the caller
         // cancels its future. No detached copy can outlive cleanup and recreate its paths.
-        tokio::task::spawn_blocking(move || {
+        let (installed, id) = tokio::task::spawn_blocking(move || {
             Self::early_conflict(&dst_path, &copy_display, &options.on_conflict)?;
             let target = WriteDestination::new(&dst_path, &options.on_conflict)?;
+            let install = |target: WriteDestination| {
+                let id = target.install_id(&options.on_conflict);
+                target
+                    .install(&dst_path, &options.on_conflict)
+                    .map(|path| (path, id))
+            };
             #[cfg(windows)]
             if target.staging_dir.is_some() {
                 let expected = target.stage_identity.as_ref().ok_or_else(|| {
@@ -484,7 +509,8 @@ impl BackendAdapter for LocalFsAdapter {
                 staged
                     .sync_all()
                     .map_err(|e| BackendError::Internal(Box::new(e)))?;
-                return target.install(&dst_path, &options.on_conflict);
+                drop(staged);
+                return install(target);
             }
             ensure_distinct_files(&src_path, target.path())
                 .map_err(|error| BackendError::Internal(Box::new(error)))?;
@@ -501,11 +527,22 @@ impl BackendAdapter for LocalFsAdapter {
                     Err(error) => return Err(BackendError::Internal(Box::new(error))),
                 }
             }
-            target.install(&dst_path, &options.on_conflict)
+            install(target)
         })
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))??;
-        Ok(self.next_ticket(OperationKind::Copy))
+        let destination = id
+            .map(|id| {
+                let mut object = self.make_object_ref(&installed, dst.parent_stable_id.clone())?;
+                object.key.stable_id = id;
+                Ok::<_, BackendError>(object)
+            })
+            .transpose()?;
+        Ok(iris_core_domain::types::operation::CopyOutcome {
+            ticket: self.next_ticket(OperationKind::Copy),
+            destination,
+            undo_guard: None,
+        })
     }
 
     async fn move_object(

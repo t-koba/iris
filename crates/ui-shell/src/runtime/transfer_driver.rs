@@ -801,12 +801,16 @@ impl AppRuntime {
                         )
                         .await
                         .map_err(|error| relay_transfer_error(error, context.guidance))?;
-                    let exact_destination_path = copied.destination.as_ref().map(|destination| {
-                        PathBuf::from(self.absolute_display_path(
-                            &destination.key.backend_id,
-                            &destination.display_path,
-                        ))
-                    });
+                    let exact_destination_path = copied
+                        .destination
+                        .as_ref()
+                        .filter(|_| dst_resolved.kind != VolumeKind::Local)
+                        .map(|destination| {
+                            PathBuf::from(self.absolute_display_path(
+                                &destination.key.backend_id,
+                                &destination.display_path,
+                            ))
+                        });
                     let (installed_path, installed_ref) = match (
                         exact_destination_path.as_deref(),
                         copied.destination.as_ref(),
