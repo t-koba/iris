@@ -17,7 +17,7 @@ fn mapping(root: &Path) -> crate::remote_transport::RemoteTransportMapping {
 }
 
 #[test]
-fn remote_transport_mapping_classifies_by_destination_path() {
+fn mapped_native_copy_keeps_unix_trash_eligibility() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mount = temp.path().join("mount");
     let source = mount.join("album/source.txt");
@@ -37,6 +37,8 @@ fn remote_transport_mapping_classifies_by_destination_path() {
     assert!(runtime.has_mapped_parent(&source));
     assert!(runtime.has_mapped_parent(&destination));
     assert!(!runtime.has_mapped_parent(&local_destination));
+    assert!(runtime.can_undo_local_copy(&local_destination));
+    assert_eq!(runtime.can_undo_local_copy(&destination), cfg!(unix));
 }
 
 #[tokio::test]

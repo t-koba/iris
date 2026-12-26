@@ -634,6 +634,23 @@ impl AppRuntime {
         self.remember_negative_path(&resolved.backend_id, path, NegativeCacheKind::MissingPath);
     }
 
+    pub(crate) fn can_undo_local_copy(&self, path: &Path) -> bool {
+        self.local_copy_trash_backend(path).is_some()
+    }
+
+    // SSH changes the byte stream, not the Unix mount's Trash semantics.
+    // A Windows mapped drive, however, can reconnect with different IDs.
+    fn local_copy_trash_backend(&self, path: &Path) -> Option<ResolvedBackend> {
+        if self.is_virtual_display_path(path.to_str()?)
+            || (cfg!(windows) && self.has_mapped_parent(path))
+        {
+            return None;
+        }
+        let resolved = self.resolve_backend(path);
+        (resolved.kind == VolumeKind::Local && resolved.adapter.capabilities().can_trash)
+            .then_some(resolved)
+    }
+
     pub(crate) async fn delete_copy_revision(
         &self,
         display_path: &Path,
@@ -641,15 +658,10 @@ impl AppRuntime {
         guidance: &BackendErrorGuidance,
     ) -> Result<(), String> {
         let display_path_text = display_path.to_string_lossy();
-        let resolved = self.resolve_backend(display_path);
         let InstallReceipt::Remote(guard) = receipt else {
-            if resolved.kind != VolumeKind::Local
-                || !resolved.adapter.capabilities().can_trash
-                || self.is_virtual_display_path(&display_path_text)
-                || display_path.to_str().is_none()
-            {
-                return Err("the copy no longer resolves to local Trash".into());
-            }
+            let resolved = self
+                .local_copy_trash_backend(display_path)
+                .ok_or("the copy no longer resolves to local Trash")?;
             let path = display_path.to_owned();
             let receipt = receipt.clone();
             tokio::task::spawn_blocking(move || {
@@ -678,6 +690,7 @@ impl AppRuntime {
             self.record_local_deletion(&resolved, &display_path_text);
             return Ok(());
         };
+        let resolved = self.resolve_backend(display_path);
         if resolved.kind == VolumeKind::Local || resolved.backend_id != guard.object.backend_id {
             return Err(
                 "the copied revision no longer resolves to its original remote backend".into(),

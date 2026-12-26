@@ -519,9 +519,13 @@ fn handle_drive_transfer_receipts_completed(
     handle(state, *completion)
 }
 
-fn missing_remote_guard(path: &Path, receipt: &Option<crate::undo::InstallReceipt>) -> bool {
-    !matches!(receipt, Some(crate::undo::InstallReceipt::Remote(_)))
-        && (is_remote_undo_path(path) || app_runtime().has_mapped_parent(path))
+fn unusable_copy_receipt(path: &Path, receipt: &Option<crate::undo::InstallReceipt>) -> bool {
+    use crate::undo::InstallReceipt;
+    match receipt {
+        Some(InstallReceipt::Remote(_)) => false,
+        Some(InstallReceipt::Local { .. }) => !app_runtime().can_undo_local_copy(path),
+        None => is_remote_undo_path(path) || app_runtime().has_mapped_parent(path),
+    }
 }
 
 // An install can win the race with Cancel even if the UI sees Cancel first.
@@ -535,7 +539,7 @@ fn record_late_install(result: crate::messages::PendingItemResult) -> Task<Messa
         || result.drive_overwrite_undo_recorded
         || (result.install_receipt.is_none() && result.exact_move.is_none())
         || (kind == UndoOpKind::Copy
-            && missing_remote_guard(Path::new(&installed), &result.install_receipt))
+            && unusable_copy_receipt(Path::new(&installed), &result.install_receipt))
     {
         return Task::none();
     }
@@ -601,14 +605,6 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
                 job.sample_speed();
             }
             let drive_overwrite_undo_recorded = item_result.drive_overwrite_undo_recorded;
-            let remote_copy_without_guard = item_result.applied
-                && !pending.is_move
-                && pending.items.get(index).is_some_and(|item| {
-                    missing_remote_guard(
-                        Path::new(&item.destination_path),
-                        &item_result.install_receipt,
-                    )
-                });
             if drive_overwrite_undo_recorded {
                 pending.drive_overwrite_receipts.insert(index);
             } else {
@@ -619,8 +615,14 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
             if !item_result.applied {
                 pending.mark_skipped(index);
             } else if let Some(item) = pending.items.get_mut(index) {
-                item.installed_path = item_result.installed_path.clone();
-                item.undoable = item_result.undoable && !remote_copy_without_guard;
+                item.installed_path = item_result.installed_path;
+                let path = item
+                    .installed_path
+                    .as_deref()
+                    .unwrap_or(&item.destination_path);
+                item.undoable = item_result.undoable
+                    && (pending.is_move
+                        || !unusable_copy_receipt(Path::new(path), &item_result.install_receipt));
                 if let Some(receipt) = item_result.exact_move {
                     pending.exact_moves.insert(index, receipt);
                 }

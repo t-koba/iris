@@ -258,9 +258,11 @@ impl AppRuntime {
 
     pub(crate) fn has_mapped_parent(&self, destination: &Path) -> bool {
         let dest_dir = destination.parent().unwrap_or(destination);
-        self.lookup_transport_mappings(dest_dir, destination)
-            .0
-            .is_some()
+        let mappings = self
+            .remote_transport_mappings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::remote_transport::MappingTable::lookup_for_local_path(&mappings, dest_dir).is_some()
     }
 
     fn lookup_transport_mappings(
