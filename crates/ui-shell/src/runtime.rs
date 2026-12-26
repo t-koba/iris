@@ -93,9 +93,7 @@ use iris_path_service::{
     short_config_hash, url_encode_component,
 };
 use iris_platform_integration::default_app;
-use iris_platform_integration::mount::{
-    list_mounted_volumes, MountedVolume, NetworkMountProtocol, VolumeKind,
-};
+use iris_platform_integration::mount::{MountedVolume, NetworkMountProtocol, VolumeKind};
 use iris_platform_integration::path::numbered_sibling_path;
 use iris_thumb_preview::encoded::probe_encoded_image_bytes;
 use iris_thumb_preview::metadata::ImageMetadata;

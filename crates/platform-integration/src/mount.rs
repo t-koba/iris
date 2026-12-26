@@ -286,6 +286,7 @@ fn known_gvfs_network_path_under(path: &Path, gvfs_root: &Path) -> Option<bool> 
     }))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sort_mounted_volumes(volumes: &mut [MountedVolume]) {
     volumes.sort_by(|left, right| left.mount_path.cmp(&right.mount_path));
 }
@@ -1008,60 +1009,36 @@ pub(crate) fn unescape_proc_mount_path(value: &str) -> String {
 
 #[cfg(target_os = "windows")]
 fn list_mounted_volumes_windows() -> Result<Vec<MountedVolume>, PlatformError> {
-    // `wmic` is no longer installed by default on current Windows 11; PowerShell's CIM query
-    // returns the same columns.
-    let output = command_output(
-        Command::new("cmd").args(["/C", "wmic logicaldisk get Name,DriveType"]),
-        "wmic logicaldisk",
-        LOCAL_COMMAND_TIMEOUT,
-    )
-    .ok()
-    .filter(|output| output.status.success())
-    .map(Ok)
-    .unwrap_or_else(|| {
-        command_output(
-            Command::new("powershell").args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Get-CimInstance Win32_LogicalDisk | ForEach-Object { \"$($_.DriveType) $($_.DeviceID)\" }",
-            ]),
-            "Get-CimInstance Win32_LogicalDisk",
-            LOCAL_COMMAND_TIMEOUT,
-        )
-    })?;
-    if !output.status.success() {
-        return Err(command_failure(&output, "logical drive query"));
-    }
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 
-    let mut volumes = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(parse_windows_logical_disk_line)
-        .collect::<Vec<_>>();
-    sort_mounted_volumes(&mut volumes);
+    // SAFETY: GetLogicalDrives takes no arguments. Bits 0 through 25 name A: through Z:.
+    let drives = unsafe { GetLogicalDrives() };
+    if drives == 0 {
+        return Err(PlatformError::Mount {
+            message: format!("GetLogicalDrives: {}", std::io::Error::last_os_error()),
+        });
+    }
+    let mut volumes = Vec::new();
+    for letter in b'A'..=b'Z' {
+        if drives & (1 << (letter - b'A')) == 0 {
+            continue;
+        }
+        let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+        // SAFETY: root is a live, nul-terminated UTF-16 drive root with trailing slash.
+        let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+        let name = format!("{}:", char::from(letter));
+        volumes.push(MountedVolume {
+            mount_path: PathBuf::from(format!("{name}\\")),
+            name,
+            ejectable: matches!(drive_type, 2 | 4), // DRIVE_REMOVABLE or DRIVE_REMOTE
+            kind: if drive_type == 4 {
+                VolumeKind::OtherNetwork
+            } else {
+                VolumeKind::Local
+            },
+        });
+    }
     Ok(volumes)
-}
-
-/// `"<DriveType> <Name>"`, e.g. `"3 C:"`; header and blank lines yield `None`.
-#[cfg(any(target_os = "windows", test))]
-fn parse_windows_logical_disk_line(line: &str) -> Option<MountedVolume> {
-    let mut columns = line.split_whitespace();
-    let drive_type = columns.next()?.parse::<u32>().ok()?;
-    let name = columns.next()?;
-    if columns.next().is_some() {
-        return None;
-    }
-    Some(MountedVolume {
-        name: name.to_string(),
-        mount_path: PathBuf::from(format!("{name}\\")),
-        // 2: removable, 4: network drive.
-        ejectable: matches!(drive_type, 2 | 4),
-        kind: if drive_type == 4 {
-            VolumeKind::OtherNetwork
-        } else {
-            VolumeKind::Local
-        },
-    })
 }
 
 #[cfg(target_os = "windows")]
@@ -1266,19 +1243,6 @@ mod tests {
             Some((PathBuf::from("/Volumes/USB"), VolumeKind::Local))
         );
         assert_eq!(parse_macos_mount_line("garbage"), None);
-    }
-
-    #[test]
-    fn windows_logical_disk_lines_parse_wmic_and_powershell_output() {
-        let network = parse_windows_logical_disk_line("4  Z:").expect("network drive");
-        assert_eq!(network.kind, VolumeKind::OtherNetwork);
-        assert!(network.ejectable);
-        assert_eq!(network.name, "Z:");
-        let fixed = parse_windows_logical_disk_line("3 C:").expect("fixed drive");
-        assert_eq!(fixed.kind, VolumeKind::Local);
-        assert!(!fixed.ejectable);
-        assert!(parse_windows_logical_disk_line("DriveType  Name").is_none());
-        assert!(parse_windows_logical_disk_line("").is_none());
     }
 
     #[cfg(unix)]

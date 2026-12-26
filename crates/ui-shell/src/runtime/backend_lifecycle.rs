@@ -32,8 +32,12 @@ impl AppRuntime {
         #[cfg(not(test))]
         let runtime = Self::initialize_at(runtime_data_dir().as_deref());
 
-        #[cfg(not(test))]
-        runtime.refresh_mounted_backends();
+        // Only Unix mount tables identify NFS routes before the first navigation.
+        // Windows drive letters are listed by the background sidebar subscription.
+        #[cfg(all(not(test), unix))]
+        if let Ok(volumes) = iris_platform_integration::mount::list_mounted_volumes() {
+            runtime.sync_mounted_backends(&volumes);
+        }
         runtime
     }
 
@@ -229,14 +233,6 @@ impl AppRuntime {
             dirs.push((StorageCategory::Quarantine, config_dir));
         }
         dirs
-    }
-
-    pub fn refresh_mounted_backends(&self) {
-        let Ok(volumes) = list_mounted_volumes() else {
-            return;
-        };
-
-        self.sync_mounted_backends(&volumes);
     }
 
     pub fn sync_mounted_backends(&self, volumes: &[MountedVolume]) {

@@ -492,6 +492,10 @@ async fn retained_proposal_success_restores_after_restart() {
     let (dest_root, held) = if let Some(root) = std::env::var_os("IRIS_TEST_SHARE_DRIVE") {
         drop(held);
         let root = std::path::PathBuf::from(root);
+        let drives = iris_platform_integration::mount::list_mounted_volumes().unwrap();
+        assert!(drives.iter().any(|drive| drive.mount_path == root
+            && drive.kind == iris_platform_integration::mount::VolumeKind::OtherNetwork
+            && drive.ejectable));
         let dir = tempfile::tempdir_in(&root).unwrap();
         fs::create_dir(dir.path().join("parent")).await.unwrap();
         let relative = dir
