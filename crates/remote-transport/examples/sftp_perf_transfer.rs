@@ -166,9 +166,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("incomplete download".into());
             }
             if let Some(hash) = observed {
-                let start = Instant::now();
                 #[cfg(target_os = "linux")]
-                iris_platform_integration::copy::start_writeback(output.get_ref())?;
+                {
+                    let start = Instant::now();
+                    iris_platform_integration::copy::start_writeback(output.get_ref())?;
+                    phases.writeback += start.elapsed();
+                }
+                let start = Instant::now();
                 check_download(hash, &destination)?;
                 phases.verify += start.elapsed();
                 phases.sync(output.get_ref()).await?;
@@ -192,6 +196,7 @@ struct Phases {
     bind: Duration,
     payload: Duration,
     readback: Duration,
+    writeback: Duration,
     verify: Duration,
     sync: Duration,
 }
@@ -284,9 +289,15 @@ fn remote(mount: &Path, path: &Path) -> Result<String, &'static str> {
 fn report(direction: &str, bytes: u64, started: Instant, phases: Phases) {
     let elapsed = started.elapsed();
     println!(
-        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} bind_ms={} upload_payload_ms={} readback_close_ms={} verify_ms={} sync_ms={}",
+        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} bind_ms={} upload_payload_ms={} readback_close_ms={} writeback_ms={} verify_ms={} sync_ms={}",
         elapsed.as_millis(),
-        bytes as f64 / 1048576.0 / elapsed.as_secs_f64(), phases.login.as_millis(),
-        phases.bind.as_millis(), phases.payload.as_millis(), phases.readback.as_millis(), phases.verify.as_millis(), phases.sync.as_millis()
+        bytes as f64 / 1048576.0 / elapsed.as_secs_f64(),
+        phases.login.as_millis(),
+        phases.bind.as_millis(),
+        phases.payload.as_millis(),
+        phases.readback.as_millis(),
+        phases.writeback.as_millis(),
+        phases.verify.as_millis(),
+        phases.sync.as_millis()
     );
 }

@@ -2,7 +2,8 @@ use crate::file_times::preserve_modified_time_of;
 use std::{io, path::Path};
 
 /// Ask Linux to start writing dirty pages while we read back the stage.
-/// This neither waits for completion nor replaces the final sync_all.
+/// Submitting writes can block. Success does not imply durable storage;
+/// the caller still needs the final sync_all.
 #[cfg(target_os = "linux")]
 pub fn start_writeback(file: &impl std::os::fd::AsFd) -> io::Result<()> {
     use std::os::fd::AsRawFd;
