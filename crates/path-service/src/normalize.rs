@@ -39,16 +39,6 @@ pub fn normalize_local_path(path: &Path) -> String {
     }
 }
 
-pub fn expand_home_path(path: &str) -> Option<String> {
-    if path == "~" {
-        return dirs_next::home_dir().map(|home| home.to_string_lossy().to_string());
-    }
-
-    path.strip_prefix("~/").and_then(|rest| {
-        dirs_next::home_dir().map(|home| home.join(rest).to_string_lossy().to_string())
-    })
-}
-
 /// Why a name typed by the user cannot name a file or folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileNameProblem {

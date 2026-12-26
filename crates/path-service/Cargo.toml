@@ -6,7 +6,6 @@ description = "Path normalization, display paths and URL parsing."
 publish = false
 
 [dependencies]
-dirs-next = "2"
 sha2 = { workspace = true }
 
 [dev-dependencies]

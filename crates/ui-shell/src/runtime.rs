@@ -2,6 +2,8 @@ mod backend_lifecycle;
 mod cloud_files;
 use cloud_files::redirecting_directory;
 mod directory;
+
+pub(crate) use directory::{home_or_root, navigation_path};
 mod dnd;
 mod drive_local_move;
 pub(crate) mod drive_overwrite;
@@ -88,9 +90,9 @@ use iris_jobstore::repository::UploadCleanup;
 use iris_jobstore::repository::{PersistedJob, PersistedTask};
 use iris_jobstore::writer_task::JobStore;
 use iris_path_service::{
-    expand_home_path, is_boot_volume_path, join_display_path, normalize_local_path,
-    normalize_relative_display_path, parse_pcloud_callback, same_filesystem, sanitize_file_name,
-    short_config_hash, url_encode_component,
+    is_boot_volume_path, join_display_path, normalize_local_path, normalize_relative_display_path,
+    parse_pcloud_callback, same_filesystem, sanitize_file_name, short_config_hash,
+    url_encode_component,
 };
 use iris_platform_integration::default_app;
 use iris_platform_integration::mount::{MountedVolume, NetworkMountProtocol, VolumeKind};

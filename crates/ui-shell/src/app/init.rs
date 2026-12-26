@@ -1,6 +1,6 @@
 use crate::i18n::tr;
 use crate::messages::{DirectoryMessage, Message};
-use crate::runtime::app_runtime;
+use crate::runtime::{app_runtime, home_or_root, navigation_path};
 use crate::state::{AppState, SidebarGroup, SidebarGroupKind, SidebarItem};
 use crate::update::helpers::navigate_to_target;
 use iced::Task;
@@ -8,18 +8,30 @@ use std::path::PathBuf;
 
 pub fn init() -> (AppState, Task<Message>) {
     let _ = app_runtime();
-    let launch_path = launch_directory_from_args();
-    let path_str = launch_path.clone().unwrap_or_else(|| {
-        dirs_next::home_dir()
-            .unwrap_or_else(|| PathBuf::from("/"))
-            .to_string_lossy()
-            .to_string()
-    });
-
     let mut state = AppState::default();
     // Job ids depend on the incomplete transfers in this window’s journal slots.
     state.restoring_jobs = true;
-    state.launched_with_path = launch_path.is_some();
+    let launch = std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .find(|path| path.is_dir());
+    state.launched_with_path = launch.is_some();
+    let path_str = match launch {
+        None => home_or_root(),
+        Some(path) => path
+            .canonicalize()
+            .ok()
+            .and_then(navigation_path)
+            .unwrap_or_else(|| {
+                state.add_notification(
+                    crate::state::NotificationSeverity::Error,
+                    tr("launch-folder-failed"),
+                    tr("launch-folder-fallback"),
+                    vec![crate::state::NotificationAction::Dismiss],
+                );
+                home_or_root()
+            }),
+    };
     state.sidebar_visible = true;
     state.sidebar_groups = init_sidebar_groups();
 
@@ -46,76 +58,59 @@ pub fn init() -> (AppState, Task<Message>) {
     )
 }
 
-/// The folder given on the command line; "Open in New Window" starts Iris this way.
-fn launch_directory_from_args() -> Option<String> {
-    std::env::args_os()
-        .skip(1)
-        .map(PathBuf::from)
-        .find(|path| path.is_dir())
-        .and_then(|path| path.canonicalize().ok())
-        .map(|path| path.to_string_lossy().into_owned())
-}
-
 fn init_sidebar_groups() -> Vec<SidebarGroup> {
     let mut groups = Vec::new();
     let iris_theme = crate::views::theme::iris_dark();
     let palette = iris_theme.extended_palette();
-    let mut places = Vec::new();
-
-    if let Some(home) = dirs_next::home_dir() {
-        places.push(SidebarItem {
-            name: tr("sidebar-place-home"),
-            path: home.to_string_lossy().to_string(),
-            badge: "~".to_string(),
-            badge_color: color_to_array(palette.primary.base.color),
+    let places = [
+        (
+            dirs_next::home_dir(),
+            "sidebar-place-home",
+            "~",
+            palette.primary.base.color,
+        ),
+        (
+            dirs_next::desktop_dir(),
+            "sidebar-place-desktop",
+            "Dt",
+            palette.secondary.base.color,
+        ),
+        (
+            dirs_next::document_dir(),
+            "sidebar-place-documents",
+            "Dc",
+            palette.primary.weak.color,
+        ),
+        (
+            dirs_next::download_dir(),
+            "sidebar-place-downloads",
+            "Dl",
+            iced::Color::from_rgb(0.3, 0.7, 0.4),
+        ),
+        (
+            dirs_next::picture_dir(),
+            "sidebar-place-pictures",
+            "Px",
+            palette.secondary.weak.color,
+        ),
+        (
+            dirs_next::video_dir(),
+            "sidebar-place-movies",
+            "Vd",
+            palette.danger.weak.color,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(dir, label, badge, color)| {
+        Some(SidebarItem {
+            path: navigation_path(dir?)?,
+            name: tr(label),
+            badge: badge.into(),
+            badge_color: color_to_array(color),
             ejectable: false,
-        });
-    }
-    if let Some(path) = dirs_next::desktop_dir() {
-        places.push(SidebarItem {
-            name: tr("sidebar-place-desktop"),
-            path: path.to_string_lossy().to_string(),
-            badge: "Dt".to_string(),
-            badge_color: color_to_array(palette.secondary.base.color),
-            ejectable: false,
-        });
-    }
-    if let Some(path) = dirs_next::document_dir() {
-        places.push(SidebarItem {
-            name: tr("sidebar-place-documents"),
-            path: path.to_string_lossy().to_string(),
-            badge: "Dc".to_string(),
-            badge_color: color_to_array(palette.primary.weak.color),
-            ejectable: false,
-        });
-    }
-    if let Some(path) = dirs_next::download_dir() {
-        places.push(SidebarItem {
-            name: tr("sidebar-place-downloads"),
-            path: path.to_string_lossy().to_string(),
-            badge: "Dl".to_string(),
-            badge_color: [0.3, 0.7, 0.4, 1.0],
-            ejectable: false,
-        });
-    }
-    if let Some(path) = dirs_next::picture_dir() {
-        places.push(SidebarItem {
-            name: tr("sidebar-place-pictures"),
-            path: path.to_string_lossy().to_string(),
-            badge: "Px".to_string(),
-            badge_color: color_to_array(palette.secondary.weak.color),
-            ejectable: false,
-        });
-    }
-    if let Some(path) = dirs_next::video_dir() {
-        places.push(SidebarItem {
-            name: tr("sidebar-place-movies"),
-            path: path.to_string_lossy().to_string(),
-            badge: "Vd".to_string(),
-            badge_color: color_to_array(palette.danger.weak.color),
-            ejectable: false,
-        });
-    }
+        })
+    })
+    .collect();
 
     groups.push(SidebarGroup {
         items: places,

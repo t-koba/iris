@@ -313,10 +313,7 @@ pub fn handle(state: &mut AppState, message: ConnectionMessage) -> Task<Message>
 /// Moves every tab that shows the disconnected root to the home folder; active tabs reload now,
 /// the others when they are next shown.
 fn leave_disconnected_roots(state: &mut AppState, paths: &[&Path]) -> Task<Message> {
-    let fallback = dirs_next::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("/"))
-        .to_string_lossy()
-        .into_owned();
+    let fallback = crate::runtime::home_or_root();
     let mut active_panes = Vec::new();
     for (pane_idx, is_active, tab) in state.all_tabs_mut() {
         if !paths
@@ -802,7 +799,7 @@ pub fn sync_mounted_volume_group(state: &mut AppState, volumes: Vec<MountedVolum
         .filter_map(|volume| {
             Some(SidebarItem {
                 name: volume.name,
-                path: volume.mount_path.into_os_string().into_string().ok()?,
+                path: crate::runtime::navigation_path(volume.mount_path)?,
                 badge: "V".to_string(),
                 badge_color: [0.5, 0.5, 0.5, 1.0],
                 ejectable: volume.ejectable,

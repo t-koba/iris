@@ -3039,7 +3039,6 @@ dependencies = [
 name = "iris-path-service"
 version = "0.4.0"
 dependencies = [
- "dirs-next",
  "sha2",
 ]
 

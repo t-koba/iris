@@ -9,6 +9,17 @@ mod reconcile;
 
 const STAT_OBJECT_CONCURRENCY: usize = 16;
 
+/// Navigation targets are strings. A lossy name can select another directory.
+pub(crate) fn navigation_path(path: PathBuf) -> Option<String> {
+    path.into_os_string().into_string().ok()
+}
+
+pub(crate) fn home_or_root() -> String {
+    dirs_next::home_dir()
+        .and_then(navigation_path)
+        .unwrap_or_else(|| "/".into())
+}
+
 fn drive_child_path_prefix(path: &str) -> String {
     format!("{}/", path.trim_end_matches('/'))
 }
@@ -285,8 +296,18 @@ impl AppRuntime {
             ));
         }
 
-        if let Some(expanded_home) = expand_home_path(trimmed) {
-            return Some(normalize_local_path(Path::new(&expanded_home)));
+        if trimmed == "~" || trimmed.starts_with("~/") {
+            let home = navigation_path(dirs_next::home_dir()?)?;
+            let rest = trimmed[1..].trim_start_matches('/');
+            if Path::new(rest).has_root()
+                || matches!(
+                    Path::new(rest).components().next(),
+                    Some(std::path::Component::Prefix(_))
+                )
+            {
+                return None;
+            }
+            return Some(normalize_local_path(&PathBuf::from(home).join(rest)));
         }
 
         if Path::new(trimmed).is_absolute() {

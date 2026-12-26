@@ -498,13 +498,6 @@ fn s3_endpoint_edits_require_fresh_confirmation() {
     );
 }
 
-fn home() -> String {
-    dirs_next::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("/"))
-        .to_string_lossy()
-        .into_owned()
-}
-
 #[test]
 fn ejecting_a_volume_moves_every_tab_inside_it_home() {
     let mut state = AppState::default();
@@ -528,14 +521,14 @@ fn ejecting_a_volume_moves_every_tab_inside_it_home() {
     let pane0 = state.pane_tabs(0).tabs();
     assert_eq!(
         pane0[0].current_path,
-        home(),
+        crate::runtime::home_or_root(),
         "inactive tab leaves the volume"
     );
     assert_eq!(pane0[1].current_path, "/Users/me");
     let pane1 = state.pane_tabs(1).tabs();
     assert_eq!(
         pane1[0].current_path,
-        home(),
+        crate::runtime::home_or_root(),
         "active tab of pane 1 leaves too"
     );
     assert_eq!(pane1[1].current_path, "/Volumes/Card2");
