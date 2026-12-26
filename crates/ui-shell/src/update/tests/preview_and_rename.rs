@@ -1,19 +1,27 @@
 use super::*;
 
 #[test]
-fn thumbnail_completion_clears_inflight_backend_metadata() {
+fn canceled_thumbnail_completion_cannot_clear_a_replacement() {
     let mut state = AppState::default();
     let entry = local_entry("/tmp/photo.jpg", false);
     let key = ThumbnailCacheKey::from_entry(&entry);
-    state.thumbnail_inflight.insert(key.clone());
+    let old = crate::state::ThumbnailJob::new("local".into());
+    let token = old.token.clone();
+    state.thumbnail_inflight.insert(key.clone(), old);
+    crate::update::thumbnail::stop_thumbnail_work(&mut state);
+    assert!(token.is_cancelled());
     state
-        .thumbnail_inflight_backends
-        .insert(key.clone(), "local".to_string());
-
-    let _ = update(&mut state, Message::ThumbnailFailed(key.clone()));
-
-    assert!(!state.thumbnail_inflight.contains(&key));
-    assert!(!state.thumbnail_inflight_backends.contains_key(&key));
+        .thumbnail_inflight
+        .insert(key.clone(), crate::state::ThumbnailJob::new("local".into()));
+    let _ = update(
+        &mut state,
+        Message::ThumbnailFinished(
+            key.clone(),
+            token,
+            crate::messages::ThumbnailTaskOutcome::Failed,
+        ),
+    );
+    assert!(state.thumbnail_inflight.contains_key(&key));
 }
 
 #[test]

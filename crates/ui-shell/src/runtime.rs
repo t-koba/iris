@@ -118,7 +118,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration as StdDuration, SystemTime};
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
-use tokio::task::AbortHandle;
 use tokio::time::{sleep, Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -348,11 +347,6 @@ struct TransferJob {
     task_bytes: HashMap<TaskId, u64>,
 }
 
-struct TrackedThumbnailTask {
-    abort_handle: AbortHandle,
-    cancel_token: CancellationToken,
-}
-
 pub struct AppRuntime {
     event_bus: Arc<EventBus>,
     registry: Mutex<BackendRegistry>,
@@ -375,7 +369,6 @@ pub struct AppRuntime {
     session_cache: Option<SessionCache>,
     cache_encryption_policy: Mutex<CacheEncryptionPolicy>,
     direct_thumbnail: Mutex<DirectThumbnailLimits>,
-    thumbnail_tasks: Mutex<HashMap<String, TrackedThumbnailTask>>,
     thumbnail_cache_writes: AtomicU64,
     #[cfg(target_os = "linux")]
     shared_thumbnail_base: Option<PathBuf>,

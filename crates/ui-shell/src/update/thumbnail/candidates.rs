@@ -98,7 +98,7 @@ pub(super) fn collect_missing_candidates(
     >::new();
     for (pane_idx, index, distance, key) in prefetch_candidates(state) {
         if state.thumbnail_cache.contains_key(&key)
-            || state.thumbnail_inflight.contains(&key)
+            || state.thumbnail_inflight.contains_key(&key)
             || state.thumbnail_unsupported.contains(&key)
         {
             continue;

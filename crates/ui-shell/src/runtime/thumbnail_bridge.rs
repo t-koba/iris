@@ -205,48 +205,6 @@ impl AppRuntime {
             .unwrap_or_else(|e| e.into_inner()) = limits;
     }
 
-    pub fn track_thumbnail_task(
-        &self,
-        path: &str,
-        abort_handle: AbortHandle,
-        cancel_token: CancellationToken,
-    ) {
-        self.thumbnail_tasks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                path.to_string(),
-                TrackedThumbnailTask {
-                    abort_handle,
-                    cancel_token,
-                },
-            );
-    }
-
-    pub fn finish_thumbnail_task(&self, path: &str) {
-        self.thumbnail_tasks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(path);
-    }
-
-    pub fn cancel_thumbnails<I>(&self, paths: I)
-    where
-        I: IntoIterator,
-        I::Item: AsRef<str>,
-    {
-        let mut handles = self
-            .thumbnail_tasks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for path in paths {
-            if let Some(task) = handles.remove(path.as_ref()) {
-                task.cancel_token.cancel();
-                task.abort_handle.abort();
-            }
-        }
-    }
-
     #[tracing::instrument(
         skip(self, hint, cancel_token),
         fields(path = %object.display_path, max_dimension = hint.max_dimension)

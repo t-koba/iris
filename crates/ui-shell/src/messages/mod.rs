@@ -31,6 +31,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
+pub enum ThumbnailTaskOutcome {
+    Ready(ThumbnailData),
+    Unsupported,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
 pub struct ThumbnailData {
     pub handle: iced_image::Handle,
     pub memory_len: usize,
@@ -487,9 +494,11 @@ pub enum Message {
     DismissNotification(u64),
     NotificationChoice(u64, crate::state::NotificationAction),
 
-    ThumbnailReady(ThumbnailCacheKey, ThumbnailData),
-    ThumbnailFailed(ThumbnailCacheKey),
-    ThumbnailUnsupported(ThumbnailCacheKey),
+    ThumbnailFinished(
+        ThumbnailCacheKey,
+        std::sync::Arc<tokio_util::sync::CancellationToken>,
+        ThumbnailTaskOutcome,
+    ),
 
     DragStart {
         pane: usize,

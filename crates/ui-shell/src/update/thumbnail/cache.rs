@@ -40,21 +40,11 @@ pub fn trim_thumbnail_cache_to_memory_budget(state: &mut AppState) {
 }
 
 pub fn clear_thumbnail_cache(state: &mut AppState) {
-    if !state.thumbnail_inflight.is_empty() {
-        app_runtime()
-            .cancel_thumbnails(state.thumbnail_inflight.iter().map(ThumbnailCacheKey::path));
-    }
+    stop_thumbnail_work(state);
     state.thumbnail_cache.clear();
     state.thumbnail_cache_lru.clear();
     state.thumbnail_cache_bytes = 0;
-    state.thumbnail_generation_queue.clear();
-    state.thumbnail_generation_queued.clear();
-    state.thumbnail_generation_requests.clear();
-    state.thumbnail_inflight.clear();
-    state.thumbnail_inflight_backends.clear();
-    state.thumbnail_canceled.clear();
     state.thumbnail_unsupported.clear();
-    state.thumbnail_schedulers.clear();
 }
 
 pub fn invalidate_changed_thumbnail_entries(
@@ -91,25 +81,18 @@ pub fn invalidate_changed_thumbnail_entries(
         return;
     }
 
-    app_runtime().cancel_thumbnails(stale_keys.iter().map(ThumbnailCacheKey::path));
     for key in &stale_keys {
         remove_thumbnail_cache_entry(state, key);
     }
     state
         .thumbnail_inflight
-        .retain(|key| !stale_keys.contains(key));
+        .retain(|key, _| !stale_keys.contains(key));
     state
         .thumbnail_generation_queued
         .retain(|key| !stale_keys.contains(key));
     state
         .thumbnail_generation_requests
         .retain(|key, _| !stale_keys.contains(key));
-    state
-        .thumbnail_inflight_backends
-        .retain(|key, _| !stale_keys.contains(key));
-    state
-        .thumbnail_canceled
-        .retain(|key| !stale_keys.contains(key));
     state
         .thumbnail_unsupported
         .retain(|key| !stale_keys.contains(key));
@@ -122,18 +105,10 @@ pub fn invalidate_changed_thumbnail_entries(
 }
 
 pub fn stop_thumbnail_work(state: &mut AppState) {
-    if !state.thumbnail_inflight.is_empty() {
-        app_runtime()
-            .cancel_thumbnails(state.thumbnail_inflight.iter().map(ThumbnailCacheKey::path));
-        state
-            .thumbnail_canceled
-            .extend(state.thumbnail_inflight.iter().cloned());
-    }
     state.thumbnail_generation_queue.clear();
     state.thumbnail_generation_queued.clear();
     state.thumbnail_generation_requests.clear();
     state.thumbnail_inflight.clear();
-    state.thumbnail_inflight_backends.clear();
     state.thumbnail_schedulers.clear();
 }
 
@@ -208,85 +183,33 @@ fn current_thumbnail_keys(state: &AppState) -> std::collections::HashSet<Thumbna
         .collect()
 }
 
-fn stale_thumbnail_keys<'a, I>(
-    keys: I,
-    current: &std::collections::HashSet<ThumbnailCacheKey>,
-) -> Vec<ThumbnailCacheKey>
-where
-    I: IntoIterator<Item = &'a ThumbnailCacheKey>,
-{
-    keys.into_iter()
-        .filter(|key| !current.contains(*key))
-        .cloned()
-        .collect()
-}
-
 /// Prunes the cache to the entries shown in any pane.
 pub fn prune_thumbnail_cache(state: &mut AppState) {
     let current = current_thumbnail_keys(state);
-    let canceled = stale_thumbnail_keys(state.thumbnail_inflight.iter(), &current);
-    if !canceled.is_empty() {
-        app_runtime().cancel_thumbnails(canceled.iter().map(ThumbnailCacheKey::path));
-        for key in &canceled {
-            state.thumbnail_inflight.remove(key);
-            state.thumbnail_inflight_backends.remove(key);
-            state.thumbnail_canceled.insert(key.clone());
-        }
-    }
-
-    let stale_inflight_backends =
-        stale_thumbnail_keys(state.thumbnail_inflight_backends.keys(), &current)
-            .into_iter()
-            .collect::<std::collections::HashSet<_>>();
     state
-        .thumbnail_inflight_backends
-        .retain(|key, _| !stale_inflight_backends.contains(key));
-
-    let stale_cache_keys = stale_thumbnail_keys(state.thumbnail_cache.keys(), &current);
+        .thumbnail_inflight
+        .retain(|key, _| current.contains(key));
+    let stale_cache_keys = state
+        .thumbnail_cache
+        .keys()
+        .filter(|key| !current.contains(*key))
+        .cloned()
+        .collect::<Vec<_>>();
     for key in stale_cache_keys {
         remove_thumbnail_cache_entry(state, &key);
     }
-    let stale_canceled = stale_thumbnail_keys(state.thumbnail_canceled.iter(), &current)
-        .into_iter()
-        .collect::<std::collections::HashSet<_>>();
-    state
-        .thumbnail_canceled
-        .retain(|key| !stale_canceled.contains(key));
-
-    let stale_unsupported = stale_thumbnail_keys(state.thumbnail_unsupported.iter(), &current)
-        .into_iter()
-        .collect::<std::collections::HashSet<_>>();
     state
         .thumbnail_unsupported
-        .retain(|key| !stale_unsupported.contains(key));
-
-    let stale_queued = stale_thumbnail_keys(state.thumbnail_generation_queued.iter(), &current)
-        .into_iter()
-        .collect::<std::collections::HashSet<_>>();
-    for key in &stale_queued {
-        state.thumbnail_generation_requests.remove(key);
-    }
+        .retain(|key| current.contains(key));
     state
         .thumbnail_generation_queued
-        .retain(|key| !stale_queued.contains(key));
+        .retain(|key| current.contains(key));
     state
         .thumbnail_generation_queue
-        .retain(|key| !stale_queued.contains(key));
-
-    let stale_generation_queue =
-        stale_thumbnail_keys(state.thumbnail_generation_queue.iter(), &current)
-            .into_iter()
-            .collect::<std::collections::HashSet<_>>();
-    state
-        .thumbnail_generation_queue
-        .retain(|key| !stale_generation_queue.contains(key));
-
-    let stale_requests = stale_thumbnail_keys(state.thumbnail_generation_requests.keys(), &current)
-        .into_iter()
-        .collect::<std::collections::HashSet<_>>();
+        .retain(|key| current.contains(key));
     state
         .thumbnail_generation_requests
-        .retain(|key, _| !stale_requests.contains(key));
+        .retain(|key, _| current.contains(key));
     state.thumbnail_schedulers.clear();
 }
 
@@ -438,11 +361,10 @@ mod tests {
 
         insert_thumbnail_cache(&mut state, current_key.clone(), thumbnail(1));
         insert_thumbnail_cache(&mut state, stale_key.clone(), thumbnail(1));
-        state.thumbnail_inflight.insert(stale_key.clone());
-        state
-            .thumbnail_inflight_backends
-            .insert(stale_key.clone(), "local".to_string());
-        state.thumbnail_canceled.insert(stale_key.clone());
+        state.thumbnail_inflight.insert(
+            stale_key.clone(),
+            crate::state::ThumbnailJob::new("local".into()),
+        );
         state.thumbnail_unsupported.insert(stale_key.clone());
         state
             .thumbnail_generation_queue
@@ -464,9 +386,7 @@ mod tests {
 
         assert!(state.thumbnail_cache.contains_key(&current_key));
         assert!(!state.thumbnail_cache.contains_key(&stale_key));
-        assert!(!state.thumbnail_inflight.contains(&stale_key));
-        assert!(!state.thumbnail_inflight_backends.contains_key(&stale_key));
-        assert!(!state.thumbnail_canceled.contains(&stale_key));
+        assert!(!state.thumbnail_inflight.contains_key(&stale_key));
         assert!(!state.thumbnail_unsupported.contains(&stale_key));
         assert!(!state.thumbnail_generation_queue.contains(&stale_key));
         assert!(!state.thumbnail_generation_queued.contains(&stale_key));
@@ -496,11 +416,9 @@ mod tests {
             let keys = [&old_key, &new_key, &distinct_key, &other_path_key];
             for key in keys {
                 insert_thumbnail_cache(&mut state, key.clone(), thumbnail(1));
-                state.thumbnail_inflight.insert(key.clone());
                 state
-                    .thumbnail_inflight_backends
-                    .insert(key.clone(), "s3".into());
-                state.thumbnail_canceled.insert(key.clone());
+                    .thumbnail_inflight
+                    .insert(key.clone(), crate::state::ThumbnailJob::new("s3".into()));
                 state.thumbnail_unsupported.insert(key.clone());
                 state.thumbnail_generation_queue.push_back(key.clone());
                 state.thumbnail_generation_queued.insert(key.clone());
@@ -524,12 +442,7 @@ mod tests {
             for key in keys {
                 let retained = key != &old_key || !should_invalidate;
                 assert_eq!(state.thumbnail_cache.contains_key(key), retained);
-                assert_eq!(state.thumbnail_inflight.contains(key), retained);
-                assert_eq!(
-                    state.thumbnail_inflight_backends.contains_key(key),
-                    retained
-                );
-                assert_eq!(state.thumbnail_canceled.contains(key), retained);
+                assert_eq!(state.thumbnail_inflight.contains_key(key), retained);
                 assert_eq!(state.thumbnail_unsupported.contains(key), retained);
                 assert_eq!(state.thumbnail_generation_queue.contains(key), retained);
                 assert_eq!(state.thumbnail_generation_queued.contains(key), retained);

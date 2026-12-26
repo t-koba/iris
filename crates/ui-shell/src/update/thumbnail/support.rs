@@ -3,11 +3,8 @@ use iced::widget::image as iced_image;
 use iris_core_domain::media::MediaFormat;
 use tokio_util::sync::CancellationToken;
 
-pub(super) enum ThumbnailTaskOutcome {
-    Ready(ThumbnailData),
-    Unsupported,
-    Failed,
-}
+use crate::messages::ThumbnailTaskOutcome;
+use futures_util::FutureExt;
 
 pub(super) fn backend_type_for_object(
     object_ref: &iris_core_domain::types::object::ObjectRef,
@@ -42,48 +39,30 @@ pub(super) fn is_network_backend_type(backend_type: &str) -> bool {
 pub(super) async fn generate_one_thumbnail(
     object_ref: iris_core_domain::types::object::ObjectRef,
     content_type: Option<String>,
+    token: std::sync::Arc<CancellationToken>,
 ) -> ThumbnailTaskOutcome {
-    let task_path = object_ref.display_path.clone();
     let backend_type = backend_type_for_object(&object_ref);
     let started_at = std::time::Instant::now();
-    let cancel_token = CancellationToken::new();
-    let task = tokio::spawn({
-        let object_ref = object_ref.clone();
-        let content_type = content_type.clone();
-        let cancel_token = cancel_token.clone();
-        async move {
-            let hint = ThumbnailHint {
-                max_dimension: THUMB_SIZE,
-                preferred_formats: vec![ImageFormat::Jpeg, ImageFormat::WebP, ImageFormat::Png],
-            };
-            app_runtime()
-                .generate_thumbnail(&object_ref, &hint, content_type.as_deref(), &cancel_token)
-                .await
-        }
-    });
-    app_runtime().track_thumbnail_task(&task_path, task.abort_handle(), cancel_token);
-
-    let generated = match task.await {
+    let hint = ThumbnailHint {
+        max_dimension: THUMB_SIZE,
+        preferred_formats: vec![ImageFormat::Jpeg, ImageFormat::WebP, ImageFormat::Png],
+    };
+    let runtime = app_runtime();
+    let generate = runtime.generate_thumbnail(&object_ref, &hint, content_type.as_deref(), &token);
+    // Keep a decoder panic local to this thumbnail, without detaching a child task.
+    let result = tokio::select! {
+        biased;
+        _ = token.cancelled() => return ThumbnailTaskOutcome::Failed,
+        result = std::panic::AssertUnwindSafe(generate).catch_unwind() => result,
+    };
+    iris_thumb_preview::scheduler::observe_thumbnail_latency(&backend_type, started_at.elapsed());
+    let generated = match result {
         Ok(Ok(generated)) => generated,
         Ok(Err(crate::runtime::ThumbnailGenerationError::Unsupported(_))) => {
-            app_runtime().finish_thumbnail_task(&task_path);
-            iris_thumb_preview::scheduler::observe_thumbnail_latency(
-                &backend_type,
-                started_at.elapsed(),
-            );
-            return ThumbnailTaskOutcome::Unsupported;
+            return ThumbnailTaskOutcome::Unsupported
         }
-        _ => {
-            app_runtime().finish_thumbnail_task(&task_path);
-            iris_thumb_preview::scheduler::observe_thumbnail_latency(
-                &backend_type,
-                started_at.elapsed(),
-            );
-            return ThumbnailTaskOutcome::Failed;
-        }
+        _ => return ThumbnailTaskOutcome::Failed,
     };
-    app_runtime().finish_thumbnail_task(&task_path);
-    iris_thumb_preview::scheduler::observe_thumbnail_latency(&backend_type, started_at.elapsed());
 
     let encoded_len = generated.data.len();
     let decoded_len = (generated.width as usize)

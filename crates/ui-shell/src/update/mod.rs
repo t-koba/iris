@@ -410,33 +410,29 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         Message::Conflict(prompt, message) => dialogs::handle_conflict(state, &prompt, message),
         Message::Job(message) => jobs::handle(state, message),
 
-        Message::ThumbnailReady(key, thumb) => {
-            state.thumbnail_inflight.remove(&key);
-            state.thumbnail_inflight_backends.remove(&key);
-            if state.thumbnail_canceled.remove(&key) || !thumbnail_cache_key_is_current(state, &key)
+        Message::ThumbnailFinished(key, token, outcome) => {
+            use crate::messages::ThumbnailTaskOutcome;
+            // A scroll away and back can schedule the same key before this arrives.
+            if !state
+                .thumbnail_inflight
+                .get(&key)
+                .is_some_and(|job| std::sync::Arc::ptr_eq(&job.token, &token))
             {
-                generate_thumbnails(state)
-            } else {
-                insert_thumbnail_cache(state, key, thumb);
-                generate_thumbnails(state)
+                return Task::none();
             }
-        }
-        Message::ThumbnailFailed(key) => {
             state.thumbnail_inflight.remove(&key);
-            state.thumbnail_inflight_backends.remove(&key);
-            state.thumbnail_canceled.remove(&key);
+            if !matches!(outcome, ThumbnailTaskOutcome::Failed)
+                && thumbnail_cache_key_is_current(state, &key)
+            {
+                match outcome {
+                    ThumbnailTaskOutcome::Ready(data) => insert_thumbnail_cache(state, key, data),
+                    ThumbnailTaskOutcome::Unsupported => {
+                        state.thumbnail_unsupported.insert(key);
+                    }
+                    ThumbnailTaskOutcome::Failed => {}
+                }
+            }
             generate_thumbnails(state)
-        }
-        Message::ThumbnailUnsupported(key) => {
-            state.thumbnail_inflight.remove(&key);
-            state.thumbnail_inflight_backends.remove(&key);
-            if state.thumbnail_canceled.remove(&key) || !thumbnail_cache_key_is_current(state, &key)
-            {
-                generate_thumbnails(state)
-            } else {
-                state.thumbnail_unsupported.insert(key);
-                generate_thumbnails(state)
-            }
         }
     }
 }

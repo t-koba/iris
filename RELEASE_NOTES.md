@@ -2,7 +2,7 @@
 
 Iris is a cross-platform file manager for local disks, network shares (SMB/NFS), read-only SFTP, S3, pCloud, Google Drive, OneDrive and HTTPS WebDAV. Use two panes and tabs to compare folders, or drag files over a folder to see whether dropping them will copy or move them.
 
-Preview photos, embedded RAW images, videos and PDFs. Images that need to be read entirely into memory may not preview if they exceed your memory budget. Iris skips automatic previews for files marked online-only. On Linux, Iris can share local thumbnails with the desktop if you allow unencrypted caching.
+Preview photos, embedded RAW images, videos and PDFs. Scrolling away and back no longer lets canceled thumbnails interrupt new requests. Images that need to be read entirely into memory may not preview if they exceed your memory budget. Iris skips automatic previews for files marked online-only. On Linux, Iris can share local thumbnails with the desktop if you allow unencrypted caching.
 
 Search subfolders by name, file details, GPS area or PDF text. Results appear as Iris scans, without a saved index. PDF search can miss text and doesn’t perform OCR.
 
@@ -52,7 +52,7 @@ Release-package startup checks passed on Ubuntu 24.04 LTS (x86_64), macOS 26.7.3
 
 Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読み取り専用の SFTP、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV を扱えるファイルマネージャーです。2 ペインとタブでフォルダーを見比べたり、ファイルをフォルダーにドラッグして、ドロップする前にコピーか移動かを確認したりできます。
 
-写真、RAW の埋め込み画像、動画、PDF をプレビューできます。全体をメモリに読み込む必要がある画像は、メモリ予算を超えるとプレビューできない場合があります。オンライン専用と判定したファイルは自動プレビューの対象外です。Linux では暗号化せずに保存できる設定のとき、ローカルファイルのサムネイルをデスクトップと共有できます。
+写真、RAW の埋め込み画像、動画、PDF をプレビューできます。スクロールで元の位置に戻ったとき、キャンセル済みのサムネイル処理が新しい要求を妨げなくなりました。全体をメモリに読み込む必要がある画像は、メモリ予算を超えるとプレビューできない場合があります。オンライン専用と判定したファイルは自動プレビューの対象外です。Linux では暗号化せずに保存できる設定のとき、ローカルファイルのサムネイルをデスクトップと共有できます。
 
 名前、ファイル情報、GPS の範囲、PDF 本文でサブフォルダーも検索できます。索引は保存せず、結果を順次表示します。PDF 検索は OCR を行わず、抽出できない文字もあります。
 

@@ -174,6 +174,27 @@ pub struct RetainedRetryBackup {
     pub saved: Box<PendingFileOperation>,
 }
 
+/// Registered before the task can run. Removing the entry cancels pending I/O.
+pub struct ThumbnailJob {
+    pub backend: String,
+    pub token: Arc<tokio_util::sync::CancellationToken>,
+}
+
+impl ThumbnailJob {
+    pub fn new(backend: String) -> Self {
+        Self {
+            backend,
+            token: Arc::default(),
+        }
+    }
+}
+
+impl Drop for ThumbnailJob {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
+}
+
 pub struct AppState {
     panes: [PaneTabs; 2],
     pub active_pane: usize,
@@ -212,9 +233,7 @@ pub struct AppState {
     pub thumbnail_generation_queued: HashSet<ThumbnailCacheKey>,
     pub thumbnail_generation_requests: HashMap<ThumbnailCacheKey, QueuedThumbnailRequest>,
     pub thumbnail_schedulers: HashMap<String, ThumbnailScheduler>,
-    pub thumbnail_inflight: HashSet<ThumbnailCacheKey>,
-    pub thumbnail_inflight_backends: HashMap<ThumbnailCacheKey, String>,
-    pub thumbnail_canceled: HashSet<ThumbnailCacheKey>,
+    pub thumbnail_inflight: HashMap<ThumbnailCacheKey, ThumbnailJob>,
     pub thumbnail_unsupported: HashSet<ThumbnailCacheKey>,
 
     pub sidebar_visible: bool,
@@ -356,9 +375,7 @@ impl Default for AppState {
             thumbnail_generation_queued: HashSet::new(),
             thumbnail_generation_requests: HashMap::new(),
             thumbnail_schedulers: HashMap::new(),
-            thumbnail_inflight: HashSet::new(),
-            thumbnail_inflight_backends: HashMap::new(),
-            thumbnail_canceled: HashSet::new(),
+            thumbnail_inflight: HashMap::new(),
             thumbnail_unsupported: HashSet::new(),
             sidebar_visible: true,
             preview_panel_visible: false,

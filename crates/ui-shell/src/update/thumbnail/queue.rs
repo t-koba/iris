@@ -1,8 +1,8 @@
 use super::cache::touch_thumbnail_cache_entry;
 use super::candidates::{collect_desired_paths, collect_missing_candidates};
 use super::support::{
-    backend_type_for_object, backend_type_from_backend_id, generate_one_thumbnail,
-    is_network_backend_type, preview_throttled_thumbnail_backend, ThumbnailTaskOutcome,
+    backend_type_for_object, generate_one_thumbnail, is_network_backend_type,
+    preview_throttled_thumbnail_backend,
 };
 use super::*;
 use crate::state::QueuedThumbnailRequest;
@@ -12,17 +12,8 @@ pub fn generate_thumbnails(state: &mut AppState) -> Task<Message> {
     let desired_keys = collect_desired_paths(state);
 
     let mut inflight_by_backend = std::collections::HashMap::<String, usize>::new();
-    for key in &state.thumbnail_inflight {
-        let backend_type = state
-            .thumbnail_inflight_backends
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| {
-                backend_type_from_backend_id(
-                    &app_runtime().backend_id_for_path(std::path::Path::new(key.path())),
-                )
-            });
-        *inflight_by_backend.entry(backend_type).or_insert(0) += 1;
+    for job in state.thumbnail_inflight.values() {
+        *inflight_by_backend.entry(job.backend.clone()).or_insert(0) += 1;
     }
 
     let mut tasks = Vec::new();
@@ -94,7 +85,7 @@ pub fn generate_thumbnails(state: &mut AppState) -> Task<Message> {
                     .retain(|queued| queued != &key);
 
                 if state.thumbnail_cache.contains_key(&key)
-                    || state.thumbnail_inflight.contains(&key)
+                    || state.thumbnail_inflight.contains_key(&key)
                 {
                     touch_thumbnail_cache_entry(state, &key);
                     continue;
@@ -103,26 +94,17 @@ pub fn generate_thumbnails(state: &mut AppState) -> Task<Message> {
                     continue;
                 }
 
-                state.thumbnail_canceled.remove(&key);
-                state.thumbnail_inflight.insert(key.clone());
-                state
-                    .thumbnail_inflight_backends
-                    .insert(key.clone(), backend_type.clone());
+                let job = crate::state::ThumbnailJob::new(backend_type.clone());
+                let token = job.token.clone();
+                state.thumbnail_inflight.insert(key.clone(), job);
                 started_for_backend += 1;
                 tasks.push(Task::perform(
-                    generate_one_thumbnail(entry.object_ref.clone(), request.content_type.clone()),
-                    {
-                        let key_for_msg = key.clone();
-                        move |result| match result {
-                            ThumbnailTaskOutcome::Ready(data) => {
-                                Message::ThumbnailReady(key_for_msg, data)
-                            }
-                            ThumbnailTaskOutcome::Unsupported => {
-                                Message::ThumbnailUnsupported(key_for_msg)
-                            }
-                            ThumbnailTaskOutcome::Failed => Message::ThumbnailFailed(key_for_msg),
-                        }
-                    },
+                    generate_one_thumbnail(
+                        entry.object_ref.clone(),
+                        request.content_type.clone(),
+                        token.clone(),
+                    ),
+                    move |result| Message::ThumbnailFinished(key, token, result),
                 ));
             }
 
@@ -188,7 +170,7 @@ pub fn sync_thumbnail_generation_queue(state: &mut AppState) {
 fn enqueue_thumbnail_request(state: &mut AppState, entry: &ListEntry, priority: RequestPriority) {
     let key = ThumbnailCacheKey::from_entry(entry);
     if state.thumbnail_cache.contains_key(&key)
-        || state.thumbnail_inflight.contains(&key)
+        || state.thumbnail_inflight.contains_key(&key)
         || state.thumbnail_unsupported.contains(&key)
     {
         return;
@@ -237,27 +219,9 @@ fn cancel_offscreen_thumbnail_work(
     state: &mut AppState,
     desired_keys: &std::collections::HashSet<ThumbnailCacheKey>,
 ) {
-    let canceled_inflight: Vec<ThumbnailCacheKey> = state
+    state
         .thumbnail_inflight
-        .iter()
-        .filter(|key| {
-            if desired_keys.contains(*key) {
-                return false;
-            }
-            let backend_id = app_runtime().backend_id_for_path(Path::new(key.path()));
-            let bt = backend_type_from_backend_id(&backend_id);
-            !is_network_backend_type(&bt)
-        })
-        .cloned()
-        .collect();
-    if !canceled_inflight.is_empty() {
-        app_runtime().cancel_thumbnails(canceled_inflight.iter().map(ThumbnailCacheKey::path));
-        for key in &canceled_inflight {
-            state.thumbnail_inflight.remove(key);
-            state.thumbnail_inflight_backends.remove(key);
-            state.thumbnail_canceled.insert(key.clone());
-        }
-    }
+        .retain(|key, job| desired_keys.contains(key) || is_network_backend_type(&job.backend));
 
     let mut queued_by_backend = std::collections::HashMap::<String, Vec<ObjectKey>>::new();
     let keys_to_remove: Vec<ThumbnailCacheKey> = state
@@ -410,8 +374,8 @@ mod tests {
 
         let _tasks = generate_thumbnails(&mut state);
 
-        assert!(state.thumbnail_inflight.contains(&first_key));
-        assert!(state.thumbnail_inflight.contains(&second_key));
+        assert!(state.thumbnail_inflight.contains_key(&first_key));
+        assert!(state.thumbnail_inflight.contains_key(&second_key));
         assert!(!state.thumbnail_generation_queued.contains(&first_key));
         assert!(!state.thumbnail_generation_queued.contains(&second_key));
     }
@@ -439,8 +403,8 @@ mod tests {
 
         let _tasks = generate_thumbnails(&mut state);
 
-        assert!(state.thumbnail_inflight.contains(&shown_key));
-        assert!(!state.thumbnail_inflight.contains(&hidden_key));
+        assert!(state.thumbnail_inflight.contains_key(&shown_key));
+        assert!(!state.thumbnail_inflight.contains_key(&hidden_key));
     }
 
     #[test]
@@ -473,8 +437,8 @@ mod tests {
 
         assert_eq!(state.thumbnail_inflight.len(), 1);
         assert!(
-            state.thumbnail_inflight.contains(&first_key)
-                || state.thumbnail_inflight.contains(&second_key)
+            state.thumbnail_inflight.contains_key(&first_key)
+                || state.thumbnail_inflight.contains_key(&second_key)
         );
         assert_eq!(state.thumbnail_schedulers["local"].pending_count(), 1);
         let remaining = state.thumbnail_generation_queued;
@@ -511,7 +475,7 @@ mod tests {
         let _ = generate_thumbnails(&mut state);
         let first_key = ThumbnailCacheKey::from_entry(&first);
         let second_key = ThumbnailCacheKey::from_entry(&second);
-        let failed = if state.thumbnail_inflight.contains(&first_key) {
+        let failed = if state.thumbnail_inflight.contains_key(&first_key) {
             first_key.clone()
         } else {
             second_key.clone()
@@ -521,11 +485,19 @@ mod tests {
         } else {
             first_key.clone()
         };
-        assert!(state.thumbnail_inflight.contains(&failed));
+        assert!(state.thumbnail_inflight.contains_key(&failed));
 
-        let _ = update(&mut state, Message::ThumbnailFailed(failed.clone()));
+        let token = state.thumbnail_inflight[&failed].token.clone();
+        let _ = update(
+            &mut state,
+            Message::ThumbnailFinished(
+                failed.clone(),
+                token,
+                crate::messages::ThumbnailTaskOutcome::Failed,
+            ),
+        );
 
-        assert!(!state.thumbnail_inflight.contains(&failed));
-        assert!(state.thumbnail_inflight.contains(&other));
+        assert!(!state.thumbnail_inflight.contains_key(&failed));
+        assert!(state.thumbnail_inflight.contains_key(&other));
     }
 }
