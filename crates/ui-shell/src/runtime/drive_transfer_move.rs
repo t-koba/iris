@@ -116,7 +116,7 @@ impl AppRuntime {
                     installed_path: None,
                     undoable: false,
                     exact_move: None,
-                    copy_undo_guard: None,
+                    install_receipt: None,
                 });
             }
             Err(error) => return Err(backend_error(error)),
@@ -230,7 +230,7 @@ impl AppRuntime {
             installed_path,
             undoable: false,
             exact_move: None,
-            copy_undo_guard: None,
+            install_receipt: None,
         })
     }
 

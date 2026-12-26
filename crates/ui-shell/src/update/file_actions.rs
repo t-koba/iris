@@ -528,12 +528,12 @@ fn handle_rsync_batch_completed(state: &mut AppState, message: Message) -> Task<
             if let Some(pending) = &mut state.pending_operation {
                 if pending.job_id == job_id {
                     pending.in_flight = pending.in_flight.saturating_sub(1);
-                    // An aggregate completion cannot prove individual Copy installations.
+                    // An aggregate completion cannot prove individual installations.
                     if let Some(first) = pending.current_index.checked_sub(item_count) {
                         if let Some(batch) = pending.items.get_mut(first..pending.current_index) {
                             for item in batch {
                                 item.installed_path = Some(item.destination_path.clone());
-                                item.undoable = pending.is_move;
+                                item.undoable = false;
                             }
                         }
                         pending.copy_undo_unavailable |= !pending.is_move;
@@ -631,8 +631,8 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
             let drive_overwrite_undo_recorded = item_result.drive_overwrite_undo_recorded;
             let remote_copy_without_guard = item_result.applied
                 && !matches!(
-                    item_result.copy_undo_guard,
-                    Some(crate::undo::CopyReceipt::Remote(_))
+                    item_result.install_receipt,
+                    Some(crate::undo::InstallReceipt::Remote(_))
                 )
                 && state
                     .pending_operation
@@ -664,8 +664,8 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
                     if let Some(receipt) = item_result.exact_move {
                         pending.exact_moves.insert(index, receipt);
                     }
-                    if let Some(guard) = item_result.copy_undo_guard {
-                        pending.copy_undo_guards.insert(index, guard);
+                    if let Some(guard) = item_result.install_receipt {
+                        pending.install_receipts.insert(index, guard);
                     }
                 }
                 pending.in_flight = pending.in_flight.saturating_sub(1);

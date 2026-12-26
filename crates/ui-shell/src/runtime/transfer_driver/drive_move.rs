@@ -43,7 +43,7 @@ impl AppRuntime {
                 installed_path: None,
                 undoable: false,
                 exact_move: None,
-                copy_undo_guard: None,
+                install_receipt: None,
             });
         }
         if !same_backend {
@@ -122,7 +122,7 @@ impl AppRuntime {
             undoable: exact_move.is_some(),
             installed_path,
             exact_move,
-            copy_undo_guard: None,
+            install_receipt: None,
         })
     }
 

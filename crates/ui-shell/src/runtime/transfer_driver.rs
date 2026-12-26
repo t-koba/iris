@@ -760,16 +760,17 @@ impl AppRuntime {
         if is_move {
             match context.require_move_method(&src_resolved, &dst_resolved, same_backend)? {
                 MoveMethod::RenameMove => {
-                    self.rename_move(
-                        &src_resolved,
-                        &src_ref,
-                        &dst_ref,
-                        &src.display_path,
-                        dst,
-                        &resolution,
-                    )
-                    .await?;
-                    return self
+                    let renamed = self
+                        .rename_move(
+                            &src_resolved,
+                            &src_ref,
+                            &dst_ref,
+                            &src.display_path,
+                            dst,
+                            &resolution,
+                        )
+                        .await?;
+                    let mut result = self
                         .finish_server_side_transfer(
                             (dst, &dst_ref),
                             context,
@@ -777,7 +778,9 @@ impl AppRuntime {
                             &dst_resolved,
                             started_at,
                         )
-                        .await;
+                        .await?;
+                    result.destination = renamed;
+                    return Ok(result);
                 }
                 MoveMethod::ServerSideCopyThenDelete => server_side_move = true,
                 MoveMethod::ClientRelayThenDelete => {}
@@ -925,7 +928,23 @@ impl AppRuntime {
         src_display_path: &str,
         dst: &Path,
         resolution: &ConflictResolution,
-    ) -> Result<(), String> {
+    ) -> Result<Option<ObjectRef>, String> {
+        // Local rename preserves the source ID. A path-based ObjectRef may not have it.
+        let renamed = if src_resolved.kind == VolumeKind::Local {
+            let path = Path::new(src_display_path);
+            tokio::fs::symlink_metadata(path)
+                .await
+                .ok()
+                .and_then(|meta| {
+                    let mut object = dst_ref.clone();
+                    object.key.stable_id =
+                        iris_backends::localfs::stable_id::get_stable_id_from_metadata(path, &meta)
+                            .ok()?;
+                    Some(object)
+                })
+        } else {
+            None
+        };
         src_resolved
             .adapter
             .move_object(
@@ -951,7 +970,7 @@ impl AppRuntime {
                 &dst.to_string_lossy(),
             );
         }
-        Ok(())
+        Ok(renamed)
     }
 
     /// Reports a transfer done by the storage service: the size comes from the destination.

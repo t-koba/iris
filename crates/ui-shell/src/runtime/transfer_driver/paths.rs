@@ -1,7 +1,7 @@
 //! Path and directory transfer execution.
 
 use super::*;
-use crate::undo::CopyReceipt;
+use crate::undo::InstallReceipt;
 
 impl AppRuntime {
     pub(super) fn transfer_path<'a>(
@@ -64,7 +64,7 @@ impl AppRuntime {
                     installed_path: None,
                     undoable: false,
                     exact_move: None,
-                    copy_undo_guard: None,
+                    install_receipt: None,
                 });
             }
 
@@ -136,7 +136,7 @@ impl AppRuntime {
                                 installed_path,
                                 undoable: false,
                                 exact_move: None,
-                                copy_undo_guard: None,
+                                install_receipt: None,
                             });
                         } else {
                             let (bytes_completed, undo) = self
@@ -168,7 +168,7 @@ impl AppRuntime {
                                 installed_path,
                                 undoable: false,
                                 exact_move: None,
-                                copy_undo_guard: None,
+                                install_receipt: None,
                             });
                         }
                     }
@@ -185,9 +185,8 @@ impl AppRuntime {
                 .await?
             {
                 SymlinkTransfer::Recreated => {
-                    let copy_undo_guard = if !is_move && local_destination && !local_copy_overwrite
-                    {
-                        CopyReceipt::local(&final_dst, true)
+                    let install_receipt = if local_destination && !local_copy_overwrite {
+                        InstallReceipt::local(&final_dst, true)
                     } else {
                         None
                     };
@@ -197,9 +196,9 @@ impl AppRuntime {
                         bytes_completed: 0,
                         applied: true,
                         installed_path,
-                        undoable: is_move || copy_undo_guard.is_some(),
+                        undoable: (is_move && !local_destination) || install_receipt.is_some(),
                         exact_move: None,
-                        copy_undo_guard,
+                        install_receipt,
                     });
                 }
                 SymlinkTransfer::LinksToAncestor => {
@@ -210,7 +209,7 @@ impl AppRuntime {
                         installed_path: None,
                         undoable: false,
                         exact_move: None,
-                        copy_undo_guard: None,
+                        install_receipt: None,
                     });
                 }
                 SymlinkTransfer::NotHandled => {}
@@ -272,11 +271,14 @@ impl AppRuntime {
                     result.source_etag,
                 );
                 // Capture final timestamps after preservation but before reporting completion.
-                let copy_undo_guard = if !is_move && local_destination && !local_copy_overwrite {
+                let install_receipt = if local_destination && !local_copy_overwrite {
                     result.destination.as_ref().and_then(|installed| {
-                        let receipt = CopyReceipt::local(&final_dst, false)?;
+                        if is_move {
+                            return InstallReceipt::moved(&final_dst, &installed.key.stable_id);
+                        }
+                        let receipt = InstallReceipt::local(&final_dst, false)?;
                         match &receipt {
-                            CopyReceipt::Local { id, size, .. }
+                            InstallReceipt::Local { id, size, .. }
                                 if *id == installed.key.stable_id
                                     && *size == result.bytes_transferred =>
                             {
@@ -286,18 +288,18 @@ impl AppRuntime {
                         }
                     })
                 } else {
-                    result.copy_undo_guard.map(CopyReceipt::Remote)
+                    result.copy_undo_guard.map(InstallReceipt::Remote)
                 };
                 let undoable = !result.removed_pinned_source
                     && !local_copy_overwrite
-                    && (is_move || copy_undo_guard.is_some());
+                    && ((is_move && !local_destination) || install_receipt.is_some());
                 TransferItemOutcome {
                     bytes_completed: result.bytes_transferred,
                     applied: true,
                     installed_path,
                     undoable,
                     exact_move: None,
-                    copy_undo_guard,
+                    install_receipt,
                 }
             })
         })
@@ -341,22 +343,25 @@ impl AppRuntime {
             {
                 let src_ref = self.source_object_ref(source, &src_resolved)?;
                 let dst_ref = self.object_ref_for_path(destination, &dst_resolved)?;
-                self.rename_move(
-                    &src_resolved,
-                    &src_ref,
-                    &dst_ref,
-                    &source.display_path,
-                    destination,
-                    &resolution,
-                )
-                .await?;
+                let renamed = self
+                    .rename_move(
+                        &src_resolved,
+                        &src_ref,
+                        &dst_ref,
+                        &source.display_path,
+                        destination,
+                        &resolution,
+                    )
+                    .await?;
+                let install_receipt = renamed
+                    .and_then(|object| InstallReceipt::moved(destination, &object.key.stable_id));
                 return Ok(TransferItemOutcome {
                     bytes_completed: 0,
                     applied: true,
                     installed_path: None,
-                    undoable: true,
+                    undoable: dst_resolved.kind != VolumeKind::Local || install_receipt.is_some(),
                     exact_move: None,
-                    copy_undo_guard: None,
+                    install_receipt,
                 });
             }
 
@@ -459,12 +464,12 @@ impl AppRuntime {
                 )
                 .await?;
             let created = new_directory.is_some();
-            if let Some(object) = new_directory.filter(|_| is_drive_destination) {
+            if let Some(object) = new_directory.as_ref().filter(|_| is_drive_destination) {
                 created_drive_objects
                     .lock()
                     .expect("created Drive objects")
                     .push(CreatedDriveObject {
-                        object,
+                        object: object.clone(),
                         etag: None,
                         is_directory: true,
                     });
@@ -600,6 +605,11 @@ impl AppRuntime {
                 }
             }
 
+            let undoable = is_move && created && all_children_applied && source_removed;
+            let local_move = undoable && dst_resolved.kind == VolumeKind::Local;
+            let install_receipt = new_directory
+                .filter(|_| local_move)
+                .and_then(|object| InstallReceipt::moved(destination, &object.key.stable_id));
             Ok(TransferItemOutcome {
                 bytes_completed: total_bytes,
                 // A partially skipped directory cannot be treated as a completed transfer.
@@ -608,9 +618,9 @@ impl AppRuntime {
                 // Copy Undo would delete the entire tree, including children added after
                 // the copy. Root metadata cannot establish ownership of its descendants.
                 // A completed Move can still be undone by moving the tree back to source.
-                undoable: is_move && created && all_children_applied && source_removed,
+                undoable: undoable && (!local_move || install_receipt.is_some()),
                 exact_move: None,
-                copy_undo_guard: None,
+                install_receipt,
             })
         })
     }

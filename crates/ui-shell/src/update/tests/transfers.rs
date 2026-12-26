@@ -54,7 +54,7 @@ fn item_done() -> Result<crate::messages::PendingItemResult, TransferFailure> {
         installed_path: None,
         undoable: true,
         exact_move: None,
-        copy_undo_guard: None,
+        install_receipt: None,
         drive_overwrite_undo_recorded: false,
     })
 }
@@ -92,7 +92,7 @@ async fn complete_remote_copy(
                 installed_path: Some("/__iris_remote__/s3:test/copied.txt".into()),
                 undoable,
                 exact_move: None,
-                copy_undo_guard: guard.map(crate::undo::CopyReceipt::Remote),
+                install_receipt: guard.map(crate::undo::InstallReceipt::Remote),
                 drive_overwrite_undo_recorded: false,
             }),
         ),
@@ -108,8 +108,8 @@ async fn guarded_remote_copy_records_revision_for_confirmed_undo() {
 
     let undo = state.undo_journal.peek_undo().expect("guarded copy undo");
     assert_eq!(
-        undo.items[0].copy_undo_guard,
-        Some(crate::undo::CopyReceipt::Remote(guard))
+        undo.items[0].install_receipt,
+        Some(crate::undo::InstallReceipt::Remote(guard))
     );
     let _ = update(&mut state, Message::Undo);
     assert!(matches!(
@@ -126,7 +126,7 @@ async fn copy_redo_records_the_new_revision_guard() {
         PathBuf::from("/__iris_remote__/s3:test/copied.txt"),
         None,
     );
-    original.copy_undo_guard = Some(crate::undo::CopyReceipt::Remote(remote_copy_guard()));
+    original.install_receipt = Some(crate::undo::InstallReceipt::Remote(remote_copy_guard()));
     let op = UndoableOp {
         kind: UndoOpKind::Copy,
         items: vec![original],
@@ -153,7 +153,7 @@ async fn copy_redo_records_the_new_revision_guard() {
                 installed_path: Some("/__iris_remote__/s3:test/copied.txt".into()),
                 undoable: true,
                 exact_move: None,
-                copy_undo_guard: Some(crate::undo::CopyReceipt::Remote(next_guard.clone())),
+                install_receipt: Some(crate::undo::InstallReceipt::Remote(next_guard.clone())),
                 drive_overwrite_undo_recorded: false,
             }),
         ),
@@ -162,8 +162,8 @@ async fn copy_redo_records_the_new_revision_guard() {
 
     let undo = state.undo_journal.peek_undo().expect("redone copy undo");
     assert_eq!(
-        undo.items[0].copy_undo_guard,
-        Some(crate::undo::CopyReceipt::Remote(next_guard))
+        undo.items[0].install_receipt,
+        Some(crate::undo::InstallReceipt::Remote(next_guard))
     );
 }
 
@@ -207,7 +207,7 @@ async fn drive_overwrite_receipt_does_not_report_copy_undo_unavailable() {
                     installed_path: Some(destination.into()),
                     undoable: false,
                     exact_move: None,
-                    copy_undo_guard: None,
+                    install_receipt: None,
                     drive_overwrite_undo_recorded: true,
                 }),
             )),
@@ -559,7 +559,7 @@ fn successful_single_file_messages_record_undo_ops() {
                 drive_overwrite: None,
                 drive_transfer_move: None,
                 exact_move: None,
-                copy_undo_guard: None,
+                install_receipt: None,
             }],
         },
     );
@@ -589,7 +589,7 @@ fn successful_single_file_messages_record_undo_ops() {
                 drive_overwrite: None,
                 drive_transfer_move: None,
                 exact_move: None,
-                copy_undo_guard: None,
+                install_receipt: None,
             }],
         },
     );
@@ -618,7 +618,7 @@ fn successful_single_file_messages_record_undo_ops() {
                 drive_overwrite: None,
                 drive_transfer_move: None,
                 exact_move: None,
-                copy_undo_guard: None,
+                install_receipt: None,
             }],
         },
     );
@@ -705,7 +705,7 @@ async fn exact_drive_completions_journal_verified_paths_and_parents() {
                     installed_path: Some(receipt.after.object.display_path.clone()),
                     undoable: true,
                     exact_move: Some(receipt.clone()),
-                    copy_undo_guard: None,
+                    install_receipt: None,
                     drive_overwrite_undo_recorded: false,
                 }),
             )
@@ -938,7 +938,7 @@ async fn local_rsync_copy_overwrite_batch_is_not_journaled() {
                 installed_path: None,
                 undoable: false,
                 exact_move: None,
-                copy_undo_guard: None,
+                install_receipt: None,
                 drive_overwrite_undo_recorded: false,
             }),
         ),
@@ -1283,8 +1283,8 @@ async fn check_restarted_transfer(is_move: bool) {
             second_payload.len() as u64
         );
         assert_eq!(undo.kind, UndoOpKind::Copy);
-        assert!(undo.items[0].copy_undo_guard.is_some());
     }
+    assert!(undo.items[0].install_receipt.is_some());
     assert_eq!(
         undo.items.len(),
         1,

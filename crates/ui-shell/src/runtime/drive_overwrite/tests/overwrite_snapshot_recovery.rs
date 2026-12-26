@@ -395,7 +395,7 @@ async fn snapshot_files_follow_undo_history_eviction_and_redo_clearing() {
                 drive_overwrite: overwrite,
                 drive_transfer_move: None,
                 exact_move: None,
-                copy_undo_guard: None,
+                install_receipt: None,
             }],
             performed_at: SystemTime::UNIX_EPOCH,
         }

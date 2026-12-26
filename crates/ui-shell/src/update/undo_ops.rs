@@ -6,7 +6,7 @@ use crate::i18n::tr;
 use crate::messages::Message;
 use crate::runtime::{app_runtime, BackendErrorGuidance, CreatedFolder};
 use crate::state::{AppState, PendingFileItem, PendingUndoAction};
-use crate::undo::{CopyReceipt, UndoItem, UndoOpKind, UndoableOp};
+use crate::undo::{InstallReceipt, UndoItem, UndoOpKind, UndoableOp};
 use fluent_bundle::FluentArgs;
 use iced::Task;
 use iris_core_domain::types::object::ObjectRef;
@@ -61,7 +61,7 @@ pub(super) fn created_folder_undo(created: CreatedFolder) -> (UndoOpKind, UndoIt
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
-            copy_undo_guard: None,
+            install_receipt: None,
         },
     )
 }
@@ -81,7 +81,7 @@ async fn enrich_undo_items(kind: UndoOpKind, items: Vec<UndoItem>) -> Vec<UndoIt
 }
 
 async fn enrich_undo_item_async(kind: UndoOpKind, mut item: UndoItem) -> UndoItem {
-    if item.exact_move.is_some() {
+    if item.exact_move.is_some() || kind == UndoOpKind::Move {
         return item;
     }
     let path = match &kind {
@@ -119,7 +119,7 @@ pub(crate) fn is_remote_undo_path(path: &Path) -> bool {
 pub(crate) fn remote_copy_undo_unavailable(op: &UndoableOp) -> bool {
     matches!(op.kind, UndoOpKind::Copy)
         && op.items.iter().any(|item| {
-            is_remote_undo_path(&item.destination_path) && item.copy_undo_guard.is_none()
+            is_remote_undo_path(&item.destination_path) && item.install_receipt.is_none()
         })
 }
 
@@ -143,11 +143,21 @@ fn validate_undo_op(op: &UndoableOp, target: UndoValidationTarget) -> Result<(),
             UndoValidationTarget::Source => &item.source_path,
             UndoValidationTarget::Destination => &item.destination_path,
         };
+        if op.kind == UndoOpKind::Move {
+            match &item.install_receipt {
+                Some(receipt @ InstallReceipt::Local { .. }) if !is_remote_undo_path(path) => {
+                    receipt.validate_local(path)?
+                }
+                None if is_remote_undo_path(path) => (),
+                _ => return Err(format!("{} lacks a matching move receipt", path.display())),
+            }
+            continue;
+        }
         if op.kind == UndoOpKind::Copy {
             if matches!(target, UndoValidationTarget::Destination) {
-                match &item.copy_undo_guard {
-                    Some(CopyReceipt::Remote(_)) if is_remote_undo_path(path) => continue,
-                    Some(receipt @ CopyReceipt::Local { .. }) if !is_remote_undo_path(path) => {
+                match &item.install_receipt {
+                    Some(InstallReceipt::Remote(_)) if is_remote_undo_path(path) => continue,
+                    Some(receipt @ InstallReceipt::Local { .. }) if !is_remote_undo_path(path) => {
                         receipt.validate_local(path)?;
                         continue;
                     }
@@ -574,7 +584,7 @@ async fn trash_paths_for_undo_with_expected(
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
-            copy_undo_guard: None,
+            install_receipt: None,
         });
     }
     failures.extend(batch.failures);

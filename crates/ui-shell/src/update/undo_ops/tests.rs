@@ -32,7 +32,7 @@ fn rename_item(original: &Path, renamed: &Path) -> UndoItem {
         drive_overwrite: None,
         drive_transfer_move: None,
         exact_move: None,
-        copy_undo_guard: None,
+        install_receipt: None,
     }
 }
 
@@ -55,7 +55,7 @@ fn trash_redo_passes_fresh_receipts_to_next_undo() {
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
-            copy_undo_guard: None,
+            install_receipt: None,
         })
         .collect();
     let op = UndoableOp {
@@ -181,7 +181,7 @@ async fn partial_trash_redo_keeps_stale_items_retryable_and_fresh_receipts_undoa
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
-            copy_undo_guard: None,
+            install_receipt: None,
         },
         UndoItem {
             source_path: changed.clone(),
@@ -197,7 +197,7 @@ async fn partial_trash_redo_keeps_stale_items_retryable_and_fresh_receipts_undoa
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
-            copy_undo_guard: None,
+            install_receipt: None,
         },
         UndoItem {
             source_path: missing.clone(),
@@ -213,7 +213,7 @@ async fn partial_trash_redo_keeps_stale_items_retryable_and_fresh_receipts_undoa
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
-            copy_undo_guard: None,
+            install_receipt: None,
         },
     ];
     let op = UndoableOp {
@@ -301,14 +301,14 @@ fn stopped_copy_undo_retries_only_the_failed_and_unattempted_files() {
 }
 
 #[tokio::test]
-async fn copy_undo_rejects_replacement_before_batch_completion() {
+async fn transfer_undo_rejects_replacement_before_batch_completion() {
     let dir = TempDir::new().unwrap();
     let first = dir.path().join("first");
     let second = dir.path().join("second");
     let install = |path: &Path| {
         fs::write(path, b"copied").unwrap();
         let mut item = UndoItem::installed(dir.path().join("source"), path.into(), None);
-        item.copy_undo_guard = CopyReceipt::local(path, false);
+        item.install_receipt = InstallReceipt::local(path, false);
         item
     };
     let a = install(&first);
@@ -317,6 +317,15 @@ async fn copy_undo_rejects_replacement_before_batch_completion() {
     let unrelated = first.join("unrelated");
     fs::write(&unrelated, b"keep").unwrap();
     let b = install(&second);
+    // A Move must not sample the replacement at batch completion either.
+    let mut moved = UndoableOp {
+        kind: UndoOpKind::Move,
+        items: enrich_undo_items(UndoOpKind::Move, vec![a.clone(), b.clone()]).await,
+        performed_at: std::time::SystemTime::now(),
+    };
+    assert!(validate_undo_op(&moved, UndoValidationTarget::Destination).is_err());
+    moved.items.remove(0);
+    assert!(validate_undo_op(&moved, UndoValidationTarget::Destination).is_ok());
     let items = enrich_undo_items(UndoOpKind::Copy, vec![a, b]).await;
     let mut op = UndoableOp {
         kind: UndoOpKind::Copy,
@@ -333,7 +342,7 @@ async fn copy_undo_rejects_replacement_before_batch_completion() {
     let error = runtime
         .delete_copy_revision(
             &second,
-            op.items[0].copy_undo_guard.as_ref().unwrap(),
+            op.items[0].install_receipt.as_ref().unwrap(),
             &runtime.backend_error_guidance(),
         )
         .await
@@ -365,7 +374,7 @@ async fn copy_redo_validation_uses_source_metadata_not_destination_metadata() {
         .unwrap();
 
     let mut item = UndoItem::installed(source.clone(), destination.clone(), None);
-    item.copy_undo_guard = CopyReceipt::local(&destination, false);
+    item.install_receipt = InstallReceipt::local(&destination, false);
     let item = enrich_undo_item_async(UndoOpKind::Copy, item).await;
     assert_eq!(item.source_size, Some(6));
     assert_eq!(item.source_mtime, Some(source_time));
@@ -414,7 +423,7 @@ fn copy_redo_validation_guards_only_the_remote_destination() {
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
-            copy_undo_guard: None,
+            install_receipt: None,
         }],
         performed_at: std::time::SystemTime::now(),
     };
@@ -437,7 +446,7 @@ fn copy_redo_validation_guards_only_the_remote_destination() {
             drive_overwrite: None,
             drive_transfer_move: None,
             exact_move: None,
-            copy_undo_guard: None,
+            install_receipt: None,
         }],
         performed_at: std::time::SystemTime::now(),
     };

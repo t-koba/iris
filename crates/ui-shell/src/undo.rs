@@ -7,11 +7,11 @@ const DEFAULT_UNDO_LIMIT: usize = 100;
 
 /// Evidence from the individual install. A persisted path alone is not a receipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CopyReceipt {
+pub(crate) enum InstallReceipt {
     Remote(iris_core_domain::types::operation::CopyUndoGuard),
     Local {
         id: StableId,
-        link: bool,
+        kind: std::fs::FileType,
         size: u64,
         modified: SystemTime,
         #[cfg(unix)]
@@ -19,25 +19,41 @@ pub(crate) enum CopyReceipt {
     },
 }
 
-impl CopyReceipt {
+impl InstallReceipt {
     pub(crate) fn validate_local(&self, path: &std::path::Path) -> Result<(), String> {
         match self {
-            Self::Local { link, .. } if Self::local(path, *link).as_ref() == Some(self) => Ok(()),
+            Self::Local { .. } if Self::snapshot(path).as_ref() == Some(self) => Ok(()),
             _ => Err(format!("{} changed since the operation", path.display())),
         }
     }
 
     pub(crate) fn local(path: &std::path::Path, link: bool) -> Option<Self> {
+        let receipt = Self::snapshot(path)?;
+        match &receipt {
+            Self::Local { kind, .. }
+                if (link && kind.is_symlink()) || (!link && kind.is_file()) =>
+            {
+                Some(receipt)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn moved(path: &std::path::Path, expected: &StableId) -> Option<Self> {
+        Self::snapshot(path).filter(|r| matches!(r, Self::Local{id,..} if id == expected))
+    }
+
+    fn snapshot(path: &std::path::Path) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(path).ok()?;
         // Windows native ID lookup follows links; never take the target's ID.
-        if (link && (!cfg!(unix) || !meta.is_symlink())) || (!link && !meta.is_file()) {
+        if !(meta.is_file() || meta.is_dir() || (cfg!(unix) && meta.is_symlink())) {
             return None;
         }
         Some(Self::Local {
             id: iris_backends::localfs::stable_id::get_stable_id_from_metadata(path, &meta).ok()?,
-            link,
+            kind: meta.file_type(),
             size: meta.len(),
             modified: meta.modified().ok()?,
             #[cfg(unix)]
@@ -80,7 +96,7 @@ pub struct UndoItem {
     /// Nonce binding the undo entry to one specific system Trash deletion.
     pub deletion_instance: Option<String>,
     pub(crate) exact_move: Option<Box<iris_core_domain::types::operation::ExactMove>>,
-    pub(crate) copy_undo_guard: Option<crate::undo::CopyReceipt>,
+    pub(crate) install_receipt: Option<crate::undo::InstallReceipt>,
     pub(crate) drive_transfer_move: Option<crate::runtime::drive_transfer_move::DriveTransferMove>,
     pub(crate) drive_overwrite: Option<crate::runtime::drive_overwrite::DriveOverwrite>,
 }
@@ -104,7 +120,7 @@ impl UndoItem {
             source_path,
             destination_path,
             exact_move,
-            copy_undo_guard: None,
+            install_receipt: None,
             size: None,
             mtime: None,
             source_size: None,
@@ -270,7 +286,7 @@ mod tests {
                 drive_overwrite: None,
                 drive_transfer_move: None,
                 exact_move: None,
-                copy_undo_guard: None,
+                install_receipt: None,
             }],
             performed_at: SystemTime::UNIX_EPOCH,
         }

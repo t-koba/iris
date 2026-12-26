@@ -121,7 +121,7 @@ async fn undo_copies(
     validate_undo_op(op, UndoValidationTarget::Destination).map_err(|error| (0..0, error))?;
     for (index, item) in op.items.iter().enumerate() {
         let receipt = item
-            .copy_undo_guard
+            .install_receipt
             .as_ref()
             .ok_or_else(|| (0..index, "missing copy receipt".to_string()))?;
         app_runtime()

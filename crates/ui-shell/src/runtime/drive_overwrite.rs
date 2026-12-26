@@ -337,7 +337,7 @@ impl AppRuntime {
                     drive_overwrite: Some(overwrite),
                     drive_transfer_move: None,
                     exact_move: None,
-                    copy_undo_guard: None,
+                    install_receipt: None,
                 },
             )
         })
@@ -684,7 +684,7 @@ fn drive_move_undo_item(
         drive_overwrite: Some(overwrite),
         drive_transfer_move: None,
         exact_move: None,
-        copy_undo_guard: None,
+        install_receipt: None,
     }
 }
 

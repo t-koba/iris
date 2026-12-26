@@ -1,6 +1,6 @@
 use super::drive_transfer_move::drive_adapter;
 use super::*;
-use crate::undo::CopyReceipt;
+use crate::undo::InstallReceipt;
 use iris_backends::google_drive::GoogleDriveAdapter;
 use iris_backends::localfs::adapter::metadata_result;
 use iris_backends::localfs::stable_id::get_stable_id_from_metadata;
@@ -636,12 +636,12 @@ impl AppRuntime {
     pub(crate) async fn delete_copy_revision(
         &self,
         display_path: &Path,
-        receipt: &CopyReceipt,
+        receipt: &InstallReceipt,
         guidance: &BackendErrorGuidance,
     ) -> Result<(), String> {
         let display_path_text = display_path.to_string_lossy();
         let resolved = self.resolve_backend(display_path);
-        let CopyReceipt::Remote(guard) = receipt else {
+        let InstallReceipt::Remote(guard) = receipt else {
             if resolved.kind != VolumeKind::Local
                 || !resolved.adapter.capabilities().can_trash
                 || self.is_virtual_display_path(&display_path_text)

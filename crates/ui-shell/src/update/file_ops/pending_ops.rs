@@ -221,15 +221,14 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
     // rsync fast path for all remaining files: only for a fresh start (nothing in flight or to
     // retry), when both ends are local-mount paths, rsync is available, and the policy is not
     // Rename (rsync cannot rename). Aggregate success cannot prove per-item installations
-    // for Copy Undo or tell us which Move items were skipped.
+    // for Undo or Redo.
     let remaining = pending.items.len() - pending.current_index;
     if remaining >= 2
         && pending.remaining_are_runnable()
         && pending.in_flight == 0
         && pending.retry.is_empty()
         && !matches!(resolution, ConflictResolution::Rename)
-        && !(pending.undo_action.is_some()
-            && (!pending.is_move || matches!(resolution, ConflictResolution::Skip)))
+        && pending.undo_action.is_none()
         && !pending.rsync_failed
     {
         let items = pending.items[pending.current_index..].to_vec();
@@ -266,7 +265,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
                         // neither Rename nor Skip can change the requested destination.
                         undoable: false,
                         exact_move: None,
-                        copy_undo_guard: None,
+                        install_receipt: None,
                         drive_overwrite_undo_recorded: false,
                     }),
                     // Sentinel meaning "fall back to the normal path".
@@ -277,7 +276,7 @@ pub fn process_pending_operation(state: &mut AppState) -> Task<Message> {
                         installed_path: None,
                         undoable: false,
                         exact_move: None,
-                        copy_undo_guard: None,
+                        install_receipt: None,
                         drive_overwrite_undo_recorded: false,
                     }),
                 }
@@ -350,7 +349,7 @@ fn replayed_op_after_replay(
                     item.destination_path = PathBuf::from(installed);
                 }
             }
-            item.copy_undo_guard = pending.copy_undo_guards.get(&index).cloned();
+            item.install_receipt = pending.install_receipts.get(&index).cloned();
             Some(item)
         })
         .collect();
@@ -414,10 +413,10 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
                         PathBuf::from(installed),
                         receipt,
                     );
-                    undo_item.copy_undo_guard = pending.copy_undo_guards.get(&index).cloned();
+                    undo_item.install_receipt = pending.install_receipts.get(&index).cloned();
                     // Copy also requires an identity guard for deletion.
                     if pending.is_move
-                        || undo_item.copy_undo_guard.is_some()
+                        || undo_item.install_receipt.is_some()
                         || undo_item.exact_move.is_some()
                     {
                         items.push(undo_item);
@@ -668,7 +667,7 @@ fn dispatch_pending_item(
                 installed_path: outcome.installed_path,
                 undoable: outcome.undoable,
                 exact_move: outcome.exact_move,
-                copy_undo_guard: outcome.copy_undo_guard,
+                install_receipt: outcome.install_receipt,
                 drive_overwrite_undo_recorded,
             });
             (result, overwrites)

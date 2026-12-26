@@ -48,7 +48,7 @@ pub struct PendingItemResult {
     /// requested destination. `None` means no install path is known.
     pub installed_path: Option<String>,
     pub(crate) exact_move: Option<Box<iris_core_domain::types::operation::ExactMove>>,
-    pub(crate) copy_undo_guard: Option<crate::undo::CopyReceipt>,
+    pub(crate) install_receipt: Option<crate::undo::InstallReceipt>,
     /// Whether a separate Drive overwrite Undo receipt covers this installed item.
     pub(crate) drive_overwrite_undo_recorded: bool,
     /// Whether the applied item may enter the Undo journal as a whole.
