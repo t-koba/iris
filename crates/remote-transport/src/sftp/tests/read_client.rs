@@ -29,7 +29,7 @@ const OFFLINE_PAGE: usize = 40;
 const OFFLINE_DIR_PAGE: usize = 41;
 const BADMSG_PAGE: usize = 42;
 
-fn opaque(id: usize) -> HandleId {
+pub(in crate::sftp) fn opaque(id: usize) -> HandleId {
     let mut bytes = vec![0xff];
     bytes.extend(id.to_be_bytes());
     bytes.into()

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use iris_core_domain::backend_adapter::BackendAdapter;
 use iris_core_domain::types::capability::CapabilitySet;
 use iris_core_domain::types::error::{BackendError, NetworkErrorDetail};
@@ -364,7 +365,6 @@ impl BackendAdapter for SftpAdapter {
                 ambiguous: bool,
             }
             let mut pending: Vec<PendingEntry> = Vec::with_capacity(entries.len());
-            let mut probe_positions: Vec<usize> = Vec::new();
             for entry in entries {
                 let ambiguous_name = entry.name.contains('\u{FFFD}');
                 let object_ref = if ambiguous_name {
@@ -380,9 +380,6 @@ impl BackendAdapter for SftpAdapter {
                 };
                 let kind = entry.metadata.file_type();
                 let type_known = !kind.is_other();
-                if !type_known && !ambiguous_name {
-                    probe_positions.push(pending.len());
-                }
                 pending.push(PendingEntry {
                     object_ref,
                     name: entry.name,
@@ -393,68 +390,26 @@ impl BackendAdapter for SftpAdapter {
                     ambiguous: ambiguous_name,
                 });
             }
-            // Unknown-type probes run with at most MAX_LISTING_PROBES entries in
-            // flight per page (and per connection via the probe semaphore),
-            // preserving server order. Only one chunk's futures exist at once, so
-            // no unbounded queue of tasks or futures is ever held. Known types
-            // take the fast path above with zero extra I/O.
-            for chunk in probe_positions.chunks(MAX_LISTING_PROBES) {
-                match chunk {
-                    [a] => {
-                        let (kind, type_known) =
-                            connected.probe_listed_kind(&pending[*a].object_ref).await?;
-                        pending[*a].kind = kind;
-                        pending[*a].type_known = type_known;
+            // Refill each free slot without waiting for slower OPENDIR probes.
+            // Update entries in place so the page stays in server order. The
+            // connection semaphore also bounds probes across concurrent pages.
+            {
+                let mut probes = FuturesUnordered::new();
+                for entry in &mut pending {
+                    if entry.type_known || entry.ambiguous {
+                        continue;
                     }
-                    [a, b] => {
-                        let (first, second) = tokio::join!(
-                            connected.probe_listed_kind(&pending[*a].object_ref),
-                            connected.probe_listed_kind(&pending[*b].object_ref)
-                        );
-                        let first = first?;
-                        let second = second?;
-                        pending[*a].kind = first.0;
-                        pending[*a].type_known = first.1;
-                        pending[*b].kind = second.0;
-                        pending[*b].type_known = second.1;
+                    probes.push(async move {
+                        (entry.kind, entry.type_known) =
+                            connected.probe_listed_kind(&entry.object_ref).await?;
+                        Ok::<_, BackendError>(())
+                    });
+                    if probes.len() == MAX_LISTING_PROBES {
+                        probes.next().await.expect("full probe window")?;
                     }
-                    [a, b, c] => {
-                        let (first, second, third) = tokio::join!(
-                            connected.probe_listed_kind(&pending[*a].object_ref),
-                            connected.probe_listed_kind(&pending[*b].object_ref),
-                            connected.probe_listed_kind(&pending[*c].object_ref)
-                        );
-                        let first = first?;
-                        let second = second?;
-                        let third = third?;
-                        pending[*a].kind = first.0;
-                        pending[*a].type_known = first.1;
-                        pending[*b].kind = second.0;
-                        pending[*b].type_known = second.1;
-                        pending[*c].kind = third.0;
-                        pending[*c].type_known = third.1;
-                    }
-                    [a, b, c, d] => {
-                        let (first, second, third, fourth) = tokio::join!(
-                            connected.probe_listed_kind(&pending[*a].object_ref),
-                            connected.probe_listed_kind(&pending[*b].object_ref),
-                            connected.probe_listed_kind(&pending[*c].object_ref),
-                            connected.probe_listed_kind(&pending[*d].object_ref)
-                        );
-                        let first = first?;
-                        let second = second?;
-                        let third = third?;
-                        let fourth = fourth?;
-                        pending[*a].kind = first.0;
-                        pending[*a].type_known = first.1;
-                        pending[*b].kind = second.0;
-                        pending[*b].type_known = second.1;
-                        pending[*c].kind = third.0;
-                        pending[*c].type_known = third.1;
-                        pending[*d].kind = fourth.0;
-                        pending[*d].type_known = fourth.1;
-                    }
-                    _ => unreachable!("chunks are bounded by MAX_LISTING_PROBES"),
+                }
+                while let Some(result) = probes.next().await {
+                    result?;
                 }
             }
             let listed = pending

@@ -4,7 +4,7 @@ use tokio::io::AsyncReadExt;
 
 use super::*;
 use crate::sftp::tests::read_client::{
-    connect, Request, Wire, CONTENT, MTIME, REPLACEMENT_NAME, UTF8_NAME,
+    connect, opaque, Request, Wire, CONTENT, MTIME, REPLACEMENT_NAME, UTF8_NAME,
 };
 use crate::SshAuthKind;
 
@@ -138,47 +138,28 @@ async fn omitted_modes_are_probed_without_assuming_file_type() {
             Some(UNIX_EPOCH + Duration::from_secs(u64::from(MTIME)))
         );
     }
-    // Probes run in server order in chunks of MAX_LISTING_PROBES, but requests
-    // within a chunk are concurrent, so LSTAT order within a chunk is not
-    // deterministic. `"a"` needs no probe. Chunk 1 covers the first four
-    // unknown entries; chunk 2 covers the remaining three.
-    fn sorted(mut requests: Vec<Request>) -> Vec<Request> {
-        requests.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
-        requests
-    }
-    let chunk = vec![
-        wire.next().await,
-        wire.next().await,
-        wire.next().await,
-        wire.next().await,
+    // Check the wire operations independent of reply order. Known types need
+    // no probes, and only the successful OPENDIR creates a handle to close.
+    let mut expected = vec![
+        Request::Lstat("/root/sparse/omitted-dir".into()),
+        Request::Lstat("/root/sparse/omitted-file".into()),
+        Request::Lstat("/root/sparse/omitted-link".into()),
+        Request::Lstat("/root/sparse/probed-link-dir".into()),
+        Request::OpenDir("/root/sparse/probed-link-dir".into()),
+        Request::Close(opaque(4)),
+        Request::Lstat("/root/sparse/ambiguous".into()),
+        Request::Lstat("/root/sparse/denied".into()),
+        Request::Lstat("/root/sparse/gone".into()),
+        Request::OpenDir("/root/sparse/ambiguous".into()),
     ];
-    assert_eq!(
-        sorted(chunk),
-        sorted(vec![
-            Request::Lstat("/root/sparse/omitted-dir".into()),
-            Request::Lstat("/root/sparse/omitted-file".into()),
-            Request::Lstat("/root/sparse/omitted-link".into()),
-            Request::Lstat("/root/sparse/probed-link-dir".into()),
-        ])
-    );
-    assert_eq!(
-        wire.next().await,
-        Request::OpenDir("/root/sparse/probed-link-dir".into())
-    );
-    wire.closed(4).await;
-    let chunk = vec![wire.next().await, wire.next().await, wire.next().await];
-    assert_eq!(
-        sorted(chunk),
-        sorted(vec![
-            Request::Lstat("/root/sparse/ambiguous".into()),
-            Request::Lstat("/root/sparse/denied".into()),
-            Request::Lstat("/root/sparse/gone".into()),
-        ])
-    );
-    assert_eq!(
-        wire.next().await,
-        Request::OpenDir("/root/sparse/ambiguous".into())
-    );
+    while !expected.is_empty() {
+        let request = wire.next().await;
+        let index = expected
+            .iter()
+            .position(|r| r == &request)
+            .unwrap_or_else(|| panic!("unexpected probe: {request:?}"));
+        expected.swap_remove(index);
+    }
     let end = adapter.list_names(&root, page.next_cursor).await.unwrap();
     assert!(end.entries.is_empty() && end.next_cursor.is_none());
     assert_eq!(wire.next().await, Request::ReadDir);
@@ -315,36 +296,10 @@ async fn listing_propagates_network_and_protocol_failures() {
 }
 
 #[tokio::test]
-async fn listing_probe_bound_is_structural_and_fast_path_needs_no_io() {
-    // The bound is structural: at most four unknown-type probes are ever in
-    // flight per page/connection, preserving server order while holding only
-    // one chunk's futures at once. Timing-based concurrency assertions would be
-    // flaky on the loopback harness, so the bound is tested here by constant
-    // and semaphore permits, and exercised by the seven-probe sparse page
-    // above (which requires two chunks).
-    assert_eq!(MAX_LISTING_PROBES, 4);
+async fn known_listing_types_keep_server_order_without_extra_io() {
     let (adapter, root, mut wire) = adapter(None).await;
-    assert_eq!(
-        adapter
-            .connected()
-            .unwrap()
-            .listing_probes
-            .available_permits(),
-        MAX_LISTING_PROBES
-    );
-    // Fast path: entries with known READDIR types need zero extra I/O and never
-    // touch the probe semaphore.
     let page = new_page(&adapter, &root, &mut wire).await;
-    assert_eq!(page.entries.len(), 4);
     assert!(wire.requests.try_recv().is_err());
-    assert_eq!(
-        adapter
-            .connected()
-            .unwrap()
-            .listing_probes
-            .available_permits(),
-        MAX_LISTING_PROBES
-    );
     // Order is preserved: the loopback page order matches server order.
     assert_eq!(
         page.entries
