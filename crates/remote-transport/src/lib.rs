@@ -283,12 +283,10 @@ impl RemoteTransportMapping {
 /// Only for the initial seed and the settings "re-detect" button; transfers never call it.
 ///
 /// Every entry has:
-/// - `auto_detected = true`, `enabled = false` (unused until the user enables it), `transport = Auto`
+/// - `auto_detected = true`, `enabled = false` (unused until the user enables it)
 /// - SSH port 22 and the user name from the mount table, if any
 pub fn seed_from_mount_table() -> Vec<RemoteTransportMapping> {
-    use iris_platform_integration::mount::{
-        list_mounted_volumes, resolve_remote_mount_info, VolumeKind,
-    };
+    use iris_platform_integration::mount::{list_mounted_volumes, VolumeKind};
 
     let Ok(volumes) = list_mounted_volumes() else {
         return Vec::new();
@@ -296,29 +294,19 @@ pub fn seed_from_mount_table() -> Vec<RemoteTransportMapping> {
 
     let mut out = Vec::new();
     for volume in volumes {
-        if !matches!(volume.kind, VolumeKind::Smb | VolumeKind::Nfs) {
-            continue;
-        }
-        let Some(remote) = resolve_remote_mount_info(&volume.mount_path) else {
+        let (Some(remote), Ok(local_mount_path)) = (
+            volume.remote,
+            volume.mount_path.into_os_string().into_string(),
+        ) else {
             continue;
         };
-
-        // Without a remote path there is no SSH destination.
-        let remote_base = if remote.remote_path.is_empty() {
-            "/".to_string()
-        } else if remote.remote_path.starts_with('/') {
-            remote.remote_path.clone()
-        } else {
-            format!("/{}", remote.remote_path)
-        };
-
         let mapping = RemoteTransportMapping {
             id: RemoteTransportMapping::new_id(),
-            local_mount_path: volume.mount_path.to_string_lossy().into_owned(),
-            host: remote.server.clone(),
+            local_mount_path,
+            host: remote.server,
             ssh_port: 22,
-            ssh_username: remote.username.clone().unwrap_or_default(),
-            remote_base_path: remote_base,
+            ssh_username: remote.username.unwrap_or_default(),
+            remote_base_path: format!("/{}", remote.remote_path.trim_start_matches('/')),
             auth: SshAuthKind::Agent,
             ssh_identity_file: String::new(),
             ssh_password: String::new(),

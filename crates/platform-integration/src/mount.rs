@@ -1,5 +1,4 @@
 use crate::error::PlatformError;
-use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -44,6 +43,7 @@ pub struct MountedVolume {
     pub mount_path: PathBuf,
     pub ejectable: bool,
     pub kind: VolumeKind,
+    pub remote: Option<RemoteMountInfo>,
 }
 
 #[derive(Clone, Debug)]
@@ -55,33 +55,13 @@ pub struct NetworkMountRequest {
 }
 
 /// Remote server behind a mount point, used for SFTP mapping suggestions.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteMountInfo {
     pub server: String,
     /// NFS: export path, SMB: share name.
     pub remote_path: String,
     /// Only when it could be determined.
     pub username: Option<String>,
-    pub kind: VolumeKind,
-}
-
-/// Resolves the remote server of a mount point from the OS mount table; `None` unless SMB / NFS.
-pub fn resolve_remote_mount_info(mount_path: &Path) -> Option<RemoteMountInfo> {
-    #[cfg(target_os = "macos")]
-    {
-        resolve_remote_mount_info_macos(mount_path)
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        resolve_remote_mount_info_linux(mount_path)
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = mount_path;
-        None
-    }
 }
 
 pub fn list_mounted_volumes() -> Result<Vec<MountedVolume>, PlatformError> {
@@ -282,6 +262,14 @@ fn known_gvfs_network_path_under(path: &Path, gvfs_root: &Path) -> Option<bool> 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sort_mounted_volumes(volumes: &mut [MountedVolume]) {
     volumes.sort_by(|left, right| left.mount_path.cmp(&right.mount_path));
+    // Stacked mounts do not establish which source is visible at this path.
+    for group in volumes.chunk_by_mut(|a, b| a.mount_path == b.mount_path) {
+        if group.len() > 1 {
+            for volume in group {
+                volume.remote = None;
+            }
+        }
+    }
 }
 
 pub fn mount_network_share(request: &NetworkMountRequest) -> Result<MountedVolume, PlatformError> {
@@ -289,11 +277,6 @@ pub fn mount_network_share(request: &NetworkMountRequest) -> Result<MountedVolum
     if let Some(existing) = find_existing_network_mount(&mounted, request) {
         return Ok(existing);
     }
-    let before: HashSet<PathBuf> = mounted
-        .into_iter()
-        .map(|volume| volume.mount_path)
-        .collect();
-
     #[cfg(target_os = "macos")]
     {
         let url = network_mount_url(request);
@@ -332,7 +315,24 @@ pub fn mount_network_share(request: &NetworkMountRequest) -> Result<MountedVolum
         });
     }
 
-    discover_new_volume(&before, request.protocol.kind())
+    let deadline = Instant::now() + MOUNT_DISCOVERY_TIMEOUT;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        let volumes = list_mounted_volumes()?;
+        #[cfg(windows)]
+        let found = volumes.into_iter().find(|v| {
+            v.kind == VolumeKind::OtherNetwork
+                && !mounted.iter().any(|old| old.mount_path == v.mount_path)
+        });
+        #[cfg(not(windows))]
+        let found = find_existing_network_mount(&volumes, request);
+        if let Some(volume) = found {
+            return Ok(volume);
+        }
+    }
+    Err(PlatformError::Mount {
+        message: "could not identify the requested network mount".into(),
+    })
 }
 
 /// Mounting a share that is already mounted makes no new volume appear; reuse the mount.
@@ -345,7 +345,7 @@ fn find_existing_network_mount(
         .iter()
         .filter(|volume| volume.kind == request.protocol.kind())
         .find(|volume| {
-            resolve_remote_mount_info(&volume.mount_path).is_some_and(|info| {
+            volume.remote.as_ref().is_some_and(|info| {
                 info.server.eq_ignore_ascii_case(request.server.trim())
                     && info.remote_path.trim_matches('/') == wanted_share
             })
@@ -405,29 +405,6 @@ pub fn unmount_volume(path: &Path) -> Result<(), PlatformError> {
             message: "unmount is unsupported on this platform".to_string(),
         })
     }
-}
-
-fn discover_new_volume(
-    before: &HashSet<PathBuf>,
-    expected_kind: VolumeKind,
-) -> Result<MountedVolume, PlatformError> {
-    let deadline = Instant::now() + MOUNT_DISCOVERY_TIMEOUT;
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(500));
-
-        // Some platforms only know "a network drive" (Windows), so accept that too; anything
-        // else (a USB stick plugged in meanwhile) is not the share that was requested.
-        if let Some(volume) = list_mounted_volumes()?.into_iter().find(|volume| {
-            !before.contains(&volume.mount_path)
-                && (volume.kind == expected_kind || volume.kind == VolumeKind::OtherNetwork)
-        }) {
-            return Ok(volume);
-        }
-    }
-
-    Err(PlatformError::Mount {
-        message: "mount completed, but no new volume was discovered".to_string(),
-    })
 }
 
 /// Lists shares on a server (`showmount -e` for NFS).
@@ -549,7 +526,7 @@ fn network_mount_url(request: &NetworkMountRequest) -> String {
             }
             _ => format!("smb://{}/{}", request.server, share_path),
         },
-        NetworkMountProtocol::Nfs => format!("nfs://{}{}", request.server, request.share_path),
+        NetworkMountProtocol::Nfs => format!("nfs://{}/{share_path}", request.server),
     }
 }
 
@@ -663,6 +640,7 @@ fn list_mounted_volumes_macos() -> Result<Vec<MountedVolume>, PlatformError> {
             mount_path: root.to_owned(),
             ejectable: true,
             kind: macos_volume_kind(entry),
+            remote: macos_remote_mount(entry),
         });
     }
     // The startup disk appears here as a symlink to /, not a separate mount.
@@ -679,6 +657,7 @@ fn list_mounted_volumes_macos() -> Result<Vec<MountedVolume>, PlatformError> {
                 mount_path: entry.path(),
                 ejectable: false,
                 kind: VolumeKind::Local,
+                remote: None,
             });
         }
     }
@@ -747,38 +726,31 @@ fn macos_volume_kind(entry: &libc::statfs) -> VolumeKind {
 /// `server/share[/subdir]`, the source of an SMB mount without its leading `//`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn smb_mount_info(source: &str, username: Option<String>) -> Option<RemoteMountInfo> {
-    let (server, share) = source.split_once('/').unwrap_or((source, ""));
-    (!server.is_empty()).then(|| RemoteMountInfo {
+    let (server, share) = source.split_once('/')?;
+    (!server.is_empty() && !share.is_empty()).then(|| RemoteMountInfo {
         server: server.to_string(),
         remote_path: share.to_string(),
         username,
-        kind: VolumeKind::Smb,
     })
 }
 
 /// `server:/export`, the source of an NFS mount.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn nfs_mount_info(source: &str) -> Option<RemoteMountInfo> {
-    let (server, export) = source.split_once(':').unwrap_or((source, ""));
-    let server = server.trim();
+    let (server, export) = source.split_once(":/")?;
+    let server = server
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(server);
     (!server.is_empty()).then(|| RemoteMountInfo {
         server: server.to_string(),
-        remote_path: export.to_string(),
+        remote_path: format!("/{export}"),
         username: None,
-        kind: VolumeKind::Nfs,
     })
 }
 
 #[cfg(target_os = "macos")]
-fn resolve_remote_mount_info_macos(mount_path: &Path) -> Option<RemoteMountInfo> {
-    let table = macos_mount_table().ok()?;
-    let mut matching = table
-        .iter()
-        .filter(|entry| macos_mount_path(entry) == Some(mount_path));
-    let entry = matching.next()?;
-    if matching.next().is_some() {
-        return None;
-    }
+fn macos_remote_mount(entry: &libc::statfs) -> Option<RemoteMountInfo> {
     let source = macos_field(&entry.f_mntfromname)?.to_str()?;
     match macos_volume_kind(entry) {
         VolumeKind::Smb => {
@@ -794,77 +766,51 @@ fn resolve_remote_mount_info_macos(mount_path: &Path) -> Option<RemoteMountInfo>
     }
 }
 
-/// Parses `/proc/mounts` on Linux:
-/// SMB: `//server/share /mnt/smb cifs rw,username=user,...`
-/// NFS: `server:/export /mnt/nfs nfs rw,...`
 #[cfg(target_os = "linux")]
-fn resolve_remote_mount_info_linux(mount_path: &Path) -> Option<RemoteMountInfo> {
-    let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
-    let canonical = mount_path
-        .canonicalize()
-        .unwrap_or_else(|_| mount_path.to_path_buf());
-
-    for line in mounts.lines() {
-        let mut fields = line.split_whitespace();
-        let source = fields.next()?;
-        let mp = fields.next()?;
-        let fs_type = fields.next()?;
-        let options = fields.next().unwrap_or("");
-
-        let mp_path = PathBuf::from(unescape_proc_mount_path(mp));
-        if mp_path != canonical {
-            continue;
-        }
-
-        match fs_type {
-            "cifs" | "smb3" | "smbfs" => {
-                let username = options
-                    .split(',')
-                    .find_map(|opt| opt.strip_prefix("username="))
-                    .map(|u| u.to_string());
-                return smb_mount_info(source.trim_start_matches("//"), username);
-            }
-            "nfs" | "nfs4" => {
-                return nfs_mount_info(source);
-            }
-            _ => {}
-        }
+fn linux_volume(line: &str) -> Option<MountedVolume> {
+    let mut fields = line.split_ascii_whitespace();
+    let source = fields.next()?;
+    let mount_path = PathBuf::from(unescape_proc_mount_path(fields.next()?));
+    let fs = fields.next()?;
+    if is_linux_system_mount(&mount_path, fs) {
+        return None;
     }
-    None
+    let kind = linux_volume_kind(fs);
+    let remote = match kind {
+        VolumeKind::Smb => {
+            let username = fields
+                .next()
+                .unwrap_or_default()
+                .split(',')
+                .find_map(|opt| opt.strip_prefix("username="))
+                .map(unescape_proc_mount_path);
+            smb_mount_info(
+                unescape_proc_mount_path(source).trim_start_matches("//"),
+                username,
+            )
+        }
+        VolumeKind::Nfs => nfs_mount_info(&unescape_proc_mount_path(source)),
+        _ => None,
+    };
+    Some(MountedVolume {
+        name: mount_path
+            .file_name()
+            .unwrap_or(mount_path.as_os_str())
+            .to_str()?
+            .to_owned(),
+        ejectable: mount_path != Path::new("/"),
+        kind,
+        remote,
+        mount_path,
+    })
 }
 
 #[cfg(target_os = "linux")]
 fn list_mounted_volumes_linux() -> Result<Vec<MountedVolume>, PlatformError> {
     let mounts = std::fs::read_to_string("/proc/mounts").map_err(|error| PlatformError::Mount {
-        message: format!("failed to read /proc/mounts: {}", error),
+        message: format!("failed to read /proc/mounts: {error}"),
     })?;
-
-    let mut volumes = Vec::new();
-    for line in mounts.lines() {
-        let mut parts = line.split_whitespace();
-        let _source = parts.next();
-        let mount_point = parts.next();
-        let fs_type = parts.next();
-
-        let (Some(mount_point), Some(fs_type)) = (mount_point, fs_type) else {
-            continue;
-        };
-
-        let mount_path = PathBuf::from(unescape_proc_mount_path(mount_point));
-        if is_linux_system_mount(&mount_path, fs_type) {
-            continue;
-        }
-
-        volumes.push(MountedVolume {
-            name: mount_path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| mount_path.to_string_lossy().to_string()),
-            ejectable: mount_path != Path::new("/"),
-            kind: linux_volume_kind(fs_type),
-            mount_path,
-        });
-    }
+    let mut volumes: Vec<_> = mounts.lines().filter_map(linux_volume).collect();
     volumes.extend(gvfs_volumes());
 
     sort_mounted_volumes(&mut volumes);
@@ -888,6 +834,7 @@ fn gvfs_volumes() -> Vec<MountedVolume> {
             Some(MountedVolume {
                 name,
                 mount_path: entry.path(),
+                remote: None,
                 ejectable: true,
                 kind,
             })
@@ -898,16 +845,20 @@ fn gvfs_volumes() -> Vec<MountedVolume> {
 #[cfg(target_os = "linux")]
 fn gvfs_volume_for_url(url: &str, kind: VolumeKind) -> Option<MountedVolume> {
     let output = command_output(
-        Command::new("gio").args(["info", url]),
+        Command::new("gio").env("LC_ALL", "C").args(["info", url]),
         "gio info",
         NETWORK_COMMAND_TIMEOUT,
     )
     .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let local_path = std::str::from_utf8(&output.stdout)
         .ok()?
         .lines()
-        .find_map(|line| line.trim().strip_prefix("local path:"))
-        .map(|path| PathBuf::from(path.trim()))?;
+        .find_map(|line| line.strip_prefix("local path: "))
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())?;
     let name = local_path
         .file_name()
         .and_then(|name| parse_gvfs_mount_name(&name.to_string_lossy()))
@@ -916,6 +867,7 @@ fn gvfs_volume_for_url(url: &str, kind: VolumeKind) -> Option<MountedVolume> {
     Some(MountedVolume {
         name,
         mount_path: local_path,
+        remote: None,
         ejectable: true,
         kind,
     })
@@ -1046,6 +998,7 @@ fn list_mounted_volumes_windows() -> Result<Vec<MountedVolume>, PlatformError> {
         volumes.push(MountedVolume {
             mount_path: PathBuf::from(format!("{name}\\")),
             name,
+            remote: None,
             ejectable: matches!(drive_type, 2 | 4), // DRIVE_REMOVABLE or DRIVE_REMOTE
             kind: if drive_type == 4 {
                 VolumeKind::OtherNetwork
@@ -1177,6 +1130,36 @@ mod tests {
             known_gvfs_network_path_under(Path::new("/home/user/photo.jpg"), root),
             None
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn network_discovery_matches_the_unescaped_export_and_rejects_stacked_roots() {
+        let request = NetworkMountRequest {
+            protocol: NetworkMountProtocol::Nfs,
+            server: "nas".into(),
+            share_path: "/My Photos".into(),
+            username: None,
+        };
+        let mut volumes = vec![
+            linux_volume(r"other:/My\040Photos /mnt/a nfs rw").unwrap(),
+            linux_volume(r"nas:/My\040Photos /mnt/My\040Photos nfs4 rw").unwrap(),
+        ];
+        assert_eq!(
+            find_existing_network_mount(&volumes, &request)
+                .unwrap()
+                .mount_path,
+            Path::new("/mnt/My Photos")
+        );
+        volumes.push(linux_volume(r"/dev/sdb /mnt/My\040Photos ext4 rw").unwrap());
+        sort_mounted_volumes(&mut volumes);
+        assert!(find_existing_network_mount(&volumes, &request).is_none());
+        let smb = linux_volume(r"//nas/Team\040Photos /mnt/b cifs rw,username=user")
+            .unwrap()
+            .remote
+            .unwrap();
+        assert_eq!(smb.remote_path, "Team Photos");
+        assert_eq!(smb.username.as_deref(), Some("user"));
     }
 
     #[test]

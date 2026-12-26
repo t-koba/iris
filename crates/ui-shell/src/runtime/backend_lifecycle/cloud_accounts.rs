@@ -481,6 +481,7 @@ impl AppRuntime {
         protocol: NetworkMountProtocol,
     ) -> Result<BackendId, String> {
         let volume = MountedVolume {
+            remote: None,
             name: mount_path
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())

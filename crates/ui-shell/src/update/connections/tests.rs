@@ -543,6 +543,7 @@ fn ejecting_a_volume_moves_every_tab_inside_it_home() {
 
 fn volume(name: &str) -> MountedVolume {
     MountedVolume {
+        remote: None,
         name: name.to_string(),
         mount_path: std::path::PathBuf::from(format!("/media/{name}")),
         ejectable: true,
