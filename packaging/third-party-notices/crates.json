@@ -532,6 +532,24 @@
       "source_note": ""
     },
     {
+      "package": "libm",
+      "version": "0.2.16",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/rust-lang/compiler-builtins",
+      "package_commit": "dfd2203a4d6110820ad7bb65cafe1bf331a03a3d",
+      "registry_checksum": "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981",
+      "source_commit": "dfd2203a4d6110820ad7bb65cafe1bf331a03a3d",
+      "file": "libm/LICENSE.txt",
+      "sha256": "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7",
+      "license_id": "MIT",
+      "declared_expression": "MIT",
+      "source_note": "LICENSE.txt grants MIT for the whole crate. Preserve the complete file including contribution terms and musl credits; source headers supply the additional math routine notices."
+    },
+    {
       "package": "lyon",
       "version": "1.0.19",
       "targets": [

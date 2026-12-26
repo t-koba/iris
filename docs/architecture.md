@@ -178,6 +178,8 @@ Cargo 解決グラフのランタイム依存から生成します。Cargo が�
 クレート内の別著作物（mimalloc 本体、Unicode 表、ring の同梱コード、Wayland プロトコル）は
 `scripts/release-policy.json` の `cargo_embedded_notices` に版・相対パス・SHA-256 を指定し、
 リンク対象のパッケージから本文を取り出します。依存更新時には実際の組み込み対象を再確認します。
+`libm` は MIT 許諾と由来を含む `LICENSE.txt` 全文に加えて、数学関数のソース冒頭の通知を
+`header_lines` で指定した行数だけ取り出し、同じ通知は代表ファイルから一度だけ収録します。
 テストデータやビルド専用ツールのライセンスは再帰的に集めません。
 
 CI とリリースでは `.github/actions/install-cargo-about` で同じ版の配布バイナリを使います。

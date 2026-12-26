@@ -16,6 +16,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from notice_fixtures import embedded_notices, merged_texts
+
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("release_audit", ROOT / "scripts/release-audit.py")
 module = importlib.util.module_from_spec(spec)
@@ -81,18 +83,10 @@ def synthetic_cargo_notice_manifest(metadata, target, stage, artifact):
                              declared_license=declared_expression, license_ids=license_ids))
         licenses.append(dict(id=license_ids[0], sha256=digest, source_sha256=source_digest,
                              source_kind=source_kind, package_ids=[source["id"]]))
-    merged_licenses = {}
-    for row in licenses:
-        key = (row["id"], row["sha256"])
-        if key not in merged_licenses:
-            merged_licenses[key] = dict(row, package_ids=list(row["package_ids"]))
-        else:
-            merged_licenses[key]["package_ids"].extend(row["package_ids"])
-    licenses = [dict(row, package_ids=sorted(set(row["package_ids"])))
-                for row in merged_licenses.values()]
     return dict(
         schema=1, target=target, packages=packages,
-        license_texts=licenses, package_notices=[], clarifications=clarifications,
+        license_texts=merged_texts(licenses), package_notices=embedded_notices(packages),
+        clarifications=clarifications,
         public_dedications=public_dedications,
         manual_assets=[dict(name=row["name"], file=row["file"], sha256=row["sha256"]) for row in assets],
         artifact_path=artifact.relative_to(stage).as_posix(),

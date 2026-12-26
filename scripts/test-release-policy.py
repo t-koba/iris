@@ -14,6 +14,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from notice_fixtures import embedded_notices, merged_texts
+
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("release_policy", ROOT / "scripts/release-policy.py")
 module = importlib.util.module_from_spec(spec)
@@ -90,21 +92,13 @@ def report(platform="linux", license_id="MIT OR Apache-2.0"):
             repository=row["repository"], package_commit=row["package_commit"],
             registry_checksum=row["registry_checksum"],
         ))
-    merged_licenses = {}
-    for row in licenses:
-        key = (row["id"], row["sha256"])
-        if key not in merged_licenses:
-            merged_licenses[key] = dict(row, package_ids=list(row["package_ids"]))
-        else:
-            merged_licenses[key]["package_ids"].extend(row["package_ids"])
-    licenses = [dict(row, package_ids=sorted(set(row["package_ids"])))
-                for row in merged_licenses.values()]
     graph = dict(kind="cargo-graph", status="captured", variant="product", cargo_flags=[],
                  target=target, root=root, truncated=False, packages=packages, edges=edges)
     asset_policy = json.loads((ROOT / "packaging/third-party-notices/assets.json").read_text(encoding="utf-8"))
     cargo_notices = dict(
         kind="cargo-notices", manifest_schema=1, target=target, packages=notice_packages,
-        license_texts=licenses, package_notices=[], clarifications=clarifications,
+        license_texts=merged_texts(licenses), package_notices=embedded_notices(notice_packages),
+        clarifications=clarifications,
         public_dedications=public_dedications,
         manual_assets=[dict(name=row["name"], file=row["file"], sha256=row["sha256"])
                        for row in asset_policy["assets"]],
@@ -345,7 +339,7 @@ class Policy(unittest.TestCase):
     def test_cargo_notices_are_required_and_cover_the_runtime_graph(self):
         value = complete_report()
         self.assertEqual(module.validate(value, POLICY, WORKSPACE), [])
-        policy = dict(POLICY, cargo_embedded_notices={
+        policy = dict(POLICY, cargo_embedded_notices={**POLICY["cargo_embedded_notices"],
             "third": {"version": "0.4.0", "files": {"vendor/LICENSE": "a" * 64}}})
         self.assertIn("missing embedded Cargo notice", " ".join(module.validate(value, policy, WORKSPACE)))
         value["records"] = [row for row in value["records"] if row["kind"] != "cargo-notices"]

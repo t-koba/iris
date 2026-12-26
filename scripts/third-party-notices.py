@@ -384,6 +384,13 @@ def collect_package_notices(package_ids: set[str], catalog: dict) -> list[dict]:
                 files[name] = path
         for name, path in sorted(files.items()):
             data = path.read_bytes()
+            # Some bundled routines carry their terms in source headers. Pin
+            # the exact distributed bytes, not the implementation that follows.
+            if pin and name in pin.get("header_lines", {}):
+                count = pin["header_lines"][name]
+                require(name in pin["files"] and type(count) is int and count > 0,
+                        f"invalid embedded notice header: {package['name']} {name}")
+                data = b"".join(data.splitlines(keepends=True)[:count])
             digest = sha256(data)
             if pin and name in pin["files"]:
                 require(digest == pin["files"][name], f"changed embedded notice: {package['name']} {name}")

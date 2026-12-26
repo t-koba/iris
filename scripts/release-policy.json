@@ -119,6 +119,23 @@
     "windows": "Iris/THIRD-PARTY-NOTICES.txt"
   },
   "cargo_embedded_notices": {
+    "libm": {
+      "version": "0.2.16",
+      "files": {
+        "src/math/acos.rs": "8c04acaa6a190fcc00982b96535b1c8e5b9a6ba6704d67939ce6850d2714f84a",
+        "src/math/cbrt.rs": "f117f16ae37d151238cfc1a3030f060b06f9045ed0298cbdddbdf1ae0b8c0487",
+        "src/math/exp.rs": "8348f5e3b843c9ea4707e2598dbb696730438a2474c6ef37988aebee90395504",
+        "src/math/exp2.rs": "2728151294eb93196ab6dd7cb28ddc6e9ab76bf7ebf8c2e1a15f0d2221c98c76",
+        "src/math/k_tan.rs": "ae36b8732e1a0fd7cf1b44f0840d2fca6e15432a92e6c1a1d7ef4bd5b5d83bc6"
+      },
+      "header_lines": {
+        "src/math/acos.rs": 11,
+        "src/math/cbrt.rs": 5,
+        "src/math/exp.rs": 10,
+        "src/math/exp2.rs": 25,
+        "src/math/k_tan.rs": 9
+      }
+    },
     "libmimalloc-sys": {
       "version": "0.1.49",
       "files": {

@@ -81,7 +81,17 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.addCleanup(self.tree_patch.stop)
 
     def test_render_includes_target_packages_license_notice_and_font(self):
-        document, manifest = notices.render(self.data, TARGET, self.tree_output)
+        header = b"// Redistribution terms\n"
+        (self.package_root / "math.rs").write_bytes(header + b"fn implementation() {}")
+        policy = json.loads(notices.POLICY.read_text(encoding="utf-8"))
+        policy["cargo_embedded_notices"]["alpha"] = dict(
+            version="1.0.0", files={"math.rs": notices.sha256(header)}, header_lines={"math.rs": 1})
+        path = self.root / "policy.json"
+        path.write_text(json.dumps(policy), encoding="utf-8")
+        with patch.object(notices, "POLICY", path):
+            document, manifest = notices.render(self.data, TARGET, self.tree_output)
+        self.assertIn(header, document)
+        self.assertNotIn(b"fn implementation", document)
         text = document.decode("utf-8")
         self.assertIn("alpha 1.0.0 — MIT", text)
         self.assertNotIn("Alpha Author", text)
