@@ -1,5 +1,5 @@
 use crate::filter::{CompiledFilter, FilterHit, FilterModel};
-use crate::segment::{Segment, SegmentRecord};
+use crate::segment::SegmentRecord;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FilterStats {
@@ -16,24 +16,6 @@ pub enum FilterEvent<'a> {
     Cancelled(FilterStats),
 }
 
-pub fn filter_segment_incremental<'a, C>(
-    segment: &'a Segment,
-    model: FilterModel,
-    batch_size: usize,
-    is_cancelled: C,
-) -> impl Iterator<Item = FilterEvent<'a>> + 'a
-where
-    C: FnMut() -> bool + 'a,
-{
-    filter_records_incremental(
-        segment.records().iter(),
-        Some(segment.records().len()),
-        model,
-        batch_size,
-        is_cancelled,
-    )
-}
-
 /// Scan only as events are requested, buffering at most one batch of hits.
 pub fn filter_records_incremental<'a, I, C>(
     records: I,
@@ -43,7 +25,7 @@ pub fn filter_records_incremental<'a, I, C>(
     mut is_cancelled: C,
 ) -> impl Iterator<Item = FilterEvent<'a>> + 'a
 where
-    I: IntoIterator<Item = &'a SegmentRecord> + 'a,
+    I: IntoIterator<Item = (&'a SegmentRecord, Option<String>)> + 'a,
     C: FnMut() -> bool + 'a,
 {
     let mut records = records.into_iter();
@@ -68,14 +50,14 @@ where
 
         let mut batch = Vec::with_capacity(batch_size);
         let terminal = loop {
-            let Some(record) = records.next() else {
+            let Some((record, annotation)) = records.next() else {
                 break FilterEvent::Finished(stats.clone());
             };
             if is_cancelled() {
                 break FilterEvent::Cancelled(stats.clone());
             }
             stats.scanned += 1;
-            if let Some(hit) = compiled.matches_record(record) {
+            if let Some(hit) = compiled.matches_record(record, annotation) {
                 stats.matched += 1;
                 batch.push(hit);
                 if batch.len() >= batch_size {
@@ -107,7 +89,6 @@ fn sorted_hits(mut batch: Vec<FilterHit<'_>>) -> FilterEvent<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::segment::SegmentRecord;
     use std::cell::Cell;
 
     fn record(path: &str) -> SegmentRecord {
@@ -116,14 +97,15 @@ mod tests {
 
     #[test]
     fn filter_segment_incremental_batches_hits_and_progress() {
-        let segment = Segment::new(vec![
+        let records = [
             record("/root/camera.txt"),
             record("/root/cat.txt"),
             record("/root/dog.txt"),
-        ]);
+        ];
 
-        let events: Vec<_> = filter_segment_incremental(
-            &segment,
+        let events: Vec<_> = filter_records_incremental(
+            records.iter().map(|r| (r, None)),
+            Some(records.len()),
             FilterModel {
                 text: "ca".to_string(),
                 ..Default::default()
@@ -165,7 +147,10 @@ mod tests {
             record("/root/e.txt"),
         ];
         let consumed = Cell::new(0);
-        let source = records.iter().inspect(|_| consumed.set(consumed.get() + 1));
+        let source = records
+            .iter()
+            .map(|r| (r, None))
+            .inspect(|_| consumed.set(consumed.get() + 1));
         let mut events = filter_records_incremental(
             source,
             Some(records.len()),
@@ -218,7 +203,10 @@ mod tests {
         let records = [record("/root/a.txt"), record("/root/b.txt")];
         for stop_after_hits in [false, true] {
             let consumed = Cell::new(0);
-            let source = records.iter().inspect(|_| consumed.set(consumed.get() + 1));
+            let source = records
+                .iter()
+                .map(|r| (r, None))
+                .inspect(|_| consumed.set(consumed.get() + 1));
             let mut events =
                 filter_records_incremental(source, None, FilterModel::default(), 1, || false);
             assert!(matches!(events.next(), Some(FilterEvent::Started { .. })));
@@ -235,7 +223,7 @@ mod tests {
         let records = [record("/root/a.txt"), record("/root/b.txt")];
         let mut calls = 0;
         let events: Vec<_> = filter_records_incremental(
-            records.iter(),
+            records.iter().map(|r| (r, None)),
             Some(records.len()),
             FilterModel::default(),
             50,

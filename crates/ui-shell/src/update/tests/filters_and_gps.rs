@@ -490,11 +490,11 @@ async fn recursive_pdf_text_hits_survive_sort_until_the_search_is_cleared() {
     let root = tempfile::tempdir().expect("tempdir");
     let nested = root.path().join("nested");
     std::fs::create_dir(&nested).expect("nested folder");
-    // Both texts contain all query trigrams; only one contains the phrase.
+    // Short substrings inside longer words should match, independently of filenames.
     for (name, text) in [
         ("doc.pdf", "needle"),
-        ("other.pdf", "need edle"),
-        ("needle.pdf", "need edle"),
+        ("other.pdf", "other"),
+        ("needle.pdf", "other"),
     ] {
         let stream = format!("BT ({text}) Tj ET\n");
         std::fs::write(nested.join(name), format!("%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Contents 4 0 R >> endobj\n4 0 obj << /Length {} >> stream\n{stream}endstream endobj\n%%EOF",stream.len())).expect("write pdf");
@@ -505,7 +505,7 @@ async fn recursive_pdf_text_hits_survive_sort_until_the_search_is_cleared() {
         &mut state,
         Message::Pane(
             0,
-            PaneMessage::SetFilter("needle scope:recursive content:true".into()),
+            PaneMessage::SetFilter("ee kind:pdf scope:recursive content:true".into()),
         ),
     );
     for message in collect_task_messages(task).await {

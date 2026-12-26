@@ -150,7 +150,6 @@ fn record_from_metadata(path: &Path, metadata: &fs::Metadata) -> SegmentRecord {
         lens: None,
         gps_lat: None,
         gps_lon: None,
-        content_signature: None,
     }
 }
 
@@ -388,7 +387,6 @@ mod tests {
                 lens: None,
                 gps_lat: None,
                 gps_lon: None,
-                content_signature: None,
             })
             .collect::<Vec<_>>();
         let segment = Segment::new(records.clone());

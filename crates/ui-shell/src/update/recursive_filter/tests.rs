@@ -36,7 +36,6 @@ fn media_metadata_updates_segment_record_filter_fields() {
         lens: None,
         gps_lat: None,
         gps_lon: None,
-        content_signature: None,
     };
     let media = MediaMetadata {
         width: Some(4000),
@@ -147,37 +146,20 @@ async fn recursive_pdf_lossy_paths_never_read_unicode_siblings() {
         ..FilterModel::default()
     };
     let limits = crate::config::PdfTextSearchSettings::default().limits();
-    enrich_recursive_records_if_needed(
+    let annotations = enrich_recursive_records_if_needed(
         &mut records,
         &model,
         &CancellationToken::new(),
         false,
         limits,
+        PdfScanLabels::localized(),
     )
     .await;
-    let labels = PdfScanLabels {
-        incomplete: "incomplete".into(),
-        unknown: "unknown".into(),
-    };
-    for record in &records {
-        let annotation =
-            recursive_content_annotation(true, record, &model.text, limits, &labels).await;
+    for (index, record) in records.iter().enumerate() {
         if record.local_path_is_lossy {
-            assert!(
-                record.content_signature.is_none(),
-                "lossy path read the Unicode sibling's PDF signature"
-            );
-            assert_eq!(
-                annotation, None,
-                "lossy path read the Unicode sibling's annotation"
-            );
+            assert!(!annotations.contains_key(&index));
         } else {
-            assert!(record
-                .content_signature
-                .as_ref()
-                .unwrap()
-                .might_contain_query("invoice"));
-            assert!(annotation.unwrap().contains("invoice"));
+            assert!(annotations[&index].contains("invoice"));
         }
     }
 
@@ -264,11 +246,27 @@ async fn recursive_image_lossy_paths_never_read_unicode_siblings() {
     };
     let limits = crate::config::PdfTextSearchSettings::default().limits();
     let token = CancellationToken::new();
-    enrich_recursive_records_if_needed(&mut records, &model, &token, false, limits).await;
+    enrich_recursive_records_if_needed(
+        &mut records,
+        &model,
+        &token,
+        false,
+        limits,
+        PdfScanLabels::localized(),
+    )
+    .await;
     assert!(records.iter().all(|record| record.width.is_none()));
 
     model.gps = GpsFilter::Absent;
-    enrich_recursive_records_if_needed(&mut records, &model, &token, false, limits).await;
+    enrich_recursive_records_if_needed(
+        &mut records,
+        &model,
+        &token,
+        false,
+        limits,
+        PdfScanLabels::localized(),
+    )
+    .await;
     let lossy = records
         .iter()
         .find(|record| record.local_path_is_lossy)
@@ -280,157 +278,6 @@ async fn recursive_image_lossy_paths_never_read_unicode_siblings() {
     assert_eq!(lossy.path, unicode.path);
     assert_eq!((lossy.width, lossy.height), (None, None));
     assert_eq!((unicode.width, unicode.height), (Some(7), Some(11)));
-}
-
-#[tokio::test]
-async fn pdf_content_rescan_replaces_cached_signature_and_keeps_partial_candidates() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let cache_path = temp.path().join("root.idx");
-    let path = temp.path().join("doc.pdf");
-    std::fs::write(&path, b"<< >>\nstream\n(invoice total)\nendstream").unwrap();
-    let mut cached = SegmentRecord {
-        native_locator: None,
-        local_path_is_lossy: false,
-        path: temp.path().join("doc.pdf").to_string_lossy().to_string(),
-        name: "doc.pdf".to_string(),
-        size: 42,
-        mtime_secs: 100,
-        kind: IndexedKind::Pdf,
-        width: None,
-        height: None,
-        capture_secs: None,
-        capture_offset_min: None,
-        camera: None,
-        lens: None,
-        gps_lat: None,
-        gps_lon: None,
-        content_signature: Some(BloomSignature::from_content("invoice total")),
-    };
-    Segment::new(vec![cached.clone()])
-        .write_atomic(&cache_path)
-        .expect("write index cache");
-    cached.content_signature = None;
-
-    let segment = reconcile_records_with_index_cache(&cache_path, vec![cached]);
-
-    assert!(segment.records()[0]
-        .content_signature
-        .as_ref()
-        .is_some_and(|signature| signature.might_contain_query("invoice")));
-
-    let limits = PdfTextLimits {
-        text_bytes: 3,
-        ..crate::config::PdfTextSearchSettings::default().limits()
-    };
-    let model = FilterModel {
-        content: true,
-        text: "unseenword".into(),
-        ..FilterModel::default()
-    };
-    let mut records = segment.into_records();
-    enrich_recursive_records_if_needed(
-        &mut records,
-        &model,
-        &CancellationToken::new(),
-        false,
-        limits,
-    )
-    .await;
-    let compiled = iris_search::filter::CompiledFilter::new(model.clone());
-    assert!(
-        compiled
-            .matches_record(&records[0])
-            .unwrap()
-            .content_candidate
-    );
-    crate::i18n::initialize(Some("en"));
-    let labels = PdfScanLabels::localized();
-    let snippet = recursive_content_annotation(true, &records[0], &model.text, limits, &labels)
-        .await
-        .unwrap();
-    assert!(snippet.contains("incomplete") && snippet.contains("unknown"));
-    let found = pdf_content_snippet(&path, "inv", limits, &labels).unwrap();
-    assert!(found.contains("inv") && found.contains("incomplete"));
-
-    // A complete empty scan must also clear the previous cached signature.
-    std::fs::write(&path, b"<< >>\nstream\n( )\nendstream").unwrap();
-    enrich_recursive_records_if_needed(
-        &mut records,
-        &model,
-        &CancellationToken::new(),
-        false,
-        crate::config::PdfTextSearchSettings::default().limits(),
-    )
-    .await;
-    assert!(records[0].content_signature.is_none());
-}
-
-#[test]
-fn pdf_content_signature_keeps_nested_decode_parameters_as_candidates() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("doc.pdf");
-    for filter in ["ASCII85Decode", "FlateDecode"] {
-        std::fs::write(
-            &path,
-            format!(
-                "<< /Filter /{filter} /DecodeParms << /Columns 5 >> >>\nstream\n(encoded text)\nendstream"
-            ),
-        )
-        .unwrap();
-        let signature = pdf_content_signature(
-            &path,
-            crate::config::PdfTextSearchSettings::default().limits(),
-        )
-        .expect("incomplete scan must retain a signature");
-        assert!(
-            signature.might_contain_query("arbitrary unseen query"),
-            "{filter}"
-        );
-    }
-}
-
-#[test]
-fn pdf_content_search_reads_stream_after_dictionary_comment() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("doc.pdf");
-    std::fs::write(
-        &path,
-        b"%PDF-1.4\n<< /Length 12 /Metadata (a >> b) >> % comment\nstream\n(needle) Tj\nendstream",
-    )
-    .unwrap();
-    let limits = crate::config::PdfTextSearchSettings::default().limits();
-    let signature = pdf_content_signature(&path, limits).expect("text signature");
-    assert!(signature.might_contain_query("needle"));
-    assert_eq!(
-        pdf_content_snippet(&path, "needle", limits, &PdfScanLabels::localized()),
-        Some("needle".to_string())
-    );
-}
-
-#[test]
-fn pdf_content_signature_reads_text_layer() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let path = temp.path().join("doc.pdf");
-    std::fs::write(
-        &path,
-        b"%PDF-1.4
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
-3 0 obj << /Type /Page /Contents 4 0 R >> endobj
-4 0 obj << /Length 33 >> stream
-BT (invoice total) Tj ET
-endstream endobj
-%%EOF",
-    )
-    .expect("write pdf");
-
-    let signature = pdf_content_signature(
-        &path,
-        crate::config::PdfTextSearchSettings::default().limits(),
-    )
-    .expect("signature");
-
-    assert!(signature.might_contain_query("invoice"));
 }
 
 #[test]

@@ -1,5 +1,4 @@
 use criterion::{criterion_group, criterion_main, Criterion};
-use iris_search::bloom::{BloomQuery, BloomSignature};
 use iris_search::segment::{IndexedKind, Segment, SegmentRecord};
 
 fn make_segment(count: usize) -> Segment {
@@ -21,8 +20,6 @@ fn make_segment(count: usize) -> Segment {
                 lens: Some(format!("Lens {}", index % 16)),
                 gps_lat: Some(35.0 + (index % 100) as f32 / 1000.0),
                 gps_lon: Some(139.0 + (index % 100) as f32 / 1000.0),
-                content_signature: (index % 10 == 0)
-                    .then(|| BloomSignature::from_content("日本語 PDF metadata")),
             })
             .collect(),
     )
@@ -44,21 +41,5 @@ fn bench_segment_scan(c: &mut Criterion) {
     });
 }
 
-fn bench_bloom_query(c: &mut Criterion) {
-    let signatures = (0..10_000)
-        .map(|index| BloomSignature::from_content(&format!("日本語 PDF metadata {index}")))
-        .collect::<Vec<_>>();
-    let query = BloomQuery::new("日本語");
-    c.bench_function("bloom_query/10k_japanese", |b| {
-        b.iter(|| {
-            let hits = signatures
-                .iter()
-                .filter(|signature| signature.might_contain(&query))
-                .count();
-            std::hint::black_box(hits)
-        })
-    });
-}
-
-criterion_group!(benches, bench_segment_scan, bench_bloom_query);
+criterion_group!(benches, bench_segment_scan);
 criterion_main!(benches);

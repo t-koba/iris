@@ -1,4 +1,3 @@
-use crate::bloom::BloomQuery;
 use crate::ngram::normalize_text;
 use crate::segment::{IndexedKind, SegmentRecord};
 use std::collections::BTreeMap;
@@ -109,7 +108,7 @@ impl Default for FilterModel {
 pub struct FilterHit<'a> {
     pub record: &'a SegmentRecord,
     pub score: u32,
-    pub content_candidate: bool,
+    pub annotation: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,7 +135,6 @@ pub struct CompiledFilter {
     normalized_text: String,
     normalized_camera: Option<String>,
     normalized_lens: Option<String>,
-    content_query: BloomQuery,
 }
 
 impl CompiledFilter {
@@ -144,52 +142,38 @@ impl CompiledFilter {
         let normalized_text = normalize_text(&model.text);
         let normalized_camera = model.camera.as_deref().map(normalize_text);
         let normalized_lens = model.lens.as_deref().map(normalize_text);
-        let content_query = BloomQuery::new(&model.text);
         Self {
             model,
             normalized_text,
             normalized_camera,
             normalized_lens,
-            content_query,
         }
     }
 
-    pub fn matches_record<'a>(&self, record: &'a SegmentRecord) -> Option<FilterHit<'a>> {
+    pub fn matches_record<'a>(
+        &self,
+        record: &'a SegmentRecord,
+        annotation: Option<String>,
+    ) -> Option<FilterHit<'a>> {
         if !self.matches_non_text_predicates(record) {
             return None;
         }
 
-        let mut score = 0;
-        let mut content_candidate = false;
-        if !self.normalized_text.is_empty() {
+        let score = if self.normalized_text.is_empty() {
+            0
+        } else {
             let name_score =
                 fuzzy_score_normalized(&normalize_text(&record.name), &self.normalized_text);
-            let content_match = self.model.content
-                && record
-                    .content_signature
-                    .as_ref()
-                    .is_some_and(|signature| signature.might_contain(&self.content_query));
-
-            match (name_score, content_match) {
-                (Some(name_score), true) => {
-                    score = name_score.saturating_add(80);
-                    content_candidate = true;
-                }
-                (Some(name_score), false) => {
-                    score = name_score;
-                }
-                (None, true) => {
-                    score = 120;
-                    content_candidate = true;
-                }
-                (None, false) => return None,
+            if self.model.content && annotation.is_some() {
+                name_score.map_or(120, |score| score.saturating_add(80))
+            } else {
+                name_score?
             }
-        }
-
+        };
         Some(FilterHit {
             record,
             score,
-            content_candidate,
+            annotation,
         })
     }
 
@@ -403,14 +387,19 @@ mod tests {
     /// Every hit, best first.
     fn filter_segment(segment: &Segment, model: FilterModel) -> Vec<FilterHit<'_>> {
         let batch = segment.records().len().max(1);
-        crate::stream::filter_segment_incremental(segment, model, batch, || false)
-            .flat_map(|event| match event {
-                crate::stream::FilterEvent::Hits(hits) => hits,
-                _ => Vec::new(),
-            })
-            .collect()
+        crate::stream::filter_records_incremental(
+            segment.records().iter().map(|r| (r, None)),
+            Some(segment.records().len()),
+            model,
+            batch,
+            || false,
+        )
+        .flat_map(|event| match event {
+            crate::stream::FilterEvent::Hits(hits) => hits,
+            _ => Vec::new(),
+        })
+        .collect()
     }
-    use crate::bloom::BloomSignature;
 
     fn record(path: &str) -> SegmentRecord {
         crate::segment::test_support::record(path, 100, 1_700_000_000)
@@ -483,26 +472,6 @@ mod tests {
 
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].record.name, "photo.jpg");
-    }
-
-    #[test]
-    fn content_enabled_uses_bloom_signature_as_candidate() {
-        let mut pdf = record("/root/scan.pdf");
-        pdf.kind = IndexedKind::Pdf;
-        pdf.content_signature = Some(BloomSignature::from_content("日本語 請求書 明細"));
-        let segment = Segment::new(vec![pdf]);
-
-        let hits = filter_segment(
-            &segment,
-            FilterModel {
-                text: "請求書".to_string(),
-                content: true,
-                ..Default::default()
-            },
-        );
-
-        assert_eq!(hits.len(), 1);
-        assert!(hits[0].content_candidate);
     }
 
     #[test]

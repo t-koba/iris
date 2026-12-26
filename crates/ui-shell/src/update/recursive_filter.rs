@@ -8,13 +8,13 @@ use iced::Task;
 use iris_core_domain::types::list::ListEntry;
 use iris_core_domain::types::metadata::MediaMetadata;
 use iris_core_domain::types::object::{ObjectKey, ObjectRef, StableId};
-use iris_search::bloom::BloomSignature;
 use iris_search::filter::{facets_for_records, verify_content_match, FilterModel, GpsFilter};
 use iris_search::reconcile::reconcile_segment;
 use iris_search::segment::{IndexedKind, Segment, SegmentRecord};
-use iris_search::stream::{filter_segment_incremental, FilterEvent};
+use iris_search::stream::{filter_records_incremental, FilterEvent};
 use iris_search::walker::{walk_local, WalkOptions};
 use iris_thumb_preview::pdf_text::PdfTextLimits;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -94,12 +94,13 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                     return;
                 }
                 let mut records = segment.into_records();
-                enrich_recursive_records_if_needed(
+                let mut annotations = enrich_recursive_records_if_needed(
                     &mut records,
                     &model,
                     &cancellation_token,
                     collect_gps_points,
                     pdf_limits,
+                    pdf_scan_labels,
                 )
                 .await;
                 if cancellation_token.is_cancelled() {
@@ -130,10 +131,18 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                     return;
                 }
                 let filter_token = cancellation_token.clone();
-                let filter_text = model.text.clone();
-                let events = filter_segment_incremental(&segment, model, 128, || {
-                    filter_token.is_cancelled()
-                });
+                // Annotations belong to this query only, never to the index cache.
+                let records = segment
+                    .records()
+                    .iter()
+                    .zip((0..).map(move |index| annotations.remove(&index)));
+                let events = filter_records_incremental(
+                    records,
+                    Some(segment.records().len()),
+                    model,
+                    128,
+                    || filter_token.is_cancelled(),
+                );
                 let mut pending = ProjectionBatch::default();
                 let mut first_batch_sent = false;
                 for event in events {
@@ -144,41 +153,17 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                     let (stats, done) = match event {
                         FilterEvent::Started { .. } => continue,
                         FilterEvent::Hits(hits) => {
-                            let mut items = Vec::with_capacity(hits.len());
-                            for hit in hits {
-                                if cancellation_token.is_cancelled() {
-                                    return;
-                                }
-                                let annotation = recursive_content_annotation(
-                                    hit.content_candidate,
-                                    hit.record,
-                                    &filter_text,
-                                    pdf_limits,
-                                    &pdf_scan_labels,
-                                )
-                                .await;
-                                // Bloom signatures only nominate candidates. Keep a filename
-                                // match independently of whether the PDF text confirmed it.
-                                if hit.content_candidate
-                                    && annotation.is_none()
-                                    && iris_search::filter::fuzzy_name_score(
-                                        &hit.record.name,
-                                        &filter_text,
+                            let items = hits
+                                .into_iter()
+                                .map(|hit| {
+                                    (
+                                        hit.record.path.clone(),
+                                        hit.annotation,
+                                        hit.record.local_path_is_lossy,
+                                        hit.record.native_locator.clone(),
                                     )
-                                    .is_none()
-                                {
-                                    continue;
-                                }
-                                items.push((
-                                    hit.record.path.clone(),
-                                    annotation,
-                                    hit.record.local_path_is_lossy,
-                                    hit.record.native_locator.clone(),
-                                ));
-                            }
-                            if cancellation_token.is_cancelled() {
-                                return;
-                            }
+                                })
+                                .collect();
                             let entries = list_entries_for_paths_with_annotations(items).await;
                             if cancellation_token.is_cancelled() {
                                 return;
@@ -224,11 +209,13 @@ async fn enrich_recursive_records_if_needed(
     cancellation_token: &CancellationToken,
     collect_gps_points: bool,
     pdf_limits: PdfTextLimits,
-) {
+    labels: PdfScanLabels,
+) -> HashMap<usize, String> {
+    let mut annotations = HashMap::new();
     let needs_pdf_content = model.content && !model.text.trim().is_empty();
     let needs_images = collect_gps_points || filter_needs_media_metadata(model);
     if !needs_images && !needs_pdf_content {
-        return;
+        return annotations;
     }
 
     // Drain completions as we go so even finished tasks count toward the limit.
@@ -238,19 +225,23 @@ async fn enrich_recursive_records_if_needed(
         while tasks.len() < 4 {
             let Some(index) = remaining.next() else { break };
             if cancellation_token.is_cancelled() {
-                return;
+                return annotations;
             }
-            let record = &mut records[index];
+            let record = &records[index];
             if record.local_path_is_lossy {
                 continue;
             }
             match record.kind {
                 IndexedKind::Pdf if needs_pdf_content => {
-                    // A stale signature must not survive an empty or failed rescan.
-                    record.content_signature = None;
                     let path = PathBuf::from(&record.path);
+                    let query = model.text.clone();
+                    let labels = labels.clone();
                     tasks.spawn_blocking(move || {
-                        (index, None, pdf_content_signature(&path, pdf_limits))
+                        (
+                            index,
+                            None,
+                            pdf_content_snippet(&path, &query, pdf_limits, &labels),
+                        )
                     });
                 }
                 IndexedKind::Image if needs_images => {
@@ -265,35 +256,21 @@ async fn enrich_recursive_records_if_needed(
             }
         }
         let Some(result) = (tokio::select! {
-            _ = cancellation_token.cancelled() => return,
+            _ = cancellation_token.cancelled() => return annotations,
             result = tasks.join_next() => result,
         }) else {
             break;
         };
-        let Ok((index, media, content_signature)) = result else {
-            continue;
-        };
-        if let Some(record) = records.get_mut(index) {
+        if let Ok((index, media, annotation)) = result {
             if let Some(media) = media {
-                apply_media_metadata_to_record(record, &media);
+                apply_media_metadata_to_record(&mut records[index], &media);
             }
-            if let Some(content_signature) = content_signature {
-                record.content_signature = Some(content_signature);
+            if let Some(annotation) = annotation {
+                annotations.insert(index, annotation);
             }
         }
     }
-}
-
-fn pdf_content_signature(path: &Path, limits: PdfTextLimits) -> Option<BloomSignature> {
-    let result = iris_thumb_preview::pdf_text::extract_pdf_text(path, limits);
-    if result.truncated {
-        // Saturate: every query remains a candidate, never a partial negative.
-        Some(BloomSignature::from_bytes(
-            [u8::MAX; iris_search::bloom::BLOOM_BYTES],
-        ))
-    } else {
-        (!result.text.is_empty()).then(|| BloomSignature::from_content(&result.text))
-    }
+    annotations
 }
 
 fn filter_needs_media_metadata(model: &FilterModel) -> bool {
@@ -388,27 +365,6 @@ impl PdfScanLabels {
             unknown: tr("pdf-text-scan-match-unknown"),
         }
     }
-}
-
-async fn recursive_content_annotation(
-    content_candidate: bool,
-    record: &SegmentRecord,
-    query: &str,
-    limits: PdfTextLimits,
-    labels: &PdfScanLabels,
-) -> Option<String> {
-    if record.local_path_is_lossy || !content_candidate || record.kind != IndexedKind::Pdf {
-        return None;
-    }
-    // Parsing a PDF is blocking work with megabyte budgets; keep it off the
-    // async executor exactly like the signature extraction above.
-    let path = PathBuf::from(&record.path);
-    let query = query.to_string();
-    let labels = labels.clone();
-    tokio::task::spawn_blocking(move || pdf_content_snippet(&path, &query, limits, &labels))
-        .await
-        .ok()
-        .flatten()
 }
 
 fn pdf_content_snippet(

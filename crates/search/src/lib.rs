@@ -1,7 +1,5 @@
-//! Filters and recursive search: file listing segments, Bloom-filter content candidates and
-//! fuzzy name matching.
+//! Listing segments, fuzzy name matching and recursive search.
 
-pub mod bloom;
 pub mod filter;
 pub mod ngram;
 pub mod reconcile;

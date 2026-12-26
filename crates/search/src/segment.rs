@@ -1,14 +1,12 @@
-use crate::bloom::{BloomSignature, BLOOM_BYTES};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"IRISIDX1";
-const VERSION: u32 = 3;
-const HEADER_BYTES: usize = 48;
-const RECORD_BYTES: usize = 96;
-const FLAG_HAS_CONTENT_SIGNATURE: u32 = 1 << 0;
+const VERSION: u32 = 4;
+const HEADER_BYTES: usize = 32;
+const RECORD_BYTES: usize = 72;
 const FLAG_HAS_GPS: u32 = 1 << 1;
 const FLAG_LOCAL_PATH_LOSSY: u32 = 1 << 2;
 
@@ -69,7 +67,6 @@ pub struct SegmentRecord {
     pub lens: Option<String>,
     pub gps_lat: Option<f32>,
     pub gps_lon: Option<f32>,
-    pub content_signature: Option<BloomSignature>,
 }
 
 /// One minimal file record for tests; a test overrides only the fields it cares about.
@@ -94,7 +91,6 @@ pub(crate) mod test_support {
             lens: None,
             gps_lat: None,
             gps_lon: None,
-            content_signature: None,
         }
     }
 }
@@ -173,7 +169,6 @@ impl Segment {
     pub fn to_bytes(&self) -> Result<Vec<u8>, SegmentError> {
         let mut strings = StringTableBuilder::default();
         let mut encoded_records = Vec::with_capacity(self.records.len() * RECORD_BYTES);
-        let mut signatures = Vec::new();
 
         for record in &self.records {
             let path_ref = strings.intern(&record.path)?;
@@ -181,13 +176,6 @@ impl Segment {
             let camera_ref = strings.intern_optional(record.camera.as_deref())?;
             let lens_ref = strings.intern_optional(record.lens.as_deref())?;
             let native_locator_ref = strings.intern_optional(record.native_locator.as_deref())?;
-            let signature_ref = if let Some(signature) = &record.content_signature {
-                let offset = signatures.len();
-                signatures.extend_from_slice(signature.as_bytes());
-                u32::try_from(offset).map_err(|_| SegmentError::TooLarge)?
-            } else {
-                u32::MAX
-            };
             encode_record(
                 &mut encoded_records,
                 EncodedRecord {
@@ -205,7 +193,6 @@ impl Segment {
                     lens_ref,
                     gps_lat_bits: record.gps_lat.unwrap_or(f32::NAN).to_bits(),
                     gps_lon_bits: record.gps_lon.unwrap_or(f32::NAN).to_bits(),
-                    signature_ref,
                     native_locator_ref,
                 },
             );
@@ -215,13 +202,9 @@ impl Segment {
         let record_count = u32::try_from(self.records.len()).map_err(|_| SegmentError::TooLarge)?;
         let string_bytes_len =
             u32::try_from(string_bytes.len()).map_err(|_| SegmentError::TooLarge)?;
-        let signature_bytes_len =
-            u32::try_from(signatures.len()).map_err(|_| SegmentError::TooLarge)?;
-
         let mut bytes = vec![0; HEADER_BYTES];
         bytes.extend_from_slice(&encoded_records);
         bytes.extend_from_slice(&string_bytes);
-        bytes.extend_from_slice(&signatures);
         let checksum = checksum64(&bytes[HEADER_BYTES..]);
         encode_header(
             &mut bytes[..HEADER_BYTES],
@@ -229,7 +212,6 @@ impl Segment {
                 record_count,
                 record_bytes: RECORD_BYTES as u32,
                 string_bytes: string_bytes_len,
-                signature_bytes: signature_bytes_len,
                 checksum,
             },
         );
@@ -251,32 +233,18 @@ impl Segment {
 
         let records_len = checked_mul(header.record_count as usize, RECORD_BYTES)?;
         let strings_start = HEADER_BYTES + records_len;
-        let signatures_start = strings_start + header.string_bytes as usize;
-        let end = signatures_start + header.signature_bytes as usize;
+        let end = strings_start + header.string_bytes as usize;
         if bytes.len() != end {
             return Err(SegmentError::Corrupt("segment section lengths are invalid"));
         }
 
-        let strings = StringTable::new(&bytes[strings_start..signatures_start])?;
-        let signatures = &bytes[signatures_start..end];
+        let strings = StringTable::new(&bytes[strings_start..end])?;
         let mut records = Vec::with_capacity(header.record_count as usize);
         for chunk in bytes[HEADER_BYTES..strings_start]
             .as_chunks::<RECORD_BYTES>()
             .0
         {
             let encoded = decode_record(chunk)?;
-            let content_signature = if encoded.signature_ref == u32::MAX {
-                None
-            } else {
-                let start = encoded.signature_ref as usize;
-                let end = start + BLOOM_BYTES;
-                if end > signatures.len() {
-                    return Err(SegmentError::Corrupt("signature reference is out of range"));
-                }
-                let mut bytes = [0; BLOOM_BYTES];
-                bytes.copy_from_slice(&signatures[start..end]);
-                Some(BloomSignature::from_bytes(bytes))
-            };
             records.push(SegmentRecord {
                 native_locator: strings
                     .get_optional(encoded.native_locator_ref)?
@@ -299,7 +267,6 @@ impl Segment {
                     .map(ToString::to_string),
                 gps_lat: optional_f32(encoded.gps_lat_bits),
                 gps_lon: optional_f32(encoded.gps_lon_bits),
-                content_signature,
             });
         }
         Ok(Self { records })
@@ -335,7 +302,6 @@ struct Header {
     record_count: u32,
     record_bytes: u32,
     string_bytes: u32,
-    signature_bytes: u32,
     checksum: u64,
 }
 
@@ -355,7 +321,6 @@ struct EncodedRecord {
     lens_ref: u32,
     gps_lat_bits: u32,
     gps_lon_bits: u32,
-    signature_ref: u32,
     native_locator_ref: u32,
 }
 
@@ -434,9 +399,6 @@ fn record_flags(record: &SegmentRecord) -> u32 {
     if record.local_path_is_lossy {
         flags |= FLAG_LOCAL_PATH_LOSSY;
     }
-    if record.content_signature.is_some() {
-        flags |= FLAG_HAS_CONTENT_SIGNATURE;
-    }
     if record.gps_lat.is_some() && record.gps_lon.is_some() {
         flags |= FLAG_HAS_GPS;
     }
@@ -449,8 +411,7 @@ fn encode_header(dst: &mut [u8], header: Header) {
     put_u32(dst, 12, header.record_count);
     put_u32(dst, 16, header.record_bytes);
     put_u32(dst, 20, header.string_bytes);
-    put_u32(dst, 24, header.signature_bytes);
-    put_u64(dst, 28, header.checksum);
+    put_u64(dst, 24, header.checksum);
 }
 
 fn decode_header(bytes: &[u8]) -> Result<Header, SegmentError> {
@@ -464,8 +425,7 @@ fn decode_header(bytes: &[u8]) -> Result<Header, SegmentError> {
         record_count: get_u32(bytes, 12)?,
         record_bytes: get_u32(bytes, 16)?,
         string_bytes: get_u32(bytes, 20)?,
-        signature_bytes: get_u32(bytes, 24)?,
-        checksum: get_u64(bytes, 28)?,
+        checksum: get_u64(bytes, 24)?,
     })
 }
 
@@ -487,16 +447,11 @@ fn encode_record(dst: &mut Vec<u8>, record: EncodedRecord) {
     put_u32(bytes, 56, record.lens_ref);
     put_u32(bytes, 60, record.gps_lat_bits);
     put_u32(bytes, 64, record.gps_lon_bits);
-    put_u32(bytes, 68, record.signature_ref);
-    put_u32(bytes, 72, record.native_locator_ref);
+    put_u32(bytes, 68, record.native_locator_ref);
 }
 
 fn decode_record(bytes: &[u8]) -> Result<EncodedRecord, SegmentError> {
     let flags = get_u32(bytes, 28)?;
-    let mut signature_ref = get_u32(bytes, 68)?;
-    if flags & FLAG_HAS_CONTENT_SIGNATURE == 0 {
-        signature_ref = u32::MAX;
-    }
     let mut gps_lat_bits = get_u32(bytes, 60)?;
     let mut gps_lon_bits = get_u32(bytes, 64)?;
     if flags & FLAG_HAS_GPS == 0 {
@@ -518,8 +473,7 @@ fn decode_record(bytes: &[u8]) -> Result<EncodedRecord, SegmentError> {
         lens_ref: get_u32(bytes, 56)?,
         gps_lat_bits,
         gps_lon_bits,
-        signature_ref,
-        native_locator_ref: get_u32(bytes, 72)?,
+        native_locator_ref: get_u32(bytes, 68)?,
     })
 }
 
@@ -651,22 +605,16 @@ mod tests {
             lens: Some("Prime 35".to_string()),
             gps_lat: Some(35.6812),
             gps_lon: Some(139.7671),
-            content_signature: Some(BloomSignature::from_content("日本語 PDF metadata")),
         }
     }
 
     #[test]
-    fn segment_round_trips_records_and_signatures() {
+    fn segment_round_trips_records() {
         let segment = Segment::new(vec![sample_record(1), sample_record(2)]);
         let bytes = segment.to_bytes().expect("encode segment");
         assert!(bytes.len() < 4096);
         let restored = Segment::from_bytes(&bytes).expect("decode segment");
         assert_eq!(restored, segment);
-        assert!(restored.records()[0]
-            .content_signature
-            .as_ref()
-            .unwrap()
-            .might_contain_query("日本語"));
     }
 
     #[test]
@@ -806,26 +754,11 @@ mod tests {
     }
 
     #[test]
-    fn read_cache_discards_v1_segment_without_lossy_marker() {
+    fn read_cache_discards_obsolete_segment() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("old.idx");
         let mut bytes = Segment::new(vec![sample_record(1)]).to_bytes().unwrap();
-        bytes[8..12].copy_from_slice(&1_u32.to_le_bytes());
-        fs::write(&path, bytes).unwrap();
-
-        assert_eq!(Segment::read(&path), Err(SegmentError::UnsupportedVersion));
-        assert_eq!(Segment::read_cache(&path).unwrap(), None);
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn read_cache_discards_v2_segment_without_native_locator() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("old.idx");
-        let mut bytes = Segment::new(vec![sample_record(1)]).to_bytes().unwrap();
-        bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
-        // Version 2 left this slot zeroed rather than using the None sentinel.
-        bytes[HEADER_BYTES + 72..HEADER_BYTES + 76].fill(0);
+        bytes[8..12].copy_from_slice(&(VERSION - 1).to_le_bytes());
         fs::write(&path, bytes).unwrap();
 
         assert_eq!(Segment::read(&path), Err(SegmentError::UnsupportedVersion));
@@ -869,7 +802,6 @@ mod tests {
                     lens: None,
                     gps_lat: None,
                     gps_lon: None,
-                    content_signature: Some(BloomSignature::from_content(name)),
                 })
                 .collect::<Vec<_>>();
             let segment = Segment::new(records);
