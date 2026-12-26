@@ -198,6 +198,24 @@ fn local_source_may_hydrate(path: &Path) -> bool {
 }
 
 impl AppRuntime {
+    // A disconnected share can leave a readable local path behind. Check
+    // before even a cache lookup: the key belongs to the original backend.
+    fn preview_backend(
+        &self,
+        object: &ObjectRef,
+    ) -> Result<ResolvedBackend, ThumbnailGenerationError> {
+        object
+            .ensure_operable()
+            .map_err(ThumbnailGenerationError::from_backend_error)?;
+        let resolved = self.resolve_backend(Path::new(&object.display_path));
+        if resolved.backend_id != object.key.backend_id {
+            return Err(ThumbnailGenerationError::Failed(
+                "Preview location changed".into(),
+            ));
+        }
+        Ok(resolved)
+    }
+
     pub fn set_direct_thumbnail_limits(&self, limits: DirectThumbnailLimits) {
         *self
             .direct_thumbnail
@@ -232,11 +250,8 @@ impl AppRuntime {
         content_type: Option<&str>,
         cancel_token: &CancellationToken,
     ) -> Result<ThumbnailResult, ThumbnailGenerationError> {
-        object
-            .ensure_operable()
-            .map_err(ThumbnailGenerationError::from_backend_error)?;
+        let resolved = self.preview_backend(object)?;
         let path = Path::new(&object.display_path);
-        let resolved = self.resolve_backend(path);
         let (source_metadata, source_size) = tokio::select! {
             biased;
             _ = cancel_token.cancelled() => return Err(ThumbnailGenerationError::Canceled),
@@ -392,12 +407,8 @@ impl AppRuntime {
     }
 
     pub async fn read_object_prefix(&self, object: &ObjectRef, max_len: usize) -> Option<Vec<u8>> {
-        object.ensure_operable().ok()?;
         let path = Path::new(&object.display_path);
-        let resolved = self.resolve_backend(path);
-        if resolved.backend_id != object.key.backend_id {
-            return None;
-        }
+        let resolved = self.preview_backend(object).ok()?;
         if resolved.kind == VolumeKind::Local && !self.is_virtual_display_path(&object.display_path)
         {
             return local_preview_probe(path, move |path| {
@@ -434,12 +445,8 @@ impl AppRuntime {
     }
 
     pub async fn extract_image_metadata(&self, object: &ObjectRef) -> Option<ImageMetadata> {
-        object.ensure_operable().ok()?;
         let path = Path::new(&object.display_path);
-        let resolved = self.resolve_backend(path);
-        if resolved.backend_id != object.key.backend_id {
-            return None;
-        }
+        let resolved = self.preview_backend(object).ok()?;
         if resolved.kind == VolumeKind::Local && !self.is_virtual_display_path(&object.display_path)
         {
             return local_preview_probe(path, |path| {
@@ -462,15 +469,11 @@ impl AppRuntime {
         if cancel_token.is_cancelled() {
             return None;
         }
-        object.ensure_operable().ok()?;
         let path = Path::new(&object.display_path);
         if !local_video_duration_probe_supported_for(path) {
             return None;
         }
-        let resolved = self.resolve_backend(path);
-        if resolved.backend_id != object.key.backend_id {
-            return None;
-        }
+        let resolved = self.preview_backend(object).ok()?;
         if resolved.kind == VolumeKind::Local {
             let token = cancel_token.clone();
             return local_preview_probe(path, move |path| {
@@ -517,15 +520,11 @@ impl AppRuntime {
         if cancel_token.is_cancelled() {
             return None;
         }
-        object.ensure_operable().ok()?;
         let path = Path::new(&object.display_path);
         if !local_pdf_page_count_probe_supported_for(path) {
             return None;
         }
-        let resolved = self.resolve_backend(path);
-        if resolved.backend_id != object.key.backend_id {
-            return None;
-        }
+        let resolved = self.preview_backend(object).ok()?;
         if resolved.kind == VolumeKind::Local {
             let token = cancel_token.clone();
             let probe = local_preview_probe(path, move |path| {

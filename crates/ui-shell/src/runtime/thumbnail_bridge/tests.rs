@@ -532,6 +532,15 @@ async fn cache_failures_preserve_previews_and_encryption_policy() {
         preferred_formats: vec![ImageFormat::Jpeg],
     };
 
+    // A queued request from an ejected share must not preview the local
+    // file now visible at the same path, even with the session cache off.
+    let mut stale = object.clone();
+    stale.key.backend_id = BackendId("disconnected".into());
+    assert!(runtime
+        .generate_thumbnail(&stale, &hint, Some("image/png"), &CancellationToken::new())
+        .await
+        .is_err());
+
     for (policy, persist) in [
         (CacheEncryptionPolicy::Always, false),
         (CacheEncryptionPolicy::Never, true),
