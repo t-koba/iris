@@ -247,7 +247,7 @@ def cargo_about_config(target: str, tree_output: str) -> str:
     accepted = json.dumps(accepted_licenses(), ensure_ascii=True)
     target_value = json.dumps([target], ensure_ascii=True)
     lines = [
-        f"accepted = {accepted}", f"targets = {target_value}",
+        f"accepted = {accepted}", f"targets = {target_value}", "max-depth = 1",
         "ignore-build-dependencies = true", "ignore-dev-dependencies = true",
         "ignore-transitive-dependencies = false", "private = { ignore = true }",
     ]
@@ -341,22 +341,12 @@ def package_root(package: dict) -> Path:
     return Path(package["manifest_path"]).parent
 
 
-def source_file(source: str, used_by: list[str], roots: dict[str, Path], names: list[str]) -> Path:
-    candidate = Path(source)
-    candidates = [candidate] if candidate.is_absolute() else [roots[package_id] / candidate
-                                                                 for package_id in used_by]
-    for path in candidates:
-        if path.is_symlink() or not path.is_file():
-            continue
-        resolved = path.resolve()
-        for package_id in used_by:
-            root = roots[package_id]
-            try:
-                resolved.relative_to(root.resolve())
-            except ValueError:
-                continue
-            return resolved
-    raise ValueError("license source file is missing for dependency package(s): " + ", ".join(names))
+def package_license_files(root: Path):
+    # Only reviewed embedded components use nested files (not test data or tools).
+    if root.is_dir() and not root.is_symlink():
+        for path in sorted(root.iterdir()):
+            if is_license_filename(path.name) and not path.is_symlink() and path.is_file():
+                yield path
 
 
 def collect_package_notices(package_ids: set[str], catalog: dict) -> list[dict]:
@@ -529,11 +519,8 @@ def apache_package_rows(row: dict, packages: dict, roots: dict, evidence: dict) 
         require("Apache-2.0" in re.findall(r"[A-Za-z0-9][A-Za-z0-9.+-]*", expression),
                 f"no Apache-2.0 declaration for {key}")
         root = roots[package_id]
-        require(root.is_dir() and not root.is_symlink(), f"missing package source for {key}")
-        for path in sorted(root.iterdir()):
-            if not is_license_filename(path.name) or path.is_symlink() or not path.is_file():
-                continue
-            text = path.read_text(encoding="utf-8")
+        for path in package_license_files(root):
+            text = path.read_bytes().decode("utf-8")
             digest = sha256(text.encode())
             license_id = "Apache-2.0"
             # Compare the terms (sections 1–9), not the optional application appendix.
@@ -549,8 +536,7 @@ def apache_package_rows(row: dict, packages: dict, roots: dict, evidence: dict) 
                 license_id = "MIT"
             else:
                 continue
-            resolved = rows.setdefault(digest, {"id": license_id, "source_path": str(path),
-                                                "text": text, "used_by": []})
+            resolved = rows.setdefault(digest, {"id": license_id, "text": text, "used_by": []})
             resolved["used_by"].append(usage)
             break
         else:
@@ -613,79 +599,56 @@ def parse_about_data(data: dict, target: str, tree_output: str) -> tuple[list[di
     packages = sorted(reported.values(), key=lambda row: (row["name"].casefold(), row["version"], row["id"]))
     package_ids = set(reported)
     package_license_ids = {package_id: set() for package_id in package_ids}
-    resolved = []
-    for row in licenses:
-        if row.get("id") == "Apache-2.0" and row.get("source_path") is None:
-            resolved.extend(apache_package_rows(row, reported, roots, policy["cargo_apache_package_evidence"]))
-        else:
-            resolved.append(row)
+    pinned = {(item["package_id"], item["license_id"], item["sha256"]) for item in clarifications}
     texts = {}
-    for row in resolved:
-        require(isinstance(row, dict), "invalid cargo-about license row")
-        license_id, text = row.get("id"), row.get("text")
-        source = row.get("source_path")
-        used_by = row.get("used_by")
-        require(isinstance(license_id, str) and license_id.strip()
-                and isinstance(text, str) and text.strip()
-                and isinstance(used_by, list) and used_by,
-                "license text or package attribution is missing")
-        package_ids_for_license = []
-        package_names = []
-        for usage in used_by:
-            require(isinstance(usage, dict) and isinstance(usage.get("crate"), dict),
-                    "invalid cargo-about license attribution")
-            crate = usage["crate"]
-            package_id = crate.get("id")
-            require(isinstance(package_id, str) and package_id in packages_by_id,
-                    "license attribution names a package absent from the cargo-about catalog")
-            if package_id not in package_ids:
-                continue
-            package_ids_for_license.append(package_id)
-            package_names.append(f"{packages_by_id[package_id]['name']} {packages_by_id[package_id]['version']}")
-            package_license_ids[package_id].add(license_id)
-        package_ids_for_license = sorted(set(package_ids_for_license))
-        package_names = sorted(set(package_names), key=str.casefold)
-        if not package_ids_for_license:
-            continue
-        require(text not in ("TODO", "UNLICENSED"),
-                "unresolved license text for dependency package(s): " + ", ".join(package_names))
-        remote = [item for item in clarifications
-                  if item["package_id"] in package_ids_for_license and item["license_id"] == license_id]
-        text_bytes = text.encode("utf-8")
-        source_kind = ""
-        source_bytes = b""
-        if remote and sha256(text_bytes) in {item["sha256"] for item in remote}:
-            source_kind = "upstream-git"
-            source_bytes = text_bytes
-        elif source is not None:
-            require(isinstance(source, str) and source.strip(), "invalid cargo-about license source path")
-            source_path = source_file(source, package_ids_for_license, roots, package_names)
-            source_bytes = source_path.read_bytes()
-            try:
-                text = source_bytes.decode("utf-8")
-            except UnicodeDecodeError as error:
-                raise ValueError("non-UTF-8 license in dependency package(s): " + ", ".join(package_names)) from error
-            source_kind = "package-file"
-        else:
-            exact_dedications = all(
-                package_id in public_by_id
-                and public_by_id[package_id]["license_id"] == license_id
-                and reported[package_id]["declared_license"] == license_id
-                for package_id in package_ids_for_license
-            )
-            if license_id not in policy["cargo_public_dedication_licenses"] or not exact_dedications:
-                raise ValueError("license text has no package or pinned upstream source for dependency package(s): "
-                                 + ", ".join(package_names))
-            source_bytes = text_bytes
-            source_kind = "canonical-public-dedication"
-        require(not re.search(r"<\s*(?:year|copyright\s+holders?|copyright\s+holder)\s*>", text, re.I),
-                "unresolved license placeholder for dependency package(s): " + ", ".join(package_names))
-        digest = sha256(source_bytes)
+
+    def record(row, kind, members):
+        license_id, text = row["id"], row["text"]
+        require(text not in ("TODO", "UNLICENSED") and not re.search(
+            r"<\s*(?:year|copyright\s+holders?|copyright\s+holder)\s*>", text, re.I),
+            "unresolved license placeholder for dependency package(s): " + ", ".join(
+                f"{reported[key]['name']} {reported[key]['version']}" for key in sorted(members)))
+        digest = sha256(text.encode())
         entry = texts.setdefault((license_id, digest), {
             "id": license_id, "sha256": digest, "source_sha256": digest,
-            "source_kind": source_kind, "package_ids": [], "text": text,
+            "source_kind": kind, "package_ids": [], "text": text,
         })
-        entry["package_ids"] = sorted(set(entry["package_ids"]).union(package_ids_for_license))
+        entry["package_ids"] = sorted(set(entry["package_ids"]) | members)
+        for key in members:
+            package_license_ids[key].add(license_id)
+
+    for row in licenses:
+        members = {usage["crate"]["id"] for usage in row["used_by"]} & package_ids
+        if not members:
+            continue
+        license_id, text = row.get("id"), row.get("text")
+        require(isinstance(license_id, str) and license_id.strip()
+                and isinstance(text, str) and text.strip(), "license text or package attribution is missing")
+        if license_id == "Apache-2.0" and row.get("source_path") is None:
+            for part in apache_package_rows(row, reported, roots, policy["cargo_apache_package_evidence"]):
+                record(part, "package-file", {use["crate"]["id"] for use in part["used_by"]})
+            continue
+
+        # cargo-about groups by identical text but retains only the first path,
+        # which may even belong to an excluded package. Never read that path.
+        data = text.encode()
+        digest = sha256(data)
+        kind = "package-file"
+        for key in sorted(members):
+            package = reported[key]
+            label = f"{package['name']} {package['version']}"
+            if (key, license_id, digest) in pinned:
+                kind = "upstream-git"
+            elif row.get("source_path") is None:
+                require(license_id in policy["cargo_public_dedication_licenses"]
+                        and key in public_by_id and public_by_id[key]["license_id"] == license_id
+                        and package["declared_license"] == license_id,
+                        "license text has no package or pinned upstream source for dependency package: " + label)
+                kind = "canonical-public-dedication"
+            else:
+                require(any(path.read_bytes() == data for path in package_license_files(roots[key])),
+                        f"missing matching {license_id} license file for {label}")
+        record(row, kind, members)
     license_texts = list(texts.values())
     require(all(package_license_ids[package_id] for package_id in package_ids),
             "a linked runtime dependency has no resolved license text")

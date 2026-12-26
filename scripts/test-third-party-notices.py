@@ -163,22 +163,23 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "alpha 1.0.0: Upstream has no version-bound MIT notice"):
             notices.render(self.data, TARGET, self.tree_output)
 
-    def test_package_license_source_must_be_inside_an_attributed_crate(self):
-        external = self.root / "outside-license.txt"
-        external.write_text("not an alpha license", encoding="utf-8")
-        self.data["licenses"][0]["source_path"] = str(external)
-        with self.assertRaisesRegex(ValueError, "license source file is missing"):
-            notices.render(self.data, TARGET, self.tree_output)
-
-    def test_package_license_uses_exact_attributed_file_bytes(self):
-        source_text = self.license_path.read_text(encoding="utf-8")
-        self.data["licenses"][0]["text"] = "different cargo-about text"
-        document, manifest = notices.render(self.data, TARGET, self.tree_output)
-        row = manifest["license_texts"][0]
-        self.assertEqual(row["sha256"], notices.sha256(source_text.encode("utf-8")))
-        self.assertEqual(row["source_sha256"], row["sha256"])
-        self.assertIn(source_text, document.decode("utf-8"))
-        self.assertNotIn("different cargo-about text", document.decode("utf-8"))
+    def test_shared_text_requires_matching_bytes_in_each_runtime_package(self):
+        row = self.data["licenses"][0]
+        for name in ("build", "beta"):
+            root = self.root / name
+            root.mkdir()
+            package = dict(self.package, name=name, id=self.package_id.replace("alpha", name),
+                           manifest_path=str(root / "Cargo.toml"))
+            self.data["crates"].append({"package": package, "license": "MIT"})
+            row["used_by"].append({"crate": package})
+            (root / "COPYING").write_bytes(self.license_path.read_bytes())
+        tree = self.tree_output + "beta v1.0.0\n"
+        row["source_path"] = str(self.root / "build/COPYING")
+        _, manifest = notices.render(self.data, TARGET, tree)
+        self.assertEqual(manifest["license_texts"][0]["package_ids"], [self.package_id, package["id"]])
+        (self.root / "beta/COPYING").write_bytes(b"different holder")
+        with self.assertRaisesRegex(ValueError, "matching MIT license file for beta 1.0.0"):
+            notices.render(self.data, TARGET, tree)
 
     def test_unresolved_license_template_fails_closed(self):
         text = "Copyright (c) <year> <copyright holders>"
