@@ -970,7 +970,7 @@ impl AppRuntime {
             )
             .await
         } else {
-            client_relay_copy(
+            let copy = client_relay_copy(
                 src_resolved.adapter.as_ref(),
                 &src_ref,
                 dst_resolved.adapter.as_ref(),
@@ -982,8 +982,10 @@ impl AppRuntime {
                     resumable: resumable.as_ref(),
                     retry_policy: None,
                 },
-            )
-            .await
+            );
+            #[cfg(all(test, target_os = "linux"))]
+            let copy = super::remote_shortcuts::tests::observe_mount_copy(copy, progress_tx);
+            copy.await
         };
         let result = result
             .map_err(|error| relay_transfer_error(error, context.guidance))

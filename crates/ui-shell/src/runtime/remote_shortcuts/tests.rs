@@ -109,6 +109,26 @@ tokio::task_local! {
     pub(super) static STAGE_READY: Box<dyn Fn(Route) + Send + Sync>;
 }
 
+// Ordinary Copy owns its reader. Observe the first in-flight progress
+// between polls, without changing the route or racing a separate task.
+#[cfg(target_os = "linux")]
+pub(in crate::runtime) async fn observe_mount_copy<F: std::future::Future>(
+    copy: F,
+    progress: &watch::Sender<ProgressInfo>,
+) -> F::Output {
+    let mut copy = std::pin::pin!(copy);
+    let mut observed = false;
+    std::future::poll_fn(|cx| {
+        let result = copy.as_mut().poll(cx);
+        if !observed && result.is_pending() && progress.borrow().bytes_completed > 0 {
+            observed = true;
+            let _ = STAGE_READY.try_with(|hook| hook(Route::Mount));
+        }
+        result
+    })
+    .await
+}
+
 // Report actual EOF, not just admission: the local stage is still private.
 #[cfg(target_os = "linux")]
 pub(in crate::runtime) fn observe_eof(
@@ -171,32 +191,39 @@ async fn mapped_ssh_container() {
             let previous = Arc::downgrade(&connection.1);
             runtime.complete_job(&JobId(1));
             runtime.resume_move_connection(&JobId(9001), connection);
-            let downloaded = copy(9001, &remote, &download, 0).await.unwrap();
-            assert!(previous.upgrade().is_some(), "reconnected between files");
-            assert_eq!(rx.try_recv().unwrap(), Route::Download);
-            assert_eq!(fs::read(&download).unwrap(), payload);
-            assert!(downloaded.undoable);
-            runtime
-                .delete_copy_revision(
-                    &download,
-                    &downloaded.install_receipt.unwrap(),
-                    &runtime.backend_error_guidance(),
-                )
-                .await
-                .unwrap();
-            assert!(!download.exists());
+            for (job, expected) in [(9001, Route::Download), (3, Route::Mount)] {
+                if expected == Route::Mount {
+                    runtime.set_remote_transport_mappings(Vec::new());
+                }
+                let downloaded = copy(job, &remote, &download, 0).await.unwrap();
+                if job == 9001 {
+                    assert!(previous.upgrade().is_some(), "reconnected between files");
+                }
+                assert_eq!(rx.try_recv().unwrap(), expected);
+                assert_eq!(fs::read(&download).unwrap(), payload);
+                assert!(downloaded.undoable);
+                runtime
+                    .delete_copy_revision(
+                        &download,
+                        &downloaded.install_receipt.unwrap(),
+                        &runtime.backend_error_guidance(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(!download.exists());
+                runtime.complete_job(&JobId(job));
+            }
             uploaded.undoable
         })
         .await;
-    runtime.complete_job(&JobId(9001));
     // Exercise both directions with the stage still private. Remove the isolated
     // destination directory to model loss of the stage before publication.
-    let mut job = 10;
+    let mut job = 100;
     for (upload, src, parent) in [
         (true, &source, mount.as_path()),
         (false, &remote, local.path()),
     ] {
-        for (moving, ssh) in [(false, true), (true, true), (true, false)] {
+        for (moving, ssh) in [(false, true), (false, false), (true, true), (true, false)] {
             runtime.set_remote_transport_mappings(if ssh { vec![map.clone()] } else { Vec::new() });
             let expected = match (ssh, upload) {
                 (false, _) => Route::Mount,
