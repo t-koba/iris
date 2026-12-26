@@ -433,6 +433,19 @@ fn append_entries_respects_active_filter_projection() {
 }
 
 #[test]
+fn replace_entries_clears_the_double_click_tracker() {
+    let mut pane = PaneState::default();
+    pane.replace_entries(vec![tmp_entry("alpha.txt"), tmp_entry("bravo.txt")]);
+    pane.last_click_index = pane.visible_indices().first().copied();
+    pane.last_click_at = Some(std::time::Instant::now());
+
+    pane.replace_entries(vec![tmp_entry("bravo.txt"), tmp_entry("alpha.txt")]);
+
+    assert_eq!(pane.last_click_index, None);
+    assert_eq!(pane.last_click_at, None);
+}
+
+#[test]
 fn entry_projection_rebuilds_strictly_increasing_list_row_offsets() {
     let mut pane = PaneState::default();
     pane.replace_entries(vec![

@@ -468,6 +468,8 @@ impl PaneState {
         self.selected_indices.clear();
         self.selection_anchor_key = None;
         self.focused_index = None;
+        self.last_click_index = None;
+        self.last_click_at = None;
         self.entries = entries;
         self.facet_counts = FacetCounts::default();
         for entry in &self.entries {
