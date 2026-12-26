@@ -591,7 +591,27 @@ async fn retained_proposal_success_restores_after_restart() {
             BackendId("local-pin-src".into()),
         );
         let returned = source_root.path().join("returned.bin");
-        for interrupted in [true, false] {
+        let recovery = parent.join("moved.bin.iris-recovery");
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Outcome {
+            ShortRead,
+            Cancel,
+            Conflict,
+            Success,
+        }
+        use Outcome::*;
+        // Same held share and consent, with the SSH stream supplied or
+        // declined. Only the simulated stream can inject a short read.
+        for (mapped, outcome) in [
+            (true, ShortRead),
+            (true, Cancel),
+            (false, Cancel),
+            (true, Conflict),
+            (false, Conflict),
+            (true, Success),
+            (false, Success),
+        ] {
+            let control = TransferControl::new();
             let held = local
                 .reserve_move_destination(std::path::Path::new("returned.bin"))
                 .unwrap();
@@ -604,13 +624,25 @@ async fn retained_proposal_success_restores_after_restart() {
                         // Never consult the ordinary (possibly mis-mapped) name:
                         // only the fresh, identity-checked link may supply the stream.
                         assert_ne!(name, "moved.bin");
-                        let path = parent.join(name);
-                        let mut bytes = fs::read(&path).await.unwrap();
-                        assert_eq!(bytes.as_slice(), payload);
-                        assert!(fs::write(&path, b"changed").await.is_err());
                         opened.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if outcome == Conflict {
+                            fs::write(&returned, b"winner").await.unwrap();
+                        }
+                        let bytes = if mapped {
+                            let path = parent.join(name);
+                            let bytes = fs::read(&path).await.unwrap();
+                            assert_eq!(bytes.as_slice(), payload);
+                            assert!(fs::write(&path, b"changed").await.is_err());
+                            Some(bytes)
+                        } else {
+                            None
+                        };
+                        if outcome == Cancel {
+                            control.cancel();
+                        }
+                        let mut bytes = bytes?;
                         let length = bytes.len() as u64;
-                        if interrupted {
+                        if outcome == ShortRead {
                             bytes.pop();
                         }
                         Some(ReadHandle {
@@ -625,22 +657,25 @@ async fn retained_proposal_success_restores_after_restart() {
                 .await;
             assert!(opened.load(std::sync::atomic::Ordering::SeqCst));
             assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
-            if interrupted {
-                assert!(result.is_err());
-                assert!(!returned.exists());
-                assert_eq!(fs::read(&original).await.unwrap(), payload);
+            if outcome == Success {
+                assert!(result.unwrap().removed_pinned_source);
+                assert_eq!(fs::read(&returned).await.unwrap(), payload);
+                assert!(!original.exists());
+                assert_eq!(fs::read(&recovery).await.unwrap(), payload);
+                // Share originals are restored manually, never by reopening
+                // a persisted network path in the local recovery journal.
+                fs::rename(&recovery, &original).await.unwrap();
+                fs::remove_file(&returned).await.unwrap();
             } else {
-                result.unwrap();
+                assert!(result.is_err());
+                if outcome == Conflict {
+                    assert_eq!(fs::read(&returned).await.unwrap(), b"winner");
+                    fs::remove_file(&returned).await.unwrap();
+                }
             }
+            assert!(!returned.exists());
+            assert_eq!(fs::read(&original).await.unwrap(), payload);
         }
-        assert_eq!(fs::read(returned).await.unwrap(), payload);
-        assert!(!original.exists());
-        assert_eq!(
-            fs::read(parent.join("moved.bin.iris-recovery"))
-                .await
-                .unwrap(),
-            payload
-        );
     }
     drop(store);
     let store = JobStore::open(&source_root.path().join("jobs.sqlite")).unwrap();
