@@ -507,6 +507,7 @@ pub(crate) struct BackendErrorGuidance {
     drive_source_move_unsupported: String,
     drive_existing_target_move_unsupported: String,
     link_unsupported: String,
+    unsafe_merge: String,
     cross_backend_move_unsupported: String,
     conflict: String,
     internal: String,
@@ -532,6 +533,7 @@ impl BackendErrorGuidance {
             drive_existing_target_move_unsupported: tr(
                 "backend-error-drive-existing-target-move-unsupported",
             ),
+            unsafe_merge: tr("backend-error-unsafe-merge"),
             link_unsupported: tr("backend-error-link-unsupported"),
             cross_backend_move_unsupported: tr("backend-error-cross-backend-move-unsupported"),
             conflict: tr("backend-error-conflict"),
@@ -581,10 +583,6 @@ async fn create_local_directory_if_missing(
     resolved: &ResolvedBackend,
     path: &Path,
 ) -> Result<Option<ObjectRef>, String> {
-    if tokio::fs::metadata(path).await.is_ok() {
-        return Ok(None);
-    }
-
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent", path.display()))?;

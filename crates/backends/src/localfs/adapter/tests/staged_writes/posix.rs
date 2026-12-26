@@ -153,9 +153,6 @@ async fn staged_overwrite_absent_racer_keeps_racer_metadata() {
 #[tokio::test]
 async fn staged_overwrite_refuses_symlink_swap_and_cleans_staging() {
     let temp = TempDir::new().expect("tempdir");
-    let backend_id = BackendId("overwrite-symlink-race-test".into());
-    let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
-    let destination = file_ref(&backend_id, "dst.txt");
     let destination_path = temp.path().join("dst.txt");
     let target_path = temp.path().join("target.txt");
     std::fs::write(&destination_path, b"original bytes").expect("destination");
@@ -173,10 +170,6 @@ async fn staged_overwrite_refuses_symlink_swap_and_cleans_staging() {
     .await
     .expect("worker")
     .map(|_| ());
-    // The adapter-level streamed path keeps following a symlink that already
-    // exists at selection time; this test covers the opposite race where a
-    // regular file (or absent entry) selected for staging becomes a link.
-    let _ = (adapter, destination);
     assert!(
         result.is_err(),
         "staged commit over a swapped-in symlink must fail closed"
@@ -258,7 +251,7 @@ async fn staged_overwrite_refuses_directory_swap_and_cleans_staging() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn streamed_overwrite_keeps_following_existing_symlink() {
+async fn streamed_overwrite_refuses_existing_symlink() {
     let temp = TempDir::new().expect("tempdir");
     let backend_id = BackendId("overwrite-symlink-test".into());
     let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
@@ -276,7 +269,7 @@ async fn streamed_overwrite_keeps_following_existing_symlink() {
             ConflictResolution::Overwrite,
         )
         .await
-        .expect("overwrite the followed target");
+        .expect_err("must not overwrite the linked target");
 
     assert!(std::fs::symlink_metadata(&destination_path)
         .expect("destination metadata")
@@ -287,8 +280,8 @@ async fn streamed_overwrite_keeps_following_existing_symlink() {
         Path::new("target.txt")
     );
     assert_eq!(
-        std::fs::read(&target_path).expect("followed target contents"),
-        b"replacement bytes"
+        std::fs::read(&target_path).expect("linked target contents"),
+        b"original bytes"
     );
 }
 

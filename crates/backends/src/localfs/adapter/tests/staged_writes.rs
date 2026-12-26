@@ -394,11 +394,14 @@ async fn existing_targets_obey_conflicts_for_every_mutation() {
             ConflictResolution::Rename,
             ConflictResolution::Overwrite,
         ] {
-            // Overwrite's historical symlink-following behavior for writes is unchanged.
-            if target == Target::DanglingSymlink && matches!(mode, ConflictResolution::Overwrite) {
-                continue;
-            }
             for operation in ["write", "stream", "clone-copy", "byte-copy", "move"] {
+                // A native rename can replace a link entry without following it.
+                if target == Target::DanglingSymlink
+                    && matches!(mode, ConflictResolution::Overwrite)
+                    && operation == "move"
+                {
+                    continue;
+                }
                 let temp = TempDir::new().expect("tempdir");
                 let backend_id = BackendId("conflict-test".into());
                 let mut adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());

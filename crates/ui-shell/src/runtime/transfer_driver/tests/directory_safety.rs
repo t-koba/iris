@@ -174,6 +174,41 @@ async fn remote_directory_destination_uses_backend_and_path_components() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn overwrite_merge_does_not_follow_a_nested_destination_link() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("src");
+    let dst = temp.path().join("dst");
+    let archive = temp.path().join("archive");
+    std::fs::create_dir_all(src.join("nested")).unwrap();
+    std::fs::create_dir(&dst).unwrap();
+    std::fs::create_dir(&archive).unwrap();
+    std::fs::write(src.join("nested/file"), b"new").unwrap();
+    std::fs::write(archive.join("file"), b"original").unwrap();
+    std::os::unix::fs::symlink(&archive, dst.join("nested")).unwrap();
+    let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+    let error = Arc::clone(&runtime)
+        .apply_pending_item(
+            JobId(1),
+            0,
+            PendingFileItem::new(local_ref(&src), dst.to_string_lossy().into_owned()),
+            false,
+            ConflictResolution::Overwrite,
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains(&runtime.backend_error_guidance().unsafe_merge),
+        "{error:?}"
+    );
+    assert_eq!(std::fs::read(archive.join("file")).unwrap(), b"original");
+    assert_eq!(std::fs::read_link(dst.join("nested")).unwrap(), archive);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn folder_upload_never_expands_a_link_to_private_siblings() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("project");

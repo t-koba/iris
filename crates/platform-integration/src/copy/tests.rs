@@ -119,29 +119,23 @@ async fn stream_file_copy_preserves_bytes_and_mtime() {
 fn copy_paths_keep_their_existing_permission_semantics() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    for through_symlink in [false, true] {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let src = temp.path().join("src");
-        let target = temp.path().join("target");
-        let dst = temp.path().join("dst");
-        if through_symlink {
-            std::os::unix::fs::symlink(&target, &dst).unwrap();
-        }
-        std::fs::write(&src, b"contents").expect("source");
-        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o600))
-            .expect("source permissions");
-        std::fs::write(&dst, b"previous").expect("destination");
-        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o640))
-            .expect("destination permissions");
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("src");
+    let dst = temp.path().join("dst");
+    std::fs::write(&src, b"contents").expect("source");
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o600))
+        .expect("source permissions");
+    std::fs::write(&dst, b"previous").expect("destination");
+    std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o640))
+        .expect("destination permissions");
 
-        platform_copy_blocking(&src, &dst).expect("platform copy");
-        assert_eq!(std::fs::metadata(&dst).unwrap().mode() & 0o777, 0o600);
+    platform_copy_blocking(&src, &dst).expect("platform copy");
+    assert_eq!(std::fs::metadata(&dst).unwrap().mode() & 0o777, 0o600);
 
-        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o640))
-            .expect("reset destination permissions");
-        stream_file_copy_blocking(&src, &dst).expect("stream copy");
-        assert_eq!(std::fs::metadata(&dst).unwrap().mode() & 0o777, 0o640);
-    }
+    std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o640))
+        .expect("reset destination permissions");
+    stream_file_copy_blocking(&src, &dst).expect("stream copy");
+    assert_eq!(std::fs::metadata(&dst).unwrap().mode() & 0o777, 0o640);
 }
 
 #[cfg(unix)]
@@ -192,36 +186,21 @@ fn mode_probe_failure_does_not_leave_an_empty_destination() {
 
 #[cfg(unix)]
 #[test]
-fn dangling_symlink_mode_probe_uses_target_parent() {
-    use std::cell::Cell;
-    use std::os::unix::fs::MetadataExt;
-
+fn copy_never_creates_or_updates_a_link_target() {
     let temp = tempfile::tempdir().unwrap();
-    let link_parent = temp.path().join("links");
-    let target_parent = temp.path().join("targets");
-    std::fs::create_dir(&link_parent).unwrap();
-    std::fs::create_dir(&target_parent).unwrap();
-    let dst = link_parent.join("dst");
-    let target = target_parent.join("created");
-    std::os::unix::fs::symlink(&target, &dst).unwrap();
-    let sampled = Cell::new(0);
-    let mut sample = |path: &Path| {
-        assert_eq!(path, target, "sample the actual destination directory");
-        sampled.set(sampled.get() + 1);
-        default_creation_permissions(path)
-    };
-
-    let (file, permissions) =
-        open_destination_using(&dst, true, &mut sample).expect("create through dangling link");
-
-    assert_eq!(sampled.get(), 1);
-    assert!(permissions.is_some());
-    assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
-    assert_eq!(std::fs::metadata(&target).unwrap().mode() & 0o777, 0o600);
-    assert!(std::fs::symlink_metadata(&dst)
-        .unwrap()
-        .file_type()
-        .is_symlink());
+    let src = temp.path().join("src");
+    let dst = temp.path().join("dst");
+    let target = temp.path().join("target");
+    std::fs::write(&src, b"replacement").unwrap();
+    std::os::unix::fs::symlink("target", &dst).unwrap();
+    for copy in [platform_copy_blocking, stream_file_copy_blocking] {
+        assert!(copy(&src, &dst).is_err());
+        assert!(!target.exists());
+        std::fs::write(&target, b"private").unwrap();
+        assert!(copy(&src, &dst).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"private");
+        std::fs::remove_file(&target).unwrap();
+    }
 }
 
 #[cfg(unix)]
@@ -230,42 +209,33 @@ fn streaming_permissions_follow_open_result_not_preflight() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     for existed_at_preflight in [false, true] {
-        for through_symlink in [false, true] {
-            let temp = tempfile::tempdir().unwrap();
-            let src = temp.path().join("src");
-            let dst = temp.path().join("dst");
-            let target = temp.path().join("target");
-            std::fs::write(&src, b"contents").unwrap();
-            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o700)).unwrap();
-            std::fs::write(&target, b"previous").unwrap();
-            let default_mode = std::fs::metadata(&target).unwrap().mode() & 0o7777;
-            if !existed_at_preflight {
-                std::fs::remove_file(&target).unwrap();
-            }
-            if through_symlink {
-                std::os::unix::fs::symlink("target", &dst).unwrap();
-            }
-            let path = if through_symlink { &dst } else { &target };
-            assert_eq!(
-                ensure_distinct_files(&src, path).unwrap(),
-                existed_at_preflight
-            );
-
-            let expected = if existed_at_preflight {
-                std::fs::remove_file(&target).unwrap();
-                default_mode
-            } else {
-                std::fs::write(&target, b"concurrent destination").unwrap();
-                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
-                0o600
-            };
-            copy_open_handles_after_preflight(&src, path, false, std::io::copy).unwrap();
-            assert_eq!(std::fs::read(path).unwrap(), b"contents");
-            assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, expected);
-            if through_symlink {
-                assert!(std::fs::symlink_metadata(&dst).unwrap().is_symlink());
-            }
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let target = temp.path().join("target");
+        std::fs::write(&src, b"contents").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&target, b"previous").unwrap();
+        let default_mode = std::fs::metadata(&target).unwrap().mode() & 0o7777;
+        if !existed_at_preflight {
+            std::fs::remove_file(&target).unwrap();
         }
+        let path = &target;
+        assert_eq!(
+            ensure_distinct_files(&src, path).unwrap(),
+            existed_at_preflight
+        );
+
+        let expected = if existed_at_preflight {
+            std::fs::remove_file(&target).unwrap();
+            default_mode
+        } else {
+            std::fs::write(&target, b"concurrent destination").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+            0o600
+        };
+        copy_open_handles_after_preflight(&src, path, false, std::io::copy).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"contents");
+        assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, expected);
     }
 }
 
@@ -301,73 +271,54 @@ fn new_copy_destinations_are_private_until_success_under_umask() {
         (platform_copy_blocking as fn(&Path, &Path) -> _, true),
         (stream_file_copy_blocking, false),
     ] {
-        for link_kind in ["direct", "relative", "absolute"] {
-            let temp = tempfile::tempdir().unwrap();
-            let src = temp.path().join("src");
-            let dst = temp.path().join("dst");
-            let target = temp.path().join("target");
-            std::fs::write(&src, b"contents").unwrap();
-            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644)).unwrap();
-            match link_kind {
-                "relative" => std::os::unix::fs::symlink("target", &dst).unwrap(),
-                "absolute" => std::os::unix::fs::symlink(&target, &dst).unwrap(),
-                _ => {}
-            }
-            let inode_path = if link_kind == "direct" { &dst } else { &target };
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        std::fs::write(&src, b"contents").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Check the open boundary itself, not just the later copy callback:
+        // a post-open chmod cannot revoke already-open group/other handles.
+        let (file, permissions) = open_destination(&dst, !copy_permissions).unwrap();
+        assert_eq!(file.metadata().unwrap().mode() & 0o7777, 0o600 & !mask);
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().mode() & 0o7777,
+            0o600 & !mask
+        );
+        assert_eq!(
+            permissions.map(|permissions| permissions.mode() & 0o7777),
+            (!copy_permissions).then_some(0o666 & !mask)
+        );
+        drop(file);
+        std::fs::remove_file(&dst).unwrap();
 
-            // Check the open boundary itself, not just the later copy callback:
-            // a post-open chmod cannot revoke already-open group/other handles.
-            let (file, permissions) = open_destination(&dst, !copy_permissions).unwrap();
-            assert_eq!(file.metadata().unwrap().mode() & 0o7777, 0o600 & !mask);
-            assert_eq!(
-                std::fs::metadata(&dst).unwrap().mode() & 0o7777,
-                0o600 & !mask
-            );
-            assert_eq!(
-                permissions.map(|permissions| permissions.mode() & 0o7777),
-                (!copy_permissions).then_some(0o666 & !mask)
-            );
-            drop(file);
-            std::fs::remove_file(inode_path).unwrap();
-
-            let error =
-                copy_open_handles_after_preflight(&src, &dst, copy_permissions, |_, target| {
-                    assert_eq!(target.metadata()?.len(), 0);
-                    assert_eq!(target.metadata()?.mode() & 0o7777, 0o600 & !mask);
-                    target.write_all(b"partial")?;
-                    assert_eq!(target.metadata()?.mode() & 0o7777, 0o600 & !mask);
-                    Err(io::Error::other("simulated copy failure"))
-                })
-                .expect_err("copy must fail after writing partial data");
-            assert!(matches!(error, PlatformCopyError::Io(ref e)
+        let error = copy_open_handles_after_preflight(&src, &dst, copy_permissions, |_, target| {
+            assert_eq!(target.metadata()?.len(), 0);
+            assert_eq!(target.metadata()?.mode() & 0o7777, 0o600 & !mask);
+            target.write_all(b"partial")?;
+            assert_eq!(target.metadata()?.mode() & 0o7777, 0o600 & !mask);
+            Err(io::Error::other("simulated copy failure"))
+        })
+        .expect_err("copy must fail after writing partial data");
+        assert!(matches!(error, PlatformCopyError::Io(ref e)
                 if e.to_string() == "simulated copy failure"));
-            assert_eq!(std::fs::read(&dst).unwrap(), b"partial");
-            assert_eq!(
-                std::fs::metadata(&dst).unwrap().mode() & 0o7777,
-                0o600 & !mask
-            );
-            std::fs::remove_file(inode_path).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"partial");
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().mode() & 0o7777,
+            0o600 & !mask
+        );
+        std::fs::remove_file(&dst).unwrap();
 
-            assert_eq!(copy(&src, &dst).unwrap(), 8);
-            assert_eq!(std::fs::read(&dst).unwrap(), b"contents");
-            assert_eq!(
-                std::fs::metadata(&dst).unwrap().mode() & 0o7777,
-                if copy_permissions {
-                    0o644
-                } else {
-                    0o666 & !mask
-                }
-            );
-            if link_kind != "direct" {
-                assert!(std::fs::symlink_metadata(&dst).unwrap().is_symlink());
-                assert_eq!(std::fs::read(&target).unwrap(), b"contents");
+        assert_eq!(copy(&src, &dst).unwrap(), 8);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"contents");
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().mode() & 0o7777,
+            if copy_permissions {
+                0o644
+            } else {
+                0o666 & !mask
             }
-            // Sampling default permissions must not leave temporary files behind.
-            assert_eq!(
-                std::fs::read_dir(temp.path()).unwrap().count(),
-                if link_kind == "direct" { 2 } else { 3 }
-            );
-        }
+        );
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 2);
     }
 }
 

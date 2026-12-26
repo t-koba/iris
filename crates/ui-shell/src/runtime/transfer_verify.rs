@@ -11,15 +11,20 @@ impl AppRuntime {
         resolution: &ConflictResolution,
         guidance: &BackendErrorGuidance,
     ) -> Result<Option<ObjectRef>, String> {
+        if !self.is_virtual_display_path(&path.to_string_lossy()) {
+            // Check the entry itself at each level, including mounted shares. A
+            // cached stat of the target cannot authorize writing children here.
+            match tokio::fs::symlink_metadata(path).await {
+                Ok(meta) if meta.is_dir() && !is_reparse_directory(&meta) => return Ok(None),
+                Ok(_) => return Err(guidance.unsafe_merge.clone()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            return create_local_directory_if_missing(resolved, path).await;
+        }
         let create_only = matches!(resolution, ConflictResolution::Fail) && resolved.is_webdav();
         if !create_only && self.path_exists(path, guidance).await? {
             return Ok(None);
-        }
-
-        if resolved.kind == VolumeKind::Local
-            && !self.is_virtual_display_path(path.to_string_lossy().as_ref())
-        {
-            return create_local_directory_if_missing(resolved, path).await;
         }
 
         let parent = path

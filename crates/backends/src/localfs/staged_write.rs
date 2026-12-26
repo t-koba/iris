@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Staged writes own an exclusively created sibling directory and commit only after the stream completes.
-/// Streamed regular-file overwrites stage; copy and existing-symlink overwrite paths remain direct.
+/// Streamed regular-file overwrites stage; links are never opened through to their targets.
 /// Drop removes owned staging on errors and cancelled futures.
 ///
 /// Existing regular files are updated in place so their mode, ACLs, xattrs and
@@ -42,6 +42,17 @@ pub(super) struct WriteDestination {
 impl WriteDestination {
     pub(super) fn new(dst: &Path, resolution: &ConflictResolution) -> Result<Self, BackendError> {
         if matches!(resolution, ConflictResolution::Overwrite) {
+            match std::fs::symlink_metadata(dst) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(meta) if meta.is_symlink() => return Err(conflict_for(&dst.to_string_lossy())),
+                Ok(_) => {
+                    return Err(BackendError::Internal(Box::new(std::io::Error::other(
+                        "not a regular file",
+                    ))))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(BackendError::Internal(Box::new(error))),
+            }
             return Ok(Self {
                 path: dst.to_path_buf(),
                 staging_dir: None,
@@ -617,8 +628,8 @@ fn copy_staged_into_verified(
     expected: &StableId,
 ) -> Result<(), BackendError> {
     let mut staged = std::fs::File::open(src).map_err(|e| BackendError::Internal(Box::new(e)))?;
-    let mut target =
-        open_destination_nofollow(dst).map_err(|e| BackendError::Internal(Box::new(e)))?;
+    let mut target = iris_platform_integration::copy::open_destination_nofollow(dst, false)
+        .map_err(|e| BackendError::Internal(Box::new(e)))?;
     let metadata = target
         .metadata()
         .map_err(|e| BackendError::Internal(Box::new(e)))?;
@@ -669,8 +680,8 @@ fn copy_staged_into_verified(
 /// commit atomic, so an I/O error during commit can leave partial new contents.
 fn copy_staged_into_place(src: &Path, dst: &Path) -> Result<(), BackendError> {
     let mut staged = std::fs::File::open(src).map_err(|e| BackendError::Internal(Box::new(e)))?;
-    let mut target =
-        open_destination_nofollow(dst).map_err(|e| BackendError::Internal(Box::new(e)))?;
+    let mut target = iris_platform_integration::copy::open_destination_nofollow(dst, false)
+        .map_err(|e| BackendError::Internal(Box::new(e)))?;
     let metadata = target
         .metadata()
         .map_err(|e| BackendError::Internal(Box::new(e)))?;
@@ -696,43 +707,6 @@ fn copy_staged_into_place(src: &Path, dst: &Path) -> Result<(), BackendError> {
         .map_err(|e| BackendError::Internal(Box::new(e)))?;
     std::io::copy(&mut staged, &mut target).map_err(|e| BackendError::Internal(Box::new(e)))?;
     Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open_destination_nofollow(dst: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    #[cfg(target_os = "linux")]
-    const NOFOLLOW: i32 = 0o400000;
-    #[cfg(target_os = "macos")]
-    const NOFOLLOW: i32 = 0x100;
-    #[cfg(target_os = "linux")]
-    const NONBLOCK: i32 = 0o4000;
-    #[cfg(target_os = "macos")]
-    const NONBLOCK: i32 = 0x0004;
-    // O_NONBLOCK prevents an adversarial FIFO replacement from hanging this
-    // synchronous commit; it has no effect on regular-file I/O.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(NOFOLLOW | NONBLOCK)
-        .open(dst)
-}
-
-#[cfg(windows)]
-fn open_destination_nofollow(dst: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(dst)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn open_destination_nofollow(_dst: &Path) -> std::io::Result<std::fs::File> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "staged overwrite safety is unavailable on this platform",
-    ))
 }
 
 pub(super) fn install_with_conflict(

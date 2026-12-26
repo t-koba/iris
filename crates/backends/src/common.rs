@@ -145,12 +145,8 @@ pub(crate) fn create_file_for_write(
     path: &Path,
     content_length: Option<u64>,
 ) -> Result<std::fs::File, std::io::Error> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-
-    // FILE_FLAG_SEQUENTIAL_SCAN only hints the read-side cache manager, so write-only handles skip it.
-
-    let file = options.open(path)?;
+    let file = iris_platform_integration::copy::open_destination_nofollow(path, true)?;
+    file.set_len(0)?;
     apply_platform_write_hints(&file);
 
     // Preallocate when the size is known to avoid fragmentation.

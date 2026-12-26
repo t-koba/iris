@@ -109,7 +109,14 @@ impl AppRuntime {
         // rsync/SFTP happily merge a source folder into an existing destination folder.
         // Fresh batches and Undo/Redo replay alike must leave directories to the per-item
         // path, which records creation as the condition for journaling them.
-        if items.iter().any(batch_source_requires_individual_transfer) {
+        // Batch clients can follow an existing destination link on download.
+        if items.iter().any(|item| {
+            batch_source_requires_individual_transfer(item)
+                || match std::fs::symlink_metadata(&item.destination_path) {
+                    Ok(meta) => !meta.is_file(),
+                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                }
+        }) {
             return Ok(None);
         }
 

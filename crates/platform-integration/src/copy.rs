@@ -187,10 +187,42 @@ fn copy_open_handles_after_preflight(
     Ok(copied)
 }
 
-/// Open without truncation; on Unix, create privately in the open syscall. `create_new`
-/// refuses symlinks, so follow a dangling link only after ordinary opening found
-/// no target. A race that wins both open attempts fails closed rather than spinning;
-/// writes and permission changes wait for the caller's handle-identity check.
+/// Open a regular write destination without following a final link or truncating
+/// before inspecting the actual handle. Never block waiting for a FIFO reader.
+pub fn open_destination_nofollow(dst: &Path, create: bool) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(create);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    if !cfg!(any(unix, windows)) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let file = options.open(dst)?;
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
 fn open_destination(
     dst: &Path,
     preserve_creation_permissions: bool,
@@ -210,23 +242,11 @@ fn open_destination_using(
     #[cfg(not(unix))]
     let _ = sample_default_permissions;
 
-    let open_existing = || std::fs::OpenOptions::new().write(true).open(dst);
+    let open_existing = || open_destination_nofollow(dst, false);
     match open_existing() {
         Ok(file) => return Ok((file, None)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
-    }
-
-    // A dangling symlink's target determines where the eventual file is created.
-    // Sample the default mode in that directory, not beside the link, which may be
-    // searchable but not writable even when the target directory is writable.
-    #[cfg(unix)]
-    if let Some(target) = symlink_target(dst)? {
-        return open_destination_using(
-            &target,
-            preserve_creation_permissions,
-            sample_default_permissions,
-        );
     }
 
     let mut options = std::fs::OpenOptions::new();
@@ -250,39 +270,11 @@ fn open_destination_using(
 
     match options.open(dst) {
         Ok(file) => Ok((file, creation_permissions)),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => match open_existing() {
-            Ok(file) => Ok((file, None)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => match symlink_target(dst)? {
-                Some(target) => open_destination_using(
-                    &target,
-                    preserve_creation_permissions,
-                    sample_default_permissions,
-                ),
-                None => Err(error),
-            },
-            Err(error) => Err(error),
-        },
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            open_existing().map(|file| (file, None))
+        }
         Err(error) => Err(error),
     }
-}
-
-/// Resolve a symlink target without requiring it to exist. Callers use this
-/// only after opening through the original path reports `NotFound`.
-fn symlink_target(path: &Path) -> io::Result<Option<std::path::PathBuf>> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if !metadata.file_type().is_symlink() {
-        return Ok(None);
-    }
-    let target = std::fs::read_link(path)?;
-    Ok(Some(if target.is_absolute() {
-        target
-    } else {
-        path.parent().unwrap_or_else(|| Path::new("")).join(target)
-    }))
 }
 
 /// Measure the kernel's default file mode without changing the process umask.
