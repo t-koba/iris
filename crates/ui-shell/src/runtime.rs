@@ -372,6 +372,7 @@ pub struct AppRuntime {
     cache_encryption_policy: Mutex<CacheEncryptionPolicy>,
     direct_thumbnail: Mutex<DirectThumbnailLimits>,
     thumbnail_cache_writes: AtomicU64,
+    media_workers: Arc<media_worker::MediaWorkers>,
     #[cfg(target_os = "linux")]
     shared_thumbnail_base: Option<PathBuf>,
     known_remote_paths: Mutex<KnownRemotePaths>,

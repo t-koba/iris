@@ -3,10 +3,13 @@
 use super::thumbnail_bridge::ThumbnailGenerationError as Error;
 use iris_core_domain::types::thumbnail::{ImageFormat, ThumbnailResult, ThumbnailSource};
 use iris_thumb_preview::{pdf, video};
+use std::collections::HashMap;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::Duration;
+use std::time::SystemTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
@@ -61,21 +64,48 @@ fn serve() -> io::Result<()> {
     output.flush()
 }
 
-impl Media {
+// Shared by metadata and thumbnail requests for this runtime only. Don't
+// retry a crashing decoder on every visit, but forget a replaced revision.
+#[derive(Default)]
+pub(super) struct MediaWorkers {
+    failures: Mutex<HashMap<PathBuf, (u64, SystemTime)>>,
+}
+
+impl MediaWorkers {
     // Called only on the blocking pool, after hydration and cache checks.
     fn request(
-        self,
+        &self,
+        media: Media,
         path: &Path,
         size: Option<u32>,
         cancel: &CancellationToken,
     ) -> Result<(Option<u64>, Vec<u8>), Error> {
+        let revision = path
+            .metadata()
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+        if let Some(stamp) = revision {
+            let mut failed = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+            if failed.get(path) == Some(&stamp) {
+                return Err(Error::Failed("previous media worker failure".into()));
+            }
+            failed.remove(path);
+        }
+        let remember = || {
+            if let Some(stamp) = revision {
+                self.failures
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(path.to_owned(), stamp);
+            }
+        };
         let timeout = std::env::var("IRIS_MEDIA_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|n| *n > 0)
             .unwrap_or(30);
         let run = async {
-            let request = serde_json::to_vec(&(self, path, size))?;
+            let request = serde_json::to_vec(&(media, path, size))?;
             let mut child = tokio::process::Command::new(std::env::current_exe()?)
                 .arg(MODE)
                 .stdin(Stdio::piped())
@@ -100,6 +130,7 @@ impl Media {
                 .read_to_end(&mut bytes)
                 .await?;
             if bytes.len() as u64 > limit || !child.wait().await?.success() {
+                remember();
                 return Err(io::Error::other("media worker failed"));
             }
             let end = bytes
@@ -115,24 +146,30 @@ impl Media {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Canceled),
                 result = tokio::time::timeout(Duration::from_secs(timeout.into()), run) => {
-                    result.map_err(|_| Error::Failed("media worker timed out".into()))?
+                    result.map_err(|_| { remember(); Error::Failed("media worker timed out".into()) })?
                         .map_err(|error| Error::Failed(error.to_string()))
                 }
             }
         })
     }
 
-    pub(super) fn metadata(self, path: &Path, cancel: &CancellationToken) -> Option<u64> {
-        self.request(path, None, cancel).ok()?.0
+    pub(super) fn metadata(
+        &self,
+        media: Media,
+        path: &Path,
+        cancel: &CancellationToken,
+    ) -> Option<u64> {
+        self.request(media, path, None, cancel).ok()?.0
     }
 
     pub(super) fn thumbnail(
-        self,
+        &self,
+        media: Media,
         path: &Path,
         size: u32,
         cancel: &CancellationToken,
     ) -> Result<ThumbnailResult, Error> {
-        let (value, data) = self.request(path, Some(size), cancel)?;
+        let (value, data) = self.request(media, path, Some(size), cancel)?;
         let (width, height) =
             image::ImageReader::with_format(io::Cursor::new(&data), image::ImageFormat::Jpeg)
                 .into_dimensions()
@@ -140,13 +177,13 @@ impl Media {
         if width.max(height) > size || width.min(height) == 0 {
             return Err(Error::Failed("invalid worker dimensions".into()));
         }
-        let (source, page_count, duration_secs) = match self {
-            Self::Pdf => (
+        let (source, page_count, duration_secs) = match media {
+            Media::Pdf => (
                 ThumbnailSource::FullDecode,
                 value.and_then(|n| n.try_into().ok()),
                 None,
             ),
-            Self::Video => (ThumbnailSource::PartialDecode, None, value),
+            Media::Video => (ThumbnailSource::PartialDecode, None, value),
         };
         Ok(ThumbnailResult {
             data,
