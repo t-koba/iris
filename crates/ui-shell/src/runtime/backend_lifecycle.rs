@@ -242,7 +242,7 @@ impl AppRuntime {
     pub fn sync_mounted_backends(&self, volumes: &[MountedVolume]) {
         let active_mounts: HashSet<PathBuf> = volumes
             .iter()
-            .filter(|volume| matches!(volume.kind, VolumeKind::Smb | VolumeKind::Nfs))
+            .filter(|volume| volume.kind == VolumeKind::Nfs)
             .map(|volume| volume.mount_path.clone())
             .collect();
 
@@ -251,7 +251,7 @@ impl AppRuntime {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
-            .filter(|backend| matches!(backend.kind, VolumeKind::Smb | VolumeKind::Nfs))
+            .filter(|backend| backend.kind == VolumeKind::Nfs)
             .filter(|backend| !active_mounts.contains(&backend.root_path))
             .map(|backend| backend.root_path.clone())
             .collect();

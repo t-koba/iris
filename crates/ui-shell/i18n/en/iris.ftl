@@ -608,6 +608,7 @@ connections-webdav-url-label = HTTPS URL:
 connections-webdav-url-placeholder = https://server.example/dav/
 connections-open-auth-page = Open authorization page
 connections-cloud-dialog-title = Connect to Cloud Storage
+connections-mount-path-unsupported = Iris cannot open this mount because its path cannot be represented exactly.
 connections-internal-error = Internal error: { $error }
 connections-server-required = Enter a server address.
 connections-share-required = Enter a share name.

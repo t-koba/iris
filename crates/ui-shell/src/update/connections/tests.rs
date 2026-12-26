@@ -565,7 +565,19 @@ fn mount_refresh_keeps_native_smb_connections_in_the_volumes_group() {
         },
     );
 
-    sync_mounted_volume_group(&mut state, vec![volume("USB")]);
+    let volumes = vec![volume("USB")];
+    #[cfg(unix)]
+    let volumes = {
+        use std::os::unix::ffi::OsStrExt;
+        let mut invalid = volume("unrepresentable");
+        invalid
+            .mount_path
+            .push(std::ffi::OsStr::from_bytes(b"\xff"));
+        let mut volumes = volumes;
+        volumes.push(invalid);
+        volumes
+    };
+    sync_mounted_volume_group(&mut state, volumes);
 
     let groups = &state.sidebar_groups;
     assert_eq!(groups.len(), 1);

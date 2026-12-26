@@ -604,6 +604,7 @@ connections-webdav-url-label = HTTPS URL:
 connections-webdav-url-placeholder = https://server.example/dav/
 connections-open-auth-page = 認証ページを開く
 connections-cloud-dialog-title = クラウドストレージに接続
+connections-mount-path-unsupported = マウント先のパスを正確に表示できないため開けません。
 connections-internal-error = 内部エラー: { $error }
 connections-server-required = サーバーアドレスを入力してください。
 connections-share-required = 共有名を入力してください。

@@ -886,7 +886,8 @@ fn gvfs_volume_for_url(url: &str, kind: VolumeKind) -> Option<MountedVolume> {
         NETWORK_COMMAND_TIMEOUT,
     )
     .ok()?;
-    let local_path = String::from_utf8_lossy(&output.stdout)
+    let local_path = std::str::from_utf8(&output.stdout)
+        .ok()?
         .lines()
         .find_map(|line| line.trim().strip_prefix("local path:"))
         .map(|path| PathBuf::from(path.trim()))?;

@@ -14,10 +14,10 @@ enum DisplayBackendMatch {
 
 impl AppRuntime {
     pub(super) fn register_volume_backend(&self, volume: &MountedVolume) -> Option<BackendId> {
-        let backend_id = match volume.kind {
-            VolumeKind::Nfs => BackendId(format!("nfs:{}", volume.mount_path.display())),
-            _ => return None,
-        };
+        if volume.kind != VolumeKind::Nfs {
+            return None;
+        }
+        let backend_id = BackendId(format!("nfs:{}", volume.mount_path.to_str()?));
 
         let mut registered_backends = self
             .registered_backends
@@ -30,13 +30,10 @@ impl AppRuntime {
             return Some(backend_id);
         }
 
-        let adapter: Arc<dyn BackendAdapter> = match volume.kind {
-            VolumeKind::Nfs => Arc::new(LocalFsAdapter::nfs_mount(
-                volume.mount_path.clone(),
-                backend_id.clone(),
-            )),
-            _ => return None,
-        };
+        let adapter = Arc::new(LocalFsAdapter::nfs_mount(
+            volume.mount_path.clone(),
+            backend_id.clone(),
+        ));
 
         self.registry
             .lock()
@@ -49,8 +46,10 @@ impl AppRuntime {
             root_path: volume.mount_path.clone(),
             kind: volume.kind,
             display_name: volume.name.clone(),
-            root_stable_id: get_local_stable_id(&volume.mount_path)
-                .unwrap_or_else(|_| StableId(volume.mount_path.to_string_lossy().to_string())),
+            // Like local disks, mount routes need no inode at registration.
+            // Resolve actual file identities on access, never stat a potentially
+            // offline server under the registry lock on the UI thread.
+            root_stable_id: StableId("root".into()),
         });
         Some(backend_id)
     }

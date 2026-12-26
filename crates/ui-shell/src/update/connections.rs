@@ -635,12 +635,19 @@ pub fn perform_connect_network(state: &mut AppState) -> Task<Message> {
                     )
                 })?
                 .map_err(|error| error.to_string())?;
+                let path = mounted
+                    .mount_path
+                    .to_str()
+                    .ok_or_else(|| {
+                        tr_with_locale(locale, "connections-mount-path-unsupported", &[])
+                    })?
+                    .to_owned();
                 let _ = app_runtime()
                     .register_network_mount(&mounted.mount_path, to_mount_protocol(protocol));
 
                 Ok(SidebarItem {
                     name: display_name,
-                    path: mounted.mount_path.to_string_lossy().to_string(),
+                    path,
                     badge: "N".to_string(),
                     badge_color: [0.5, 0.5, 0.5, 1.0],
                     ejectable: false,
@@ -792,12 +799,14 @@ pub fn sync_mounted_volume_group(state: &mut AppState, volumes: Vec<MountedVolum
         .filter(|item| app_runtime().is_virtual_display_path(&item.path));
     group.items = volumes
         .into_iter()
-        .map(|volume| SidebarItem {
-            name: volume.name,
-            path: volume.mount_path.to_string_lossy().to_string(),
-            badge: "V".to_string(),
-            badge_color: [0.5, 0.5, 0.5, 1.0],
-            ejectable: volume.ejectable,
+        .filter_map(|volume| {
+            Some(SidebarItem {
+                name: volume.name,
+                path: volume.mount_path.into_os_string().into_string().ok()?,
+                badge: "V".to_string(),
+                badge_color: [0.5, 0.5, 0.5, 1.0],
+                ejectable: volume.ejectable,
+            })
         })
         .chain(native_connections)
         .collect();
