@@ -761,30 +761,10 @@ async fn with_remote_range_reader<T: Send + 'static>(
     decode: impl FnOnce(RemoteRangeReader, &Path, CancellationToken) -> T + Send + 'static,
 ) -> Result<T, BackendError> {
     let path = object.display_path.clone();
-    let cancel_token = cancel_token.clone();
-    let source = Arc::new(RemoteWindowSource::new(
-        backend,
-        object.clone(),
-        len,
-        tokio::runtime::Handle::current(),
-        Some(cancel_token.clone()),
-    ));
-    tokio::task::spawn_blocking(move || {
-        ensure_not_cancelled(&cancel_token)?;
-        let result = decode(
-            RemoteRangeReader::new(source.clone()),
-            Path::new(&path),
-            cancel_token.clone(),
-        );
-        // Demuxers and decoders can mask a callback failure despite returning a value.
-        if let Some(error) = source.take_error() {
-            return Err(error);
-        }
-        ensure_not_cancelled(&cancel_token)?;
-        Ok(result)
+    RemoteWindowSource::decode(backend, object, len, cancel_token, move |source, token| {
+        decode(RemoteRangeReader::new(source), Path::new(&path), token)
     })
     .await
-    .map_err(|error| BackendError::Internal(Box::new(io::Error::other(error.to_string()))))?
 }
 
 async fn generate_from_downloaded_temp_path(

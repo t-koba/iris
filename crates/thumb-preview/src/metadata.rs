@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImageMetadata {
@@ -83,24 +84,10 @@ pub async fn extract_image_metadata_from_backend(
         return Ok(ImageMetadata::default());
     };
 
-    let runtime_handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        extract_image_metadata_remote_blocking(backend, object, len, runtime_handle)
-    })
-    .await
-    .map_err(|error| {
-        BackendError::Internal(Box::new(std::io::Error::other(format!(
-            "metadata extraction task failed: {error}"
-        ))))
-    })
-}
-
-fn extract_image_metadata_remote_blocking(
-    backend: Arc<dyn BackendAdapter>,
-    object: ObjectRef,
-    len: u64,
-    runtime_handle: tokio::runtime::Handle,
-) -> ImageMetadata {
+    // Metadata is best effort: keep fields already parsed on a later range
+    // failure, but stop fetching when the selection no longer owns this probe.
+    let token = CancellationToken::new();
+    let _cancel = token.clone().drop_guard();
     #[cfg(feature = "raw-full")]
     let is_x3f = Path::new(&object.display_path)
         .extension()
@@ -109,21 +96,25 @@ fn extract_image_metadata_remote_blocking(
         backend,
         object,
         len,
-        runtime_handle,
-        None,
+        tokio::runtime::Handle::current(),
+        token,
     ));
-    let mut metadata = ImageMetadata::default();
-    #[cfg(feature = "raw-full")]
-    if is_x3f {
-        if let Some(header) = crate::raw::x3f_header_metadata(source.as_ref()) {
-            metadata.width = header.width;
-            metadata.height = header.height;
-            metadata.exif_entries = header.entries;
+    tokio::task::spawn_blocking(move || {
+        let mut metadata = ImageMetadata::default();
+        #[cfg(feature = "raw-full")]
+        if is_x3f {
+            if let Some(header) = crate::raw::x3f_header_metadata(source.as_ref()) {
+                metadata.width = header.width;
+                metadata.height = header.height;
+                metadata.exif_entries = header.entries;
+            }
         }
-    }
 
-    metadata.probe_image(RemoteRangeReader::new(source));
-    metadata
+        metadata.probe_image(RemoteRangeReader::new(source));
+        metadata
+    })
+    .await
+    .map_err(|error| BackendError::Internal(Box::new(std::io::Error::other(error))))
 }
 
 /// EXIF of an image file. For RAW files the container's own fields (image layout, embedded

@@ -288,8 +288,13 @@ async fn remote_pdf_ranges_use_one_stat_and_the_current_length() {
         let object = object.clone();
         let runtime = runtime.clone();
         tokio::task::spawn_blocking(move || {
-            let source =
-                RemoteWindowSource::new(reader_backend, object, current_size, runtime, None);
+            let source = RemoteWindowSource::new(
+                reader_backend,
+                object,
+                current_size,
+                runtime,
+                CancellationToken::new(),
+            );
             assert_eq!(source.read(len - 1, 1).unwrap(), b"w");
         })
         .await

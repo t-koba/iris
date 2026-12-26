@@ -165,29 +165,36 @@ pub fn extract_raw_thumbnail_with_hint(
     let ext = supported_raw_extension(file_path, extension_hint)?;
 
     let source = SourceFile::open(file_path)?;
-    let (candidate, container_orientation) = match ext.as_str() {
-        "cr3" => (extract_cr3_embedded_jpeg(&source, max_dimension)?, None),
+    embedded_thumbnail(&source, &ext, max_dimension, cancel_token)
+}
+
+fn embedded_thumbnail(
+    source: &impl BlockingBinaryReader,
+    ext: &str,
+    max_dimension: u32,
+    cancel_token: &CancellationToken,
+) -> Option<ThumbnailResult> {
+    let (candidate, container_orientation) = match ext {
+        "cr3" => (extract_cr3_embedded_jpeg(source, max_dimension)?, None),
         #[cfg(feature = "raw-full")]
-        "raf" => (extract_raf_embedded_jpeg(&source, max_dimension)?, None),
+        "raf" => (extract_raf_embedded_jpeg(source, max_dimension)?, None),
         #[cfg(feature = "raw-full")]
-        "x3f" => (extract_x3f_embedded_jpeg(&source, max_dimension)?, None),
+        "x3f" => (extract_x3f_embedded_jpeg(source, max_dimension)?, None),
         _ => (
-            extract_tiff_embedded_jpeg(&source, max_dimension)?,
-            extract_tiff_orientation(&source),
+            extract_tiff_embedded_jpeg(source, max_dimension)?,
+            extract_tiff_orientation(source),
         ),
     };
     if cancel_token.is_cancelled() {
         return None;
     }
 
-    debug!(
-        "extracted structured embedded JPEG preview from RAW: {:?} ({}x{})",
-        file_path, candidate.width, candidate.height
-    );
-
     let width = candidate.width;
     let height = candidate.height;
-    let jpeg = candidate.into_bytes(&source)?;
+    let jpeg = candidate.into_bytes(source)?;
+    if cancel_token.is_cancelled() {
+        return None;
+    }
     crate::jpeg::fit_existing_or_resize_jpeg(
         jpeg,
         width,
@@ -220,49 +227,10 @@ pub async fn extract_raw_thumbnail_from_backend(
     let Some(len) = backend.stat(object).await?.size else {
         return Ok(None);
     };
-    let found = with_blocking_remote_source(
-        backend,
-        object,
-        len,
-        |source| {
-            let candidate = match ext.as_str() {
-                "cr3" => extract_cr3_embedded_jpeg(source, max_dimension),
-                #[cfg(feature = "raw-full")]
-                "raf" => extract_raf_embedded_jpeg(source, max_dimension),
-                #[cfg(feature = "raw-full")]
-                "x3f" => extract_x3f_embedded_jpeg(source, max_dimension),
-                _ => extract_tiff_embedded_jpeg(source, max_dimension),
-            }?;
-            let (width, height) = (candidate.width, candidate.height);
-            let orientation = match ext.as_str() {
-                "cr3" => None,
-                #[cfg(feature = "raw-full")]
-                "raf" | "x3f" => None,
-                _ => extract_tiff_orientation(source),
-            };
-            Some((candidate.into_bytes(source)?, width, height, orientation))
-        },
-        cancel_token,
-    )?;
-    let Some((jpeg, width, height, container_orientation)) = found else {
-        return Ok(None);
-    };
-    ensure_not_cancelled(cancel_token)?;
-
-    debug!(
-        "extracted structured embedded JPEG preview from remote RAW: {} ({}x{})",
-        object.display_path, width, height
-    );
-
-    Ok(crate::jpeg::fit_existing_or_resize_jpeg(
-        jpeg,
-        width,
-        height,
-        max_dimension,
-        ThumbnailSource::EmbeddedPreview,
-        ThumbnailSource::EmbeddedPreview,
-        container_orientation,
-    ))
+    RemoteWindowSource::decode(backend, object, len, cancel_token, move |source, token| {
+        embedded_thumbnail(source.as_ref(), &ext, max_dimension, &token)
+    })
+    .await
 }
 
 fn ensure_not_cancelled(cancel_token: &CancellationToken) -> Result<(), BackendError> {
@@ -273,35 +241,6 @@ fn ensure_not_cancelled(cancel_token: &CancellationToken) -> Result<(), BackendE
         ))))
     } else {
         Ok(())
-    }
-}
-
-/// Runs `f` on a scoped thread, where blocking reads of the remote object are allowed.
-fn with_blocking_remote_source<T>(
-    backend: Arc<dyn BackendAdapter>,
-    object: &ObjectRef,
-    len: u64,
-    f: impl FnOnce(&RemoteWindowSource) -> T + Send,
-    cancel_token: &CancellationToken,
-) -> Result<T, BackendError>
-where
-    T: Send,
-{
-    let blocking = RemoteWindowSource::new(
-        backend,
-        object.clone(),
-        len,
-        tokio::runtime::Handle::current(),
-        Some(cancel_token.clone()),
-    );
-    let output = std::thread::scope(|scope| match scope.spawn(|| f(&blocking)).join() {
-        Ok(output) => output,
-        Err(payload) => std::panic::resume_unwind(payload),
-    });
-    if let Some(error) = blocking.take_error() {
-        Err(error)
-    } else {
-        Ok(output)
     }
 }
 

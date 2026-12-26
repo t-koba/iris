@@ -102,7 +102,7 @@ pub struct RemoteWindowSource {
     object: ObjectRef,
     len: u64,
     runtime_handle: tokio::runtime::Handle,
-    cancel_token: Option<CancellationToken>,
+    cancel_token: CancellationToken,
     cache: Mutex<WindowCache>,
     first_error: Mutex<Option<io::Error>>,
 }
@@ -113,7 +113,7 @@ impl RemoteWindowSource {
         object: ObjectRef,
         len: u64,
         runtime_handle: tokio::runtime::Handle,
-        cancel_token: Option<CancellationToken>,
+        cancel_token: CancellationToken,
     ) -> Self {
         Self {
             backend,
@@ -124,6 +124,42 @@ impl RemoteWindowSource {
             cache: Mutex::new(WindowCache::default()),
             first_error: Mutex::new(None),
         }
+    }
+
+    /// Run synchronous decoders off the executor. Dropping the caller stops
+    /// pending backend reads even if the blocking task has already started.
+    pub(crate) async fn decode<T: Send + 'static>(
+        backend: Arc<dyn BackendAdapter>,
+        object: &ObjectRef,
+        len: u64,
+        parent: &CancellationToken,
+        decode: impl FnOnce(Arc<Self>, CancellationToken) -> T + Send + 'static,
+    ) -> Result<T, BackendError> {
+        let token = parent.child_token();
+        let _cancel = token.clone().drop_guard();
+        let source = Arc::new(Self::new(
+            backend,
+            object.clone(),
+            len,
+            tokio::runtime::Handle::current(),
+            token.clone(),
+        ));
+        tokio::task::spawn_blocking(move || {
+            let check = || {
+                ensure_not_cancelled(&token, &source.object.display_path)
+                    .map_err(|error| BackendError::Internal(Box::new(error)))
+            };
+            check()?;
+            let output = decode(source.clone(), token.clone());
+            // A decoder may mask a callback failure despite returning a value.
+            if let Some(error) = source.take_error() {
+                return Err(error);
+            }
+            check()?;
+            Ok(output)
+        })
+        .await
+        .map_err(|error| BackendError::Internal(Box::new(io::Error::other(error))))?
     }
 
     /// The first read failure, if any.
@@ -180,7 +216,7 @@ impl RemoteWindowSource {
     // Callers bound the buffer to the bytes available from `offset`.
     fn read_windowed(&self, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
         while !buf.is_empty() {
-            ensure_not_cancelled(self.cancel_token.as_ref(), &self.object.display_path)?;
+            ensure_not_cancelled(&self.cancel_token, &self.object.display_path)?;
             let start = (offset % WINDOW_BYTES as u64) as usize;
             let window = self.window(offset - start as u64)?;
             let count = buf.len().min(window.len() - start);
@@ -240,7 +276,7 @@ impl RemoteWindowSource {
             let mut buf = Vec::with_capacity(len);
             let mut chunk = vec![0u8; REMOTE_READ_CHUNK_BYTES.min(len.max(1))];
             while buf.len() < len {
-                ensure_not_cancelled(self.cancel_token.as_ref(), path)?;
+                ensure_not_cancelled(&self.cancel_token, path)?;
                 let read_len = chunk.len().min(len - buf.len());
                 let bytes_read = reader.read(&mut chunk[..read_len]).await?;
                 if bytes_read == 0 {
@@ -257,14 +293,10 @@ impl RemoteWindowSource {
             Ok(buf)
         };
         self.runtime_handle.block_on(async {
-            if let Some(token) = &self.cancel_token {
-                tokio::select! {
-                    biased;
-                    _ = token.cancelled() => Err(cancellation_error(path)),
-                    result = fetch => result,
-                }
-            } else {
-                fetch.await
+            tokio::select! {
+                biased;
+                _ = self.cancel_token.cancelled() => Err(cancellation_error(path)),
+                result = fetch => result,
             }
         })
     }
@@ -287,8 +319,8 @@ fn cancellation_error(path: &str) -> io::Error {
     )
 }
 
-fn ensure_not_cancelled(cancel_token: Option<&CancellationToken>, path: &str) -> io::Result<()> {
-    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+fn ensure_not_cancelled(cancel_token: &CancellationToken, path: &str) -> io::Result<()> {
+    if cancel_token.is_cancelled() {
         Err(cancellation_error(path))
     } else {
         Ok(())
@@ -318,10 +350,20 @@ impl Read for RemoteRangeReader {
         let available = (self.source.len - self.position).min(buf.len() as u64) as usize;
         // PDFium's callback issues a single Read, not read_exact. Fill the requested buffer
         // across windows rather than returning a short read or issuing one oversized request.
-        self.source.record_error(
-            self.source
-                .read_windowed(self.position, &mut buf[..available]),
-        )?;
+        self.source
+            .record_error(
+                self.source
+                    .read_windowed(self.position, &mut buf[..available]),
+            )
+            .map_err(|error| {
+                // read_exact retries Interrupted forever. Preserve cancellation in
+                // take_error(), but signal a terminal read failure to the decoder.
+                if error.kind() == io::ErrorKind::Interrupted {
+                    io::Error::other(error)
+                } else {
+                    error
+                }
+            })?;
         self.position += available as u64;
         Ok(available)
     }
@@ -368,7 +410,7 @@ mod tests {
                 object("sample.pdf"),
                 backend.bytes.len() as u64,
                 runtime,
-                None,
+                CancellationToken::new(),
             ));
             let mut reader = RemoteRangeReader::new(source);
             let mut buf = vec![0; WINDOW_BYTES + 1];
@@ -408,12 +450,12 @@ mod tests {
                     object.clone(),
                     1,
                     runtime.clone(),
-                    Some(token),
+                    token,
                 ));
                 let error = RemoteRangeReader::new(source.clone())
                     .read(&mut [0])
                     .unwrap_err();
-                assert_eq!(error.kind(), kind);
+                assert_eq!(error.kind(), io::ErrorKind::Other);
                 assert!(error.to_string().contains(message));
                 assert!(
                     matches!(source.take_error(), Some(BackendError::Internal(recorded))
