@@ -2,6 +2,8 @@
 
 use super::prelude::*;
 use super::support::*;
+#[cfg(any(unix, windows))]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]
 fn default_key_auth_uses_the_configured_passphrase() {

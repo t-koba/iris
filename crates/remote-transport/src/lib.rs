@@ -1,4 +1,4 @@
-//! Read-only SFTP access through [`SftpClient`] and [`SftpAdapter`], plus direct transfers
+//! Read-only SFTP access through [`SftpClient`] and [`SftpAdapter`], including direct reads
 //! for SMB/NFS mount points mapped to SSH hosts.
 //!
 //! Auto-detection from the OS mount table only seeds suggestions; the user-edited table is the
@@ -9,9 +9,8 @@ use std::path::{Path, PathBuf};
 mod sftp;
 
 pub use sftp::{
-    execute_sftp_plan, SftpAdapter, SftpClient, SftpConnectionOptions, SftpDirCursor, SftpDirEntry,
-    SftpError, SftpMetadata, SftpStatusCode, SftpTransferDirection, SftpTransferEntry,
-    SftpTransferPlan, DEFAULT_SFTP_PIPELINE_DEPTH, MAX_SFTP_PIPELINE_DEPTH,
+    SftpAdapter, SftpClient, SftpConnectionOptions, SftpDirCursor, SftpDirEntry, SftpError,
+    SftpMetadata, SftpStatusCode,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

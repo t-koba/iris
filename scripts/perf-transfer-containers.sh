@@ -299,33 +299,28 @@ PY
   return 1
 }
 
-run_sftp_benchmarks() {
-  prepare_known_hosts
+read_sftp_fixture() {
+  local source="$1" remote="$2" output="$3"
+  # Use exact SFTP v3 seconds even when the container archive rounds timestamps.
+  find "$source" -type f -exec touch -t 202401011200.00 {} +
+  docker cp "$source" "$sftp_container:/home/iris$remote"
+  docker exec "$sftp_container" chmod -R a+rX "/home/iris$remote"
   (
     cd "$repo_root"
-    cargo run -p iris-remote-transport --release --example sftp_perf_transfer -- \
-      --host 127.0.0.1 --port "$sftp_port" --user iris --password iris \
-      --direction upload \
-      --local-path "$payload_root/large.bin" \
-      --remote-path /upload/large.bin
-    cargo run -p iris-remote-transport --release --example sftp_perf_transfer -- \
-      --host 127.0.0.1 --port "$sftp_port" --user iris --password iris \
-      --direction download \
-      --local-path "$work_root/sftp-download/large.bin" \
-      --remote-path /upload/large.bin
-    cargo run -p iris-remote-transport --release --example sftp_perf_transfer -- \
-      --host 127.0.0.1 --port "$sftp_port" --user iris --password iris \
-      --direction upload --dir \
-      --local-path "$payload_root/small-files" \
-      --remote-path /upload/small-files
-    cargo run -p iris-remote-transport --release --example sftp_perf_transfer -- \
-      --host 127.0.0.1 --port "$sftp_port" --user iris --password iris \
-      --direction download --dir \
-      --local-path "$work_root/sftp-download/small-files" \
-      --remote-path /upload/small-files
-    cmp "$payload_root/large.bin" "$work_root/sftp-download/large.bin"
-    diff -r "$payload_root/small-files" "$work_root/sftp-download/small-files"
+    IRIS_FIXTURE_USER=iris IRIS_FIXTURE_PASSWORD=iris \
+      cargo run -p iris-remote-transport --release --example sftp_perf_transfer -- \
+        "$sftp_port" "$source" "$remote" "$output"
   )
+}
+
+run_sftp_benchmarks() {
+  prepare_known_hosts
+  mkdir -p "$work_root/sftp-download"
+  for name in large.bin small-files; do
+    read_sftp_fixture "$payload_root/$name" "/upload/$name" "$work_root/sftp-download/$name"
+  done
+  cmp "$payload_root/large.bin" "$work_root/sftp-download/large.bin"
+  diff -r "$payload_root/small-files" "$work_root/sftp-download/small-files"
   if [[ "$sftp_security_smoke" == "1" ]]; then
     run_sftp_kex_fallback_smokes
   fi
@@ -342,16 +337,8 @@ run_sftp_kex_fallback_smokes() {
     remote_path="/upload/iris-kex-group${group}.txt"
     download_path="$work_root/sftp-kex-download/group${group}.txt"
     prepare_sftp_security_smoke "$kex"
-    (
-      cd "$repo_root"
-      cargo run -p iris-remote-transport --release --example sftp_perf_transfer -- \
-        --host 127.0.0.1 --port "$sftp_port" --user iris --password iris \
-        --direction upload --local-path "$smoke_payload" --remote-path "$remote_path"
-      cargo run -p iris-remote-transport --release --example sftp_perf_transfer -- \
-        --host 127.0.0.1 --port "$sftp_port" --user iris --password iris \
-        --direction download --local-path "$download_path" --remote-path "$remote_path"
-      cmp "$smoke_payload" "$download_path"
-    )
+    read_sftp_fixture "$smoke_payload" "$remote_path" "$download_path"
+    cmp "$smoke_payload" "$download_path"
   done
 }
 

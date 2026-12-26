@@ -1,52 +1,26 @@
-use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsStr;
 use std::future::Future;
 use std::io::{self, Cursor};
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 
-use russh_sftp::client::{RawSftpSession, SftpSession};
+use russh_sftp::client::RawSftpSession;
 use russh_sftp::protocol::{FileAttributes, Name, OpenFlags, StatusCode, VERSION};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::runtime::Handle as RuntimeHandle;
-use tokio::task::JoinSet;
-use tracing::debug;
-
-use crate::RemoteTransportMapping;
-
 mod adapter;
 mod connection;
-mod local_download;
-mod pipeline;
 
 pub use adapter::SftpAdapter;
-use connection::test_lease;
 pub use connection::SftpConnectionOptions;
-use connection::{
-    connect_ssh_with, open_sftp_channel, SftpConnectionLease, SftpTransferSession, SshHandle,
-    KEEPALIVE_SECS, SFTP_PIPELINE_CHUNK_BYTES,
-};
-use pipeline::*;
-
-#[cfg(all(test, unix))]
-use local_download::open_cap_directory_nofollow;
-#[cfg(test)]
-use local_download::validate_download_entry_name_on;
-use local_download::{
-    open_cap_child_dir, open_local_directory, open_local_download_root,
-    validate_download_entry_name, LocalStagingGuard,
-};
-
+use connection::{connect_ssh_with, open_sftp_channel, SshHandle, KEEPALIVE_SECS};
 pub use russh_sftp::client::error::Error as SftpError;
 pub use russh_sftp::protocol::{FileAttributes as SftpMetadata, StatusCode as SftpStatusCode};
 
 // SFTP v3 recommends support for packets carrying 32 KiB reads/writes.
 const SFTP_READ_CHUNK_BYTES: usize = 32 * 1024;
-pub const DEFAULT_SFTP_PIPELINE_DEPTH: usize = 8;
-pub const MAX_SFTP_PIPELINE_DEPTH: usize = 16;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -403,240 +377,6 @@ impl AsyncRead for SftpReader {
             }
         }
         Poll::Ready(Ok(()))
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SftpTransferDirection {
-    Upload,
-    Download,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SftpTransferEntry {
-    pub local_path: PathBuf,
-    pub remote_path: String,
-    pub is_dir: bool,
-}
-
-/// Overwrite-oriented batch transfer. Files are staged individually, not as one
-/// atomic directory transaction. Remote replacement requires the server's
-/// advertised OpenSSH POSIX-rename extension; standard SFTP rename is used only
-/// without replacement. Upload stages stay owner-only during payload writes and
-/// through close; final permissions are restored before publication. Existing
-/// regular-file rwx bits are preserved, not ownership, ACLs or privilege bits;
-/// symlink/non-regular targets are rejected. Lost publication replies are uncertain.
-#[derive(Clone, Debug)]
-pub struct SftpTransferPlan {
-    pub mapping: RemoteTransportMapping,
-    pub direction: SftpTransferDirection,
-    pub delete_sources: bool,
-    pub pipeline_depth: usize,
-    pub entries: Vec<SftpTransferEntry>,
-}
-
-// Ownership begins only after an exclusive OPEN is acknowledged. A lost OPEN
-// reply can leave staging data, but must never cause deletion of an unowned path.
-struct RemoteStagingFile {
-    session: Arc<SftpTransferSession>,
-    path: String,
-    handle: Option<String>,
-    owned: bool,
-}
-
-impl RemoteStagingFile {
-    // Use the owned handle until CLOSE, then the staging path. No uid/gid or
-    // non-portable ACL attributes are copied. These are observed POSIX modes,
-    // not protection against concurrent third-party metadata/path changes.
-    async fn mode(&self) -> Result<u32, String> {
-        let reply = match &self.handle {
-            Some(handle) => self.session.fstat(handle).await,
-            None => self.session.lstat(&self.path).await,
-        }
-        .map_err(|error| format!("failed to verify SFTP staging mode: {error}"))?;
-        reply
-            .attrs
-            .permissions
-            .map(|mode| mode & 0o7777)
-            .ok_or_else(|| "server did not report SFTP staging mode".into())
-    }
-
-    async fn set_mode(&self, mode: u32) -> Result<(), String> {
-        if self.mode().await? == mode {
-            return Ok(());
-        }
-        let mut attrs = FileAttributes::empty();
-        attrs.permissions = Some(mode);
-        match &self.handle {
-            Some(handle) => self.session.fsetstat(handle, attrs).await,
-            None => self.session.setstat(&self.path, attrs).await,
-        }
-        .map_err(|error| format!("failed to establish SFTP staging mode: {error}"))?;
-        if self.mode().await? != mode {
-            return Err("server did not establish the required SFTP staging mode".into());
-        }
-        Ok(())
-    }
-
-    async fn cleanup(&mut self, error: String) -> Result<(), String> {
-        // Final-mode restoration may have succeeded even if its reply or the
-        // subsequent verification/publication failed. Re-private best-effort
-        // before removal so failed cleanup need not leave readable payload.
-        let mut attrs = FileAttributes::empty();
-        attrs.permissions = Some(0o600);
-        let _ = self.session.setstat(&self.path, attrs).await;
-        let cleanup = self.session.remove(self.path.clone()).await;
-        self.owned = false;
-        match cleanup {
-            Ok(_) => Err(error),
-            Err(cleanup_error) => Err(format!(
-                "{error}; failed to clean SFTP staging file {}: {cleanup_error}",
-                self.path
-            )),
-        }
-    }
-}
-
-impl Drop for RemoteStagingFile {
-    fn drop(&mut self) {
-        if !self.owned {
-            return;
-        }
-        // Cancellation cannot await cleanup. Never publish from this task, and
-        // only remove the exclusively created sibling, not the destination.
-        let session = Arc::clone(&self.session);
-        let path = self.path.clone();
-        let handle = self.handle.take();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                if let Some(handle) = handle {
-                    let _ = session.close(handle).await;
-                }
-                let mut attrs = FileAttributes::empty();
-                attrs.permissions = Some(0o600);
-                let _ = session.setstat(&path, attrs).await;
-                let _ = session.remove(path).await;
-            });
-        }
-    }
-}
-
-#[derive(Default)]
-struct RemoteDirCreateCache {
-    attempted: HashSet<String>,
-}
-
-// Only entry boundaries are retryable: an in-flight transfer or source deletion
-// may have committed remotely even when its acknowledgement was lost.
-#[derive(Default)]
-struct SftpPlanProgress {
-    completed: usize,
-    entry_started: bool,
-}
-
-// Preserve readiness errors until the retry decision; server status text is not transport evidence.
-enum SftpPlanError {
-    Readiness(SftpError),
-    Operation(String),
-}
-
-impl SftpPlanError {
-    fn is_transport_failure(&self) -> bool {
-        matches!(self, Self::Readiness(SftpError::IO(_) | SftpError::Timeout))
-    }
-
-    fn into_string(self) -> String {
-        match self {
-            Self::Readiness(error) => {
-                format!("SFTP entry readiness check failed: {error}")
-            }
-            Self::Operation(error) => error,
-        }
-    }
-}
-
-impl From<String> for SftpPlanError {
-    fn from(error: String) -> Self {
-        Self::Operation(error)
-    }
-}
-
-impl SftpPlanProgress {
-    fn can_retry(&self, reused: bool, error: &SftpPlanError) -> bool {
-        reused && !self.entry_started && error.is_transport_failure()
-    }
-}
-
-pub async fn execute_sftp_plan(plan: &SftpTransferPlan) -> Result<(), String> {
-    plan.mapping.validate().map_err(|error| error.to_string())?;
-    if plan.entries.is_empty() {
-        return Ok(());
-    }
-    debug!(
-        mapping_id_hash = %iris_core_domain::observability::path_hash(&plan.mapping.id),
-        host_hash = %iris_core_domain::observability::path_hash(&plan.mapping.host),
-        entries = plan.entries.len(),
-        direction = ?plan.direction,
-        delete_sources = plan.delete_sources,
-        "sftp.execute_plan"
-    );
-
-    let options = SftpConnectionOptions::from(&plan.mapping);
-    let mut lease = match test_lease(&options, false) {
-        Some(lease) => lease?,
-        None => SftpConnectionLease::checkout(&options, &plan.mapping.id).await?,
-    };
-    let pipeline_depth = normalize_pipeline_depth(plan.pipeline_depth);
-    let mut progress = SftpPlanProgress::default();
-    let mut readiness_checked = lease.readiness_checked;
-    let mut result = execute_sftp_entries(
-        plan,
-        lease.session(),
-        lease.transfer_session(),
-        pipeline_depth,
-        &mut progress,
-        &mut readiness_checked,
-    )
-    .await;
-    if result
-        .as_ref()
-        .is_err_and(|error| progress.can_retry(lease.reused, error))
-    {
-        lease.close().await;
-        lease = match test_lease(&options, true) {
-            Some(lease) => lease?,
-            None => SftpConnectionLease::fresh(&options, &plan.mapping.id).await?,
-        };
-        readiness_checked = lease.readiness_checked;
-        result = execute_sftp_entries(
-            plan,
-            lease.session(),
-            lease.transfer_session(),
-            pipeline_depth,
-            &mut progress,
-            &mut readiness_checked,
-        )
-        .await;
-    }
-    if result.is_ok() {
-        lease.return_to_pool();
-    } else {
-        lease.close().await;
-    }
-
-    result.map_err(SftpPlanError::into_string)
-}
-
-fn normalize_pipeline_depth(requested: usize) -> usize {
-    requested.clamp(DEFAULT_SFTP_PIPELINE_DEPTH, MAX_SFTP_PIPELINE_DEPTH)
-}
-
-impl RemoteDirCreateCache {
-    fn pending_chain(&mut self, remote_path: &str) -> Vec<String> {
-        remote_dir_chain(remote_path)
-            .into_iter()
-            .filter(|dir| self.attempted.insert(dir.clone()))
-            .collect()
     }
 }
 

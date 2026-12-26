@@ -8,14 +8,11 @@ publish = false
 [dependencies]
 iris-core-domain = { workspace = true }
 iris-platform-integration = { workspace = true }
-cap-primitives = "4.0.3"
-cap-std = "4.0.3"
 russh = { workspace = true }
 russh-sftp = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-getrandom = { workspace = true }
-tempfile = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 iris-test-support.workspace = true

@@ -1,6 +1,6 @@
 # Iris — first public release
 
-Iris is a cross-platform file manager for local disks, network shares, and cloud storage. Browse local folders, NFS/SMB shares, SFTP, S3, pCloud, Google Drive, OneDrive, and HTTPS WebDAV in one workspace. Two panes, tabs, list/grid views, and virtual scrolling help with large folders; previews cover common photos, embedded RAW images, video, and PDFs. Search includes names, file details, GPS bounds, subfolders, and PDF text. On Windows, folder listings show sizes and dates from directory entries without opening each file; cloud-sync placeholders remain ordinary entries, not links. For copies from mounted shares to a local disk, enable the SFTP mapping only after checking that the mapped SSH folder contains the same files. Each file uses the normal conflict and Undo rules. Files in one copy job share the SSH connection; if login fails, Iris uses the mount for that mapping. Transfer logs omit raw SSH diagnostics.
+Iris is a cross-platform file manager for local disks, network shares, and cloud storage. Browse local folders, NFS/SMB shares, SFTP, S3, pCloud, Google Drive, OneDrive, and HTTPS WebDAV in one workspace. Two panes, tabs, list/grid views, and virtual scrolling help with large folders; previews cover common photos, embedded RAW images, video, and PDFs. Search includes names, file details, GPS bounds, subfolders, and PDF text. On Windows, folder listings show sizes and dates from directory entries without opening each file; cloud-sync placeholders remain ordinary entries, not links. For copies from mounted shares to a local disk, enable the SFTP mapping only after checking that the mapped SSH folder contains the same files. Each file uses the normal conflict and Undo rules. Files in one copy job share the SSH connection; if login fails, Iris uses the mount for that mapping. Iris only reads through SFTP and omits raw SSH diagnostics from transfer logs.
 
 ## Downloads
 
@@ -22,7 +22,7 @@ This is Iris's first public release. Native screen-reader support is not availab
 
 ## 日本語
 
-Iris は、ローカルディスク、ネットワーク共有、クラウドストレージを一つの画面で扱うクロスプラットフォームのファイルマネージャーです。ローカルフォルダー、NFS/SMB、SFTP、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV を閲覧できます。2 ペイン、タブ、リスト／グリッド表示、大きなフォルダー向けの仮想スクロールを備え、一般的な写真、RAW の埋め込みプレビュー、動画、PDF をプレビューできます。名前やファイル情報、GPS 範囲、サブフォルダー、PDF 本文で検索できます。Windows ではファイルを個別に開かずに一覧にサイズと日時を表示し、クラウド同期のプレースホルダーをリンクと誤認しません。 マウントした共有からローカルディスクへコピーする際は、SSH 側が同じファイルを指すことを確認してから SFTP マッピングのチェックをオンにしてください。ファイルごとに通常の競合処理と取り消しのルールが適用されます。同じコピージョブでは SSH 接続を共有し、ログインに失敗するとそのマッピングではマウント経由でコピーします。転送ログには SSH の診断出力をそのまま記録しません。
+Iris は、ローカルディスク、ネットワーク共有、クラウドストレージを一つの画面で扱うクロスプラットフォームのファイルマネージャーです。ローカルフォルダー、NFS/SMB、SFTP、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV を閲覧できます。2 ペイン、タブ、リスト／グリッド表示、大きなフォルダー向けの仮想スクロールを備え、一般的な写真、RAW の埋め込みプレビュー、動画、PDF をプレビューできます。名前やファイル情報、GPS 範囲、サブフォルダー、PDF 本文で検索できます。Windows ではファイルを個別に開かずに一覧にサイズと日時を表示し、クラウド同期のプレースホルダーをリンクと誤認しません。 マウントした共有からローカルディスクへコピーする際は、SSH 側が同じファイルを指すことを確認してから SFTP マッピングのチェックをオンにしてください。ファイルごとに通常の競合処理と取り消しのルールが適用されます。同じコピージョブでは SSH 接続を共有し、ログインに失敗するとそのマッピングではマウント経由でコピーします。SFTP は読み取り専用です。転送ログには SSH の診断出力をそのまま記録しません。
 
 ### ダウンロード
 

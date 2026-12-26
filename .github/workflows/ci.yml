@@ -803,8 +803,8 @@ jobs:
       - name: Windows SFTP named-pipe bounded connection
         run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::unit_tests::auth::named_pipe_busy_connect_stays_bounded -- --exact --show-output"
 
-      - name: Windows SFTP download root reparse regression
-        run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::unit_tests::transfers::download_directory_tree_rejects_top_level_local_symlink_before_writing -- --exact --show-output"
+      - name: Windows SFTP mapped download consistency
+        run: "cargo test -p iris-remote-transport --lib --locked sftp::tests::read_client::mapped_download_matches_the_mounted_file_before_reading -- --exact --show-output"
 
       - name: Windows Cloud Files transfer and thumbnail regressions
         run: |

@@ -1,33 +1,22 @@
 //! SSH connection and authentication for SFTP.
 //!
 //! Owns [`SftpConnectionOptions`], known-hosts checking, SSH/SFTP connection
-//! setup, pooled connection leases and SSH authentication helpers. Transfer
-//! orchestration, read handles, staging, pipelines and remote path helpers
-//! stay in the parent [`crate::sftp`] module.
+//! setup and authentication helpers.
 
-#[cfg(test)]
-use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use russh::client;
 use russh::keys::key::PrivateKeyWithHashAlg;
 use russh::keys::{self, Algorithm, HashAlg};
 use russh::{Channel, ChannelOpenFailure, ChannelStream};
-use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::client::{RawSftpSession, SftpSession};
-use russh_sftp::protocol::{Packet, StatusCode};
 use tracing::debug;
 
 use crate::{RemoteTransportMapping, SshAuthKind, SSH_AGENT_UNSUPPORTED_MESSAGE};
 
 pub(super) const KEEPALIVE_SECS: u64 = 30;
-pub(super) const SFTP_PIPELINE_CHUNK_BYTES: usize = 240 * 1024;
-
-const SFTP_POOL_IDLE_TTL: Duration = Duration::from_secs(120);
-const SFTP_POOL_MAX_IDLE_PER_KEY: usize = 2;
+pub(super) const SSH_MAX_PACKET_BYTES: usize = 240 * 1024;
 
 pub(super) const DEFAULT_KEY_CANDIDATES: [&str; 2] = ["id_ed25519", "id_ecdsa"];
 
@@ -127,101 +116,6 @@ pub(super) struct KnownHostsHandler {
 
 #[derive(Debug)]
 pub(super) struct SftpHandlerError(String);
-
-pub(super) struct ConnectedSftp {
-    #[cfg(not(test))]
-    pub(super) _handle: SshHandle,
-    #[cfg(test)]
-    pub(super) _handle: Option<SshHandle>,
-    pub(super) session: SftpSession,
-    pub(super) transfer_session: Arc<SftpTransferSession>,
-}
-
-// The batch shortcut requests Overwrite only. Standard SFTP v3 rename cannot
-// replace an existing entry; never emulate replacement by unlinking it first.
-pub(super) struct SftpTransferSession {
-    raw: RawSftpSession,
-    posix_rename: bool,
-}
-
-impl std::ops::Deref for SftpTransferSession {
-    type Target = RawSftpSession;
-
-    fn deref(&self) -> &Self::Target {
-        &self.raw
-    }
-}
-
-impl SftpTransferSession {
-    pub(super) async fn init(raw: RawSftpSession) -> Result<Arc<Self>, SftpError> {
-        let version = raw.init().await?;
-        Ok(Arc::new(Self {
-            raw,
-            posix_rename: version
-                .extensions
-                .get("posix-rename@openssh.com")
-                .is_some_and(|version| version == "1"),
-        }))
-    }
-
-    pub(super) async fn publish(&self, staging: &str, destination: &str) -> Result<(), String> {
-        let result = if self.posix_rename {
-            let mut data = Vec::new();
-            for path in [staging, destination] {
-                // SFTP strings have a protocol-defined u32 byte length.
-                let length = u32::try_from(path.len())
-                    .map_err(|_| "SFTP rename path exceeds the protocol string length")?;
-                data.extend_from_slice(&length.to_be_bytes());
-                data.extend_from_slice(path.as_bytes());
-            }
-            match self.raw.extended("posix-rename@openssh.com", data).await {
-                Ok(Packet::Status(status)) if status.status_code == StatusCode::Ok => Ok(()),
-                Ok(Packet::Status(status)) => Err(SftpError::Status(status)),
-                Ok(_) => Err(SftpError::UnexpectedPacket),
-                Err(error) => Err(error),
-            }
-        } else {
-            self.raw.rename(staging, destination).await.map(|_| ())
-        };
-        let rename_strategy = if self.posix_rename {
-            "server-advertised POSIX rename was attempted"
-        } else {
-            "server did not advertise POSIX rename; standard SFTP rename was attempted"
-        };
-        result.map_err(|error| {
-            format!(
-                "failed to publish remote file {destination}: {error}; {rename_strategy}; \
-                 publication outcome may be uncertain and Iris did not unlink the destination"
-            )
-        })
-    }
-}
-
-#[derive(Clone, Eq, Hash, PartialEq)]
-pub(super) struct SftpPoolKey {
-    pub(super) host: String,
-    pub(super) port: u16,
-    pub(super) username: String,
-    pub(super) auth: &'static str,
-    pub(super) auth_detail: String,
-}
-
-struct PooledSftp {
-    connected: ConnectedSftp,
-    last_used: Instant,
-}
-
-#[derive(Default)]
-struct SftpPool {
-    idle: HashMap<SftpPoolKey, VecDeque<PooledSftp>>,
-}
-
-pub(super) struct SftpConnectionLease {
-    pub(super) key: SftpPoolKey,
-    pub(super) connected: Option<ConnectedSftp>,
-    pub(super) reused: bool,
-    pub(super) readiness_checked: bool,
-}
 
 impl std::fmt::Display for SftpHandlerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -362,10 +256,6 @@ async fn refuse_server_channel(reply: client::ChannelOpenHandle) -> Result<(), S
     Ok(())
 }
 
-async fn connect_ssh(options: &SftpConnectionOptions, username: &str) -> Result<SshHandle, String> {
-    connect_ssh_with(options, username, None, None).await
-}
-
 pub(super) async fn connect_ssh_with(
     options: &SftpConnectionOptions,
     username: &str,
@@ -415,46 +305,12 @@ pub(super) async fn open_sftp_channel(
     Ok(channel.into_stream())
 }
 
-async fn connect_sftp(
-    options: &SftpConnectionOptions,
-    username: &str,
-) -> Result<ConnectedSftp, String> {
-    let handle = connect_ssh(options, username).await?;
-    let session = SftpSession::new(open_sftp_channel(&handle).await?)
-        .await
-        .map_err(|error| format!("failed to initialize SFTP session: {error}"))?;
-    session.set_timeout(KEEPALIVE_SECS);
-
-    let transfer_channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|error| format!("failed to open SFTP transfer channel: {error}"))?;
-    transfer_channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|error| format!("failed to request SFTP transfer subsystem: {error}"))?;
-    let transfer_session = RawSftpSession::new(transfer_channel.into_stream());
-    transfer_session.set_timeout(KEEPALIVE_SECS);
-    let transfer_session = SftpTransferSession::init(transfer_session)
-        .await
-        .map_err(|error| format!("failed to initialize SFTP transfer session: {error}"))?;
-
-    Ok(ConnectedSftp {
-        #[cfg(not(test))]
-        _handle: handle,
-        #[cfg(test)]
-        _handle: Some(handle),
-        session,
-        transfer_session,
-    })
-}
-
 pub(super) fn ssh_client_config() -> client::Config {
     let mut config = client::Config::default();
     config.keepalive_interval = Some(Duration::from_secs(KEEPALIVE_SECS));
     config.nodelay = true;
     config.window_size = 2 * 1024 * 1024;
-    config.maximum_packet_size = SFTP_PIPELINE_CHUNK_BYTES as u32;
+    config.maximum_packet_size = SSH_MAX_PACKET_BYTES as u32;
     // Keep 0.66's fixed-group compatibility for older NAS, but only after
     // russh's current fast defaults so ordinary servers do not select them.
     let mut kex = config.preferred.kex.to_vec();
@@ -466,224 +322,6 @@ pub(super) fn ssh_client_config() -> client::Config {
     ]);
     config.preferred.kex = std::borrow::Cow::Owned(kex);
     config
-}
-
-impl SftpConnectionLease {
-    pub(super) async fn checkout(
-        options: &SftpConnectionOptions,
-        mapping_id: &str,
-    ) -> Result<Self, String> {
-        let key = sftp_pool_key(options)?;
-        let pooled = {
-            let mut pool = sftp_pool()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            pool.checkout(&key, Instant::now())
-        };
-        if let Some(connected) = pooled {
-            let alive =
-                tokio::time::timeout(Duration::from_secs(5), connected.session.canonicalize("."))
-                    .await
-                    .is_ok_and(|result| result.is_ok());
-            if !alive {
-                let _ = connected.session.close().await;
-                let _ = connected.transfer_session.close_session();
-                return Self::fresh(options, mapping_id).await;
-            }
-            debug!(
-                mapping_id_hash = %iris_core_domain::observability::path_hash(mapping_id),
-                host_hash = %iris_core_domain::observability::path_hash(&options.host),
-                auth = key.auth,
-                "sftp.pool_reuse"
-            );
-            return Ok(Self {
-                key,
-                connected: Some(connected),
-                reused: true,
-                readiness_checked: true,
-            });
-        }
-
-        Self::fresh(options, mapping_id).await
-    }
-
-    pub(super) async fn fresh(
-        options: &SftpConnectionOptions,
-        mapping_id: &str,
-    ) -> Result<Self, String> {
-        let key = sftp_pool_key(options)?;
-        debug!(
-            mapping_id_hash = %iris_core_domain::observability::path_hash(mapping_id),
-            host_hash = %iris_core_domain::observability::path_hash(&options.host),
-            port = options.port,
-            auth = ?options.auth,
-            "sftp.connect_start"
-        );
-        let connected = connect_sftp(options, &key.username).await?;
-        debug!(
-            mapping_id_hash = %iris_core_domain::observability::path_hash(mapping_id),
-            auth = ?options.auth,
-            "sftp.connect_complete"
-        );
-        Ok(Self {
-            key,
-            connected: Some(connected),
-            reused: false,
-            readiness_checked: false,
-        })
-    }
-
-    pub(super) fn session(&self) -> &SftpSession {
-        &self
-            .connected
-            .as_ref()
-            .expect("sftp lease must hold a connection")
-            .session
-    }
-
-    pub(super) fn transfer_session(&self) -> Arc<SftpTransferSession> {
-        Arc::clone(
-            &self
-                .connected
-                .as_ref()
-                .expect("sftp lease must hold a connection")
-                .transfer_session,
-        )
-    }
-
-    pub(super) fn return_to_pool(&mut self) {
-        let Some(connected) = self.connected.take() else {
-            return;
-        };
-        let mut pool = sftp_pool()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        pool.checkin(self.key.clone(), connected, Instant::now());
-    }
-
-    pub(super) async fn close(&mut self) {
-        if let Some(connected) = self.connected.take() {
-            let _ = connected.session.close().await;
-            let _ = connected.transfer_session.close_session();
-        }
-    }
-}
-
-// Test-only lease provisioning: execute_sftp_plan keeps its own retry
-// orchestration; tests replace only the network checkout with memory sessions.
-#[cfg(test)]
-pub(super) type TestLeaseFactory =
-    Box<dyn Fn(&SftpConnectionOptions, bool) -> Result<SftpConnectionLease, String>>;
-
-#[cfg(test)]
-std::thread_local! {
-    static TEST_LEASE_FACTORY: RefCell<Option<TestLeaseFactory>> = RefCell::new(None);
-}
-
-#[cfg(not(test))]
-pub(super) fn test_lease(
-    _options: &SftpConnectionOptions,
-    _fresh: bool,
-) -> Option<Result<SftpConnectionLease, String>> {
-    None
-}
-
-#[cfg(test)]
-pub(super) fn test_lease(
-    options: &SftpConnectionOptions,
-    fresh: bool,
-) -> Option<Result<SftpConnectionLease, String>> {
-    TEST_LEASE_FACTORY.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|factory| factory(options, fresh))
-    })
-}
-
-#[cfg(test)]
-pub(super) struct TestLeaseFactoryGuard;
-
-#[cfg(test)]
-impl Drop for TestLeaseFactoryGuard {
-    fn drop(&mut self) {
-        TEST_LEASE_FACTORY.with(|slot| *slot.borrow_mut() = None);
-    }
-}
-
-#[cfg(test)]
-pub(super) fn install_test_lease_factory(
-    factory: impl Fn(&SftpConnectionOptions, bool) -> Result<SftpConnectionLease, String> + 'static,
-) -> TestLeaseFactoryGuard {
-    TEST_LEASE_FACTORY.with(|slot| {
-        assert!(slot.borrow().is_none(), "lease factory already installed");
-        *slot.borrow_mut() = Some(Box::new(factory));
-    });
-    TestLeaseFactoryGuard
-}
-
-impl SftpPool {
-    fn checkout(&mut self, key: &SftpPoolKey, now: Instant) -> Option<ConnectedSftp> {
-        self.prune_expired(now);
-        let connected = self
-            .idle
-            .get_mut(key)
-            .and_then(|entries| entries.pop_back())
-            .map(|pooled| pooled.connected);
-        if self.idle.get(key).is_some_and(VecDeque::is_empty) {
-            self.idle.remove(key);
-        }
-        connected
-    }
-
-    fn checkin(&mut self, key: SftpPoolKey, connected: ConnectedSftp, now: Instant) {
-        self.prune_expired(now);
-        let entries = self.idle.entry(key).or_default();
-        entries.push_back(PooledSftp {
-            connected,
-            last_used: now,
-        });
-        while entries.len() > SFTP_POOL_MAX_IDLE_PER_KEY {
-            entries.pop_front();
-        }
-    }
-
-    fn prune_expired(&mut self, now: Instant) {
-        self.idle.retain(|_, entries| {
-            entries.retain(|entry| {
-                now.saturating_duration_since(entry.last_used) <= SFTP_POOL_IDLE_TTL
-            });
-            !entries.is_empty()
-        });
-    }
-}
-
-fn sftp_pool() -> &'static Mutex<SftpPool> {
-    static POOL: OnceLock<Mutex<SftpPool>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(SftpPool::default()))
-}
-
-pub(super) fn sftp_pool_key(options: &SftpConnectionOptions) -> Result<SftpPoolKey, String> {
-    Ok(SftpPoolKey {
-        host: options.host.clone(),
-        port: options.port,
-        username: options.resolved_username()?,
-        auth: options.auth.as_config_str(),
-        auth_detail: sftp_pool_auth_detail(options),
-    })
-}
-
-fn sftp_pool_auth_detail(options: &SftpConnectionOptions) -> String {
-    match options.auth {
-        SshAuthKind::IdentityFile => format!(
-            "{}:{}",
-            options.identity_file,
-            iris_core_domain::observability::stable_hash(options.password.as_bytes())
-        ),
-        SshAuthKind::Password => {
-            iris_core_domain::observability::stable_hash(options.password.as_bytes())
-        }
-        SshAuthKind::Agent | SshAuthKind::DefaultKey => String::new(),
-    }
 }
 
 /// Identity enumeration, signing and authentication shared by every agent

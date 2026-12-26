@@ -27,9 +27,20 @@ use tokio::task::AbortHandle;
 use tokio::time::{sleep_until, Instant};
 
 use super::{
-    join_remote_path, remote_parent, SftpClient, SftpConnectionOptions, SftpDirCursor, SftpError,
-    SftpMetadata, SftpStatusCode,
+    SftpClient, SftpConnectionOptions, SftpDirCursor, SftpError, SftpMetadata, SftpStatusCode,
 };
+
+fn remote_parent(path: &str) -> Option<String> {
+    let (parent, _) = path.trim_end_matches('/').rsplit_once('/')?;
+    Some(if parent.is_empty() { "/" } else { parent }.into())
+}
+
+fn join_remote_path(base: &str, segment: &str) -> String {
+    if base.is_empty() {
+        return segment.to_owned();
+    }
+    format!("{}/{segment}", base.trim_end_matches('/'))
+}
 
 const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 const MAX_LISTING_PROBES: usize = 4;
