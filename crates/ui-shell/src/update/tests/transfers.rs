@@ -1434,14 +1434,20 @@ fn restored_operation_does_not_restart_installed_or_skipped_items() {
 fn restored_operation_without_a_runnable_item_finishes() {
     let mut state = AppState::default();
     running_transfer(&mut state, 2, 4);
+    state.dual_pane_enabled = true;
+    state.pane_mut(0).current_path = "/src".into();
+    state.pane_mut(1).current_path = "/dst".into();
     {
         let pending = state.pending_operation.as_mut().expect("pending operation");
+        pending.is_move = true;
         pending.items[0].installed_path = Some("/dst/0".to_string());
         pending.mark_skipped(1);
     }
 
     let _ = process_pending_operation(&mut state);
 
+    assert!(state.pane(0).directory_load_request.is_some());
+    assert!(state.pane(1).directory_load_request.is_some());
     assert!(state.pending_operation.is_none(), "the operation finished");
     assert_eq!(state.jobs[0].state, JobState::Completed);
 }

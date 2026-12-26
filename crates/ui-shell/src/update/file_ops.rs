@@ -30,6 +30,42 @@ pub(crate) use pending_ops::{
 #[cfg(windows)]
 pub(crate) use pending_ops::{start_ordinary_transfer, try_start_retained_move};
 
+// A transfer can finish after focus has moved to a different pane. Reload
+// each affected visible listing once, including searches above the change.
+pub(super) fn refresh_changed_paths<'a>(
+    state: &mut AppState,
+    paths: impl IntoIterator<Item = &'a Path> + Clone,
+) -> Task<Message> {
+    let panes = if state.dual_pane_enabled { 0..2 } else { 0..1 };
+    Task::batch(panes.filter_map(|index| {
+        let pane = state.pane(index);
+        let folder = Path::new(&pane.current_path);
+        let changed = paths.clone().into_iter().any(|path| {
+            path.parent() == Some(folder)
+                || (pane.showing_recursive_results && path.starts_with(folder))
+        });
+        changed.then(|| super::interactions::refresh_pane(state, index))
+    }))
+}
+
+pub(super) fn refresh_transfer(
+    state: &mut AppState,
+    pending: &PendingFileOperation,
+) -> Task<Message> {
+    let paths = pending.items.iter().flat_map(|item| {
+        [
+            Some(Path::new(&item.destination_path)),
+            item.installed_path.as_deref().map(Path::new),
+            pending
+                .is_move
+                .then(|| Path::new(&item.source.display_path)),
+        ]
+        .into_iter()
+        .flatten()
+    });
+    refresh_changed_paths(state, paths)
+}
+
 pub(crate) fn next_job_id(state: &AppState) -> Option<JobId> {
     app_runtime().next_job_id(state.jobs.iter().map(|job| &job.id))
 }

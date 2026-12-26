@@ -381,7 +381,7 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
     let undo_unavailable = pending
         .applied_items()
         .any(|(index, item)| !item.undoable && !pending.drive_overwrite_receipts.contains(&index));
-    let mut completion_tasks = vec![Task::done(Message::Refresh)];
+    let mut completion_tasks = vec![refresh_transfer(state, &pending)];
     match &pending.undo_action {
         Some(PendingUndoAction::RecordTransfer) => {
             completion_tasks.push(record_transfer_undo(&pending));
@@ -588,7 +588,11 @@ pub fn cancel_job_state(state: &mut AppState, job_id: &JobId) -> Task<Message> {
     };
     state.active_dialog = None;
     restore_replay_entry(state, replay_entry_to_restore(&pending));
-    Task::batch([cleanup, record_transfer_undo(&pending)])
+    Task::batch([
+        cleanup,
+        record_transfer_undo(&pending),
+        refresh_transfer(state, &pending),
+    ])
 }
 
 fn retire_uploads(job_id: &JobId) -> Task<Message> {

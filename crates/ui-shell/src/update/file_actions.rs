@@ -44,23 +44,9 @@ fn create_folder_completion_task(
     })
 }
 
-fn refresh_created_folder_parent(state: &mut AppState, path: &Path) -> Task<Message> {
-    let Some(parent) = path.parent() else {
-        return Task::none();
-    };
-    let panes = if state.dual_pane_enabled { 0..2 } else { 0..1 };
-    let mut tasks = Vec::new();
-    for pane in panes {
-        if Path::new(&state.pane(pane).current_path) == parent {
-            tasks.push(super::interactions::refresh_pane(state, pane));
-        }
-    }
-    Task::batch(tasks)
-}
-
 pub(super) fn refresh_after_replay(state: &mut AppState, op: &UndoableOp) -> Task<Message> {
     if let (UndoOpKind::CreateDriveFolder { .. }, [item]) = (&op.kind, op.items.as_slice()) {
-        return refresh_created_folder_parent(state, &item.destination_path);
+        return refresh_changed_paths(state, [item.destination_path.as_path()]);
     }
     update(state, Message::Refresh)
 }
@@ -289,7 +275,7 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         } => match result {
             Ok(created) => {
                 let (kind, item) = created_folder_undo(created);
-                let refresh = refresh_created_folder_parent(state, &item.destination_path);
+                let refresh = refresh_changed_paths(state, [item.destination_path.as_path()]);
                 return Task::batch([record_undo_op_task(kind, vec![item]), refresh]);
             }
             Err(error) => {
@@ -545,8 +531,7 @@ fn record_late_install(result: crate::messages::PendingItemResult) -> Task<Messa
     else {
         return Task::none();
     };
-    if !result.applied
-        || !result.undoable
+    if !result.undoable
         || result.drive_overwrite_undo_recorded
         || (result.install_receipt.is_none() && result.exact_move.is_none())
         || (kind == UndoOpKind::Copy
@@ -579,7 +564,21 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
     }
 
     match result {
-        Ok(item_result) if currently_canceled => return record_late_install(item_result),
+        Ok(item_result) if currently_canceled && item_result.applied => {
+            // The first refresh on Cancel can predate this installation.
+            let changed =
+                item_result
+                    .installed_path
+                    .as_deref()
+                    .map(Path::new)
+                    .into_iter()
+                    .chain(item_result.undo_origin.as_ref().and_then(|(path, kind)| {
+                        (*kind != UndoOpKind::Copy).then(|| Path::new(path))
+                    }));
+            let refresh = refresh_changed_paths(state, changed);
+            return Task::batch([refresh, record_late_install(item_result)]);
+        }
+        Ok(_) if currently_canceled => return Task::none(),
         Ok(item_result) => {
             let Some(pending) = state
                 .pending_operation
@@ -648,7 +647,10 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
                 ) {
                     restore_replay_entry(state, replay_entry_to_restore(&pending));
                 }
-                return record_transfer_undo(&pending);
+                return Task::batch([
+                    record_transfer_undo(&pending),
+                    refresh_transfer(state, &pending),
+                ]);
             }
             return Task::none();
         }

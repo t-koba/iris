@@ -610,9 +610,10 @@ fn move_inspector(inspection: &MoveInspection) -> Element<'_, Message> {
 fn job_activity(job: &JobDisplayInfo) -> Option<String> {
     use crate::format::format_size;
     let p = &job.progress;
-    if matches!(job.state, JobState::Completed | JobState::Canceled)
-        || (p.bytes_completed == 0 && p.files_completed == 0)
-    {
+    if job.state == JobState::Canceled {
+        return Some(tr("sidebar-job-canceled"));
+    }
+    if job.state == JobState::Completed || (p.bytes_completed == 0 && p.files_completed == 0) {
         return None;
     }
     let bytes = format_size(p.bytes_completed);
