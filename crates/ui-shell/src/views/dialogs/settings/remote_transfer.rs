@@ -189,7 +189,7 @@ pub(super) fn build_remote_transport_edit_form<'a>(
     ]
     .spacing(6);
 
-    column![
+    let mut fields = column![
         header,
         labeled_input(
             tr("settings-remote-transfer-local-path"),
@@ -230,44 +230,47 @@ pub(super) fn build_remote_transport_edit_form<'a>(
         ]
         .spacing(6)
         .align_y(iced::Alignment::Center),
-    ]
-    .push_maybe((buffer.auth == SshAuthKind::IdentityFile).then(|| {
-        labeled_input(
+    ];
+    if buffer.auth == SshAuthKind::IdentityFile {
+        fields = fields.push(labeled_input(
             tr("settings-remote-transfer-identity-file"),
             "/Users/name/.ssh/id_ed25519",
             &buffer.ssh_identity_file,
             Field::SshIdentityFile,
-        )
-    }))
-    .push_maybe((buffer.auth != SshAuthKind::Agent).then(|| {
+        ));
+    }
+    if buffer.auth != SshAuthKind::Agent {
         let auth = buffer.auth;
         let label = if auth == SshAuthKind::Password {
             "connections-password-label"
         } else {
             "connections-sftp-passphrase"
         };
-        row![
-            text(tr(label)).size(11).width(Length::Fixed(140.0)),
-            text_input("", &buffer.ssh_password)
-                .secure(true)
-                .size(11)
-                .on_input(
-                    move |value| RemoteTransportMessage::EditSecret(auth, value.into()).into()
-                )
-        ]
+        fields = fields.push(
+            row![
+                text(tr(label)).size(11).width(Length::Fixed(140.0)),
+                text_input("", &buffer.ssh_password)
+                    .secure(true)
+                    .size(11)
+                    .on_input(
+                        move |value| RemoteTransportMessage::EditSecret(auth, value.into()).into()
+                    )
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center),
+        );
+    }
+    fields
+        .push(labeled_input(
+            tr("settings-remote-transfer-notes"),
+            "Optional",
+            &buffer.notes,
+            Field::Notes,
+        ))
+        .push(validation_hint)
+        .push(buttons)
         .spacing(6)
-        .align_y(iced::Alignment::Center)
-    }))
-    .push(labeled_input(
-        tr("settings-remote-transfer-notes"),
-        "Optional",
-        &buffer.notes,
-        Field::Notes,
-    ))
-    .push(validation_hint)
-    .push(buttons)
-    .spacing(6)
-    .into()
+        .into()
 }
 
 fn remote_transport_validation_message(error: RemoteTransportValidationError) -> String {
