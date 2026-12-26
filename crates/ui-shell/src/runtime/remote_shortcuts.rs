@@ -90,7 +90,7 @@ impl AppRuntime {
                 .open_mapped_read(&remote, meta.len(), modified)
                 .await?;
             #[cfg(all(test, target_os = "linux"))]
-            let _ = tests::SSH_READY.try_with(|hook| hook(false));
+            let handle = tests::observe_download_eof(handle);
             (Some(handle), None)
         };
         Some(MappedCopy {

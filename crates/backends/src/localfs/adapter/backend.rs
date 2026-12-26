@@ -186,9 +186,21 @@ impl BackendAdapter for LocalFsAdapter {
     async fn write_from_reader(
         &self,
         dst: &ObjectRef,
+        reader: Pin<Box<dyn AsyncRead + Send>>,
+        content_length: Option<u64>,
+        on_conflict: ConflictResolution,
+    ) -> Result<WriteOutcome, BackendError> {
+        self.write_from_reader_with_control(dst, reader, content_length, on_conflict, None)
+            .await
+    }
+
+    async fn write_from_reader_with_control(
+        &self,
+        dst: &ObjectRef,
         mut reader: Pin<Box<dyn AsyncRead + Send>>,
         content_length: Option<u64>,
         on_conflict: ConflictResolution,
+        control: Option<std::sync::Arc<dyn iris_core_domain::backend_adapter::CopyControl + Send>>,
     ) -> Result<WriteOutcome, BackendError> {
         reject_pinned_path_operation(dst)?;
         let dst_path = self.resolve(dst)?;
@@ -267,6 +279,11 @@ impl BackendAdapter for LocalFsAdapter {
                 &target
             };
             let staged_id = target.install_id(&on_conflict);
+            // The last read can precede a slow flush, attribute refresh or
+            // verification. Once installation begins, settle it normally.
+            if let Some(control) = control {
+                control.check_cancelled()?;
+            }
             target
                 .install_stream(&dst_path, &on_conflict, network_mount)
                 .map(|path| (path, staged_id))

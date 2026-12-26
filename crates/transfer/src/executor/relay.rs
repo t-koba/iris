@@ -303,7 +303,13 @@ pub(super) async fn write_relay_stream(
     let bytes_read = reader.byte_counter();
 
     let write_result = match dst_backend
-        .write_from_reader(dst, Box::pin(reader), total_bytes, on_conflict)
+        .write_from_reader_with_control(
+            dst,
+            Box::pin(reader),
+            total_bytes,
+            on_conflict,
+            Some(Arc::new(control.clone())),
+        )
         .await
     {
         Err(BackendError::Internal(error))

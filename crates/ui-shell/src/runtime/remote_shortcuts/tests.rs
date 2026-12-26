@@ -101,6 +101,20 @@ tokio::task_local! {
     pub(super) static SSH_READY: Box<dyn Fn(bool) + Send + Sync>;
 }
 
+// Report actual SSH EOF, not just admission: the local stage is still private.
+#[cfg(target_os = "linux")]
+pub(super) fn observe_download_eof(
+    mut handle: iris_core_domain::types::read_handle::ReadHandle,
+) -> iris_core_domain::types::read_handle::ReadHandle {
+    use tokio::io::AsyncReadExt;
+    let end = futures_util::stream::poll_fn(|_| {
+        let _ = SSH_READY.try_with(|hook| hook(false));
+        std::task::Poll::Ready(None::<std::io::Result<std::io::Cursor<Vec<u8>>>>)
+    });
+    handle.stream = Box::pin(handle.stream.chain(tokio_util::io::StreamReader::new(end)));
+    handle
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "scripts/perf-transfer-containers.sh supplies the SSH server and isolated Trash"]
@@ -165,29 +179,62 @@ async fn mapped_ssh_container() {
             uploaded.undoable
         })
         .await;
-    // Force a competing creator after SSH CLOSE, before mounted publication.
-    let late = mount.join("late");
-    let competing = late.clone();
-    let result = SSH_READY
-        .scope(
-            Box::new(move |_| fs::write(&competing, b"winner").unwrap()),
-            copy(1, &source, &late, 2),
-        )
-        .await;
-    assert!(result.is_err());
-    assert_eq!(fs::read(&late).unwrap(), b"winner");
-    assert_eq!(fs::read_dir(&mount).unwrap().count(), 2);
-    let cancel = runtime.clone();
-    let interrupted = mount.join("interrupted");
-    let result = SSH_READY
-        .scope(
-            Box::new(move |_| cancel.cancel_job(&JobId(1))),
-            copy(1, &source, &interrupted, 3),
-        )
-        .await;
-    assert!(result.is_err());
-    assert!(!interrupted.exists());
-    assert_eq!(fs::read_dir(&mount).unwrap().count(), 2);
+    runtime.complete_job(&JobId(1));
+    // Exercise both directions at the last SSH boundary. Remove the isolated
+    // destination directory to model loss of the stage before publication.
+    let mut job = 10;
+    for (upload, src, parent) in [
+        (true, &source, mount.as_path()),
+        (false, &remote, local.path()),
+    ] {
+        for moving in [false, true] {
+            for fault in ["conflict", "cancel", "lost stage"] {
+                job += 1;
+                let dir = tempfile::tempdir_in(parent).unwrap();
+                let dst = dir.path().join("target");
+                let target = dst.clone();
+                let cancel = runtime.clone();
+                let (observed, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let result = SSH_READY
+                    .scope(
+                        Box::new(move |direction| {
+                            observed.send(direction).unwrap();
+                            match fault {
+                                "conflict" => fs::write(&target, b"winner").unwrap(),
+                                "cancel" => cancel.cancel_job(&JobId(job)),
+                                _ => fs::remove_dir_all(target.parent().unwrap()).unwrap(),
+                            }
+                        }),
+                        runtime.clone().apply_pending_item(
+                            JobId(job),
+                            0,
+                            PendingFileItem::new(
+                                runtime.object_ref_for_drop_path(src).unwrap(),
+                                dst.to_string_lossy().into_owned(),
+                            ),
+                            moving,
+                            ConflictResolution::Fail,
+                            0,
+                        ),
+                    )
+                    .await;
+                assert_eq!(rx.try_recv().unwrap(), upload);
+                assert!(result.is_err(), "{fault}: upload={upload}, move={moving}");
+                assert_eq!(fs::read(src).unwrap(), payload);
+                if fault == "conflict" {
+                    assert_eq!(fs::read(&dst).unwrap(), b"winner");
+                    fs::remove_file(&dst).unwrap();
+                }
+                assert!(!dst.exists());
+                if fault != "lost stage" {
+                    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+                }
+                if fault != "cancel" {
+                    runtime.complete_job(&JobId(job));
+                }
+            }
+        }
+    }
     // Move and replay the reverse operation using the actual install receipt.
     let move_file = |job, from: &Path, to: &Path, replay| {
         let mut item = PendingFileItem::new(
@@ -212,7 +259,7 @@ async fn mapped_ssh_container() {
                 fs::metadata(&moved).unwrap().permissions().mode() & 0o7111,
                 0o110
             );
-            assert_eq!(fs::read_dir(&mount).unwrap().count(), 3);
+            assert_eq!(fs::read_dir(&mount).unwrap().count(), 2);
             let Some(crate::undo::InstallReceipt::Local {
                 source: receipt, ..
             }) = result.install_receipt

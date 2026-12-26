@@ -3,6 +3,8 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/.." && pwd)"
+# Keep the selected toolchain and cache when isolating SSH trust in HOME.
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 
 bytes="${IRIS_PERF_BYTES:-67108864}"
 small_files="${IRIS_PERF_SMALL_FILES:-1000}"

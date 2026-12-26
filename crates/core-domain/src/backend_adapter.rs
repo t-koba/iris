@@ -224,6 +224,20 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
             .map(WriteOutcome::from)
     }
 
+    /// Relays already check cancellation while reading. A backend with a
+    /// separate publication step can also veto that step after the last read.
+    async fn write_from_reader_with_control(
+        &self,
+        dst: &ObjectRef,
+        reader: Pin<Box<dyn AsyncRead + Send>>,
+        content_length: Option<u64>,
+        on_conflict: ConflictResolution,
+        _control: Option<Arc<dyn CopyControl + Send>>,
+    ) -> Result<WriteOutcome, BackendError> {
+        self.write_from_reader(dst, reader, content_length, on_conflict)
+            .await
+    }
+
     /// Return an opaque, lossless local staging locator before bytes are created.
     /// The journal persists this locator and an exact identity binding before opening
     /// the session. Only the local staging implementation interprets the locator.
