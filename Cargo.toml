@@ -127,6 +127,7 @@ getrandom = "0.4"
 zeroize = { version = "1", features = ["zeroize_derive"] }
 sha2 = { version = "0.11", features = ["zeroize"] }
 ring = "0.17"
+blake3 = "1.8.9"
 hmac = "0.13"
 md-5 = "0.11"
 png = "0.18"

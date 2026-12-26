@@ -518,7 +518,7 @@ def runtime_external_package_ids(catalog: dict, tree_output: str) -> set[str]:
 def is_license_filename(name: str) -> bool:
     upper = name.upper()
     return upper in ("LICENSE", "LICENCE", "COPYING") or any(
-        upper.startswith(prefix + ".") or upper.startswith(prefix + "-")
+        upper.startswith((prefix + ".", prefix + "-", prefix + "_"))
         for prefix in ("LICENSE", "LICENCE", "COPYING"))
 
 

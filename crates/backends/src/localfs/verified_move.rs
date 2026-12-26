@@ -3,10 +3,10 @@
 use super::move_pin::{expected_file_id, selected_entry};
 use super::stable_id::get_stable_id_from_metadata;
 use super::staged_write::WriteDestination;
+use blake3::{Hash, Hasher};
 use iris_core_domain::types::object::{ObjectRef, StableId};
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_platform_integration::trash::TrashSource;
-use ring::digest::{Context, Digest, SHA256};
 use std::fs::Metadata;
 use std::future::Future;
 use std::io::{self, Read, Seek};
@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 pub struct VerifiedMove {
     source: TrashSource,
-    downloaded: Arc<OnceLock<Digest>>,
+    downloaded: Arc<OnceLock<Hash>>,
     cancel: CancellationToken,
     // Keep the cleanup owner, not a second open file: NFS can leave a
     // .nfs entry if the private name is unlinked before the last close.
@@ -76,8 +76,8 @@ impl Readback {
 
 struct BoundReader {
     stream: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
-    hash: Context,
-    downloaded: Arc<OnceLock<Digest>>,
+    hash: Hasher,
+    downloaded: Arc<OnceLock<Hash>>,
 }
 
 impl tokio::io::AsyncRead for BoundReader {
@@ -90,7 +90,7 @@ impl tokio::io::AsyncRead for BoundReader {
         let start = buf.filled().len();
         std::task::ready!(this.stream.as_mut().poll_read(cx, buf))?;
         if buf.filled().len() == start && buf.remaining() != 0 {
-            let _ = this.downloaded.set(this.hash.clone().finish());
+            let _ = this.downloaded.set(this.hash.finalize());
         } else {
             this.hash.update(&buf.filled()[start..]);
         }
@@ -163,7 +163,7 @@ impl VerifiedMove {
         }
         handle.stream = Box::pin(BoundReader {
             stream: handle.stream,
-            hash: Context::new(&SHA256),
+            hash: Hasher::new(),
             downloaded: self.downloaded.clone(),
         });
         Some(handle)
@@ -187,7 +187,7 @@ impl VerifiedMove {
             if digest.is_some() {
                 iris_platform_integration::copy::start_writeback(stage)?;
             }
-            let mut hash = digest.map(|_| Context::new(&SHA256));
+            let mut hash = digest.map(|_| Hasher::new());
             let mut bytes = vec![0; 256 * 1024];
             let mut check = if hash.is_none() {
                 vec![0; bytes.len()]
@@ -211,7 +211,7 @@ impl VerifiedMove {
                 remaining -= n as u64;
             }
             if let (Some(hash), Some(expected)) = (hash, digest) {
-                if hash.finish().as_ref() != expected.as_ref() {
+                if &hash.finalize() != expected {
                     return Err(io::Error::other("move verification failed"));
                 }
             }

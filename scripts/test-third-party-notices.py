@@ -23,7 +23,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.package_root = self.root / "registry" / "alpha-1.0.0"
         self.package_root.mkdir(parents=True)
-        self.license_path = self.package_root / "LICENSE-MIT"
+        self.license_path = self.package_root / "LICENSE_MIT"
         self.license_text = "MIT license from alpha\nCopyright alpha\n"
         self.license_path.write_text(self.license_text, encoding="utf-8")
         (self.package_root / "NOTICE.md").write_text("alpha redistribution notice\n", encoding="utf-8")

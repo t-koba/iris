@@ -1,7 +1,7 @@
 //! Round-trip fixtures through an SSH server sharing the mounted stage directory.
+use blake3::Hasher;
 use iris_core_domain::types::read_handle::StageReadback;
 use iris_remote_transport::{SftpClient, SftpConnectionOptions, SshAuthKind};
-use ring::digest::{Context, SHA256};
 use std::{
     env,
     path::Path,
@@ -132,7 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             file.set_len(metadata.len()).await?;
             let mut input = BufReader::with_capacity(1024 * 1024, handle.stream);
             let mut output = BufWriter::with_capacity(1024 * 1024, file);
-            let mut observed = moving.then(|| Context::new(&SHA256));
+            let mut observed = moving.then(Hasher::new);
             let mut copied = 0;
             loop {
                 let chunk = input.fill_buf().await?;
@@ -210,11 +210,11 @@ impl StageReadback for Readback<'_> {
     }
 }
 
-fn check_download(observed: Context, path: &Path) -> std::io::Result<()> {
+fn check_download(observed: Hasher, path: &Path) -> std::io::Result<()> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
-    let mut hash = Context::new(&SHA256);
-    let mut buffer = vec![0; 1024 * 1024];
+    let mut hash = Hasher::new();
+    let mut buffer = vec![0; 256 * 1024];
     loop {
         let n = file.read(&mut buffer)?;
         if n == 0 {
@@ -222,7 +222,7 @@ fn check_download(observed: Context, path: &Path) -> std::io::Result<()> {
         }
         hash.update(&buffer[..n]);
     }
-    if hash.finish().as_ref() != observed.finish().as_ref() {
+    if hash.finalize() != observed.finalize() {
         return Err(std::io::Error::other("Move verification failed"));
     }
     Ok(())

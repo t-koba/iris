@@ -981,6 +981,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures",
+]
+
+[[package]]
 name = "block"
 version = "0.1.6"
 dependencies = [
@@ -1438,6 +1451,15 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "core-foundation"
@@ -3370,6 +3392,7 @@ dependencies = [
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
  "base64",
+ "blake3",
  "bytes",
  "chrono",
  "criterion",
@@ -3476,12 +3499,12 @@ name = "iris-remote-transport"
 version = "0.4.0"
 dependencies = [
  "async-trait",
+ "blake3",
  "futures-util",
  "getrandom 0.4.4",
  "iris-core-domain",
  "iris-platform-integration",
  "iris-test-support",
- "ring",
  "russh",
  "russh-sftp",
  "tempfile",
