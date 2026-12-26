@@ -40,7 +40,6 @@ pub(crate) fn push_test_job(
             files_total,
         },
         speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
     });
 }
 

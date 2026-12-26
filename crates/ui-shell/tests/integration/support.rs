@@ -340,6 +340,7 @@ pub fn sample_state() -> AppState {
         },
     ];
 
+    let now = Instant::now();
     state.jobs = vec![JobDisplayInfo {
         id: JobId(77),
         description: "NAS にコピー".into(),
@@ -350,8 +351,7 @@ pub fn sample_state() -> AppState {
             files_completed: 1,
             files_total: Some(4),
         },
-        speed_samples: VecDeque::new(),
-        speed_bps: Some(512_000.0),
+        speed_samples: VecDeque::from([(now - Duration::from_secs(1), 536_576), (now, 1_048_576)]),
     }];
 
     state.preview_target_key = Some(state.pane(0).entry(0).unwrap().object_ref.key.clone());

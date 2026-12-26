@@ -252,7 +252,7 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
                             state.pending_operation = Some(*saved);
                             if let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) {
                                 job.state = JobState::Failed;
-                                reset_job_speed(job);
+                                job.speed_samples.clear();
                             }
                             #[cfg(windows)]
                             app_runtime().remove_retained_move_proposal(&job_id);
@@ -283,7 +283,7 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
                 .find(|job| job.id == job_id && job.state == JobState::Running)
             {
                 job.state = JobState::Paused;
-                reset_job_speed(job);
+                job.speed_samples.clear();
                 // Recheck the destination on resume. A reply queued before
                 // Pause must not authorize a dispatch even after Resume.
                 if let Some(pending) = state
@@ -342,7 +342,7 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             }) {
                 job.progress.bytes_completed = progress.bytes_completed;
                 job.progress.bytes_total = progress.bytes_total;
-                update_job_speed(job);
+                job.sample_speed();
             }
         }
         JobMessage::RuntimeState(job_id, phase) => {
@@ -350,7 +350,7 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             // and control echoes may arrive after pause, cancel or completion.
             if let Some(job) = state.jobs.iter_mut().find(|j| j.id == job_id) {
                 match (&job.state, &phase) {
-                    (JobState::Running, JobState::WaitingRemote) => reset_job_speed(job),
+                    (JobState::Running, JobState::WaitingRemote) => job.speed_samples.clear(),
                     (JobState::WaitingRemote, JobState::Running) => (),
                     _ => return Task::none(),
                 }
@@ -533,7 +533,7 @@ pub(crate) fn supersede_retained_job(state: &mut AppState, old_job_id: &JobId) {
     dismiss_job_decisions(state, old_job_id);
     if let Some(job) = state.jobs.iter_mut().find(|job| job.id == *old_job_id) {
         job.state = JobState::Canceled;
-        reset_job_speed(job);
+        job.speed_samples.clear();
     }
 }
 

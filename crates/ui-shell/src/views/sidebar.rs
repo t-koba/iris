@@ -622,8 +622,12 @@ fn job_activity(job: &JobDisplayInfo) -> Option<String> {
         _ => bytes,
     };
     if job.state == JobState::Running {
-        if let Some(speed) = job.speed_bps.filter(|speed| *speed > 0.0) {
-            info.push_str(&format!(" · {}/s", format_size(speed as u64)));
+        // The relay counts source bytes, not installation or Move verification.
+        if p.bytes_total == Some(p.bytes_completed) && p.bytes_completed > 0 {
+            return Some(format!("{bytes} · {}", tr("sidebar-job-finishing")));
+        }
+        if let Some(speed) = job.speed_bps().filter(|speed| *speed > 0) {
+            info.push_str(&format!(" · {}/s", format_size(speed)));
         }
     }
     Some(info)
@@ -812,8 +816,14 @@ mod tests {
         );
         let job = &mut state.jobs[0];
         job.progress.bytes_completed = 512;
-        job.speed_bps = Some(128.0);
+        let now = std::time::Instant::now();
+        job.speed_samples = [(now - std::time::Duration::from_secs(1), 384), (now, 512)].into();
         assert_eq!(job_activity(job).as_deref(), Some("512 B · 128 B/s"));
+        job.progress.bytes_total = Some(512);
+        assert_eq!(
+            job_activity(job),
+            Some(format!("512 B · {}", tr("sidebar-job-finishing")))
+        );
         job.progress.bytes_total = Some(900);
         job.state = JobState::Paused;
         assert_eq!(job_activity(job).as_deref(), Some("512 B / 900 B"));

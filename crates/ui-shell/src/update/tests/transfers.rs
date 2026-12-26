@@ -28,7 +28,6 @@ fn job_persistence_failure_does_not_start_the_pending_transfer() {
             files_total: Some(1),
         },
         speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
     });
 
     let task = update(

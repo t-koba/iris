@@ -121,7 +121,6 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
                         files_total: Some(restored.files_total),
                     },
                     speed_samples: std::collections::VecDeque::new(),
-                    speed_bps: None,
                 });
             }
         }

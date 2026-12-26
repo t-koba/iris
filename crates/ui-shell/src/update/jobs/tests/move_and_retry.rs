@@ -250,7 +250,6 @@ fn retained_retry_in_session_preserves_pending_and_notifies_unavailable() {
             files_total: Some(1),
         },
         speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
     });
     state.add_notification(
         NotificationSeverity::Error,
@@ -338,7 +337,6 @@ async fn restored_retained_move_needs_new_consent_before_resume_or_retry() {
             files_total: Some(1),
         },
         speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
     });
 
     for (initial, message) in [
@@ -412,7 +410,6 @@ fn retained_retry_restored_busy_with_running_operation_preserves_job() {
             files_total: Some(1),
         },
         speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
     });
     state.add_notification(
         NotificationSeverity::Error,
@@ -501,7 +498,6 @@ fn retained_retry_in_session_busy_while_preparing_preserves_pending() {
             files_total: Some(1),
         },
         speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
     });
     // A retained prompt is already preparing: the fresh prompt cannot start.
     state.retained_move_preparing = Some(JobId(9_800_401));

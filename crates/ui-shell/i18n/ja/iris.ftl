@@ -386,6 +386,7 @@ move-records-discard-uncertain = 復旧用コピーを破棄できたか不明�
 move-records-note = 記録上のパスです。ファイルの有無は未確認です。
 move-records-original = 移動元
 move-records-recovery = 復旧用
+sidebar-job-finishing = 完了処理中…
 sidebar-running-jobs-empty = 実行中のジョブなし
 sidebar-group-places = 場所
 sidebar-group-favorites = お気に入り

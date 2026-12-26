@@ -386,6 +386,7 @@ move-records-discard-uncertain = Could not confirm whether the recovery copy was
 move-records-note = Recorded paths only. Files not checked.
 move-records-original = Original
 move-records-recovery = Recovery
+sidebar-job-finishing = Finishing…
 sidebar-running-jobs-empty = No running jobs
 sidebar-group-places = Places
 sidebar-group-favorites = Favorites

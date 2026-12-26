@@ -38,7 +38,6 @@ fn supersede_retained_job_marks_old_job_canceled_and_dismisses_decisions() {
             files_total: Some(1),
         },
         speed_samples,
-        speed_bps: Some(1.0),
     });
     state.add_notification(
         NotificationSeverity::Error,
@@ -60,7 +59,7 @@ fn supersede_retained_job_marks_old_job_canceled_and_dismisses_decisions() {
         .expect("superseded job entry");
     assert_eq!(entry.state, JobState::Canceled);
     assert!(
-        entry.speed_samples.is_empty() && entry.speed_bps.is_none(),
+        entry.speed_samples.is_empty(),
         "the superseded entry stops reporting speed"
     );
     assert!(
@@ -305,7 +304,6 @@ fn retained_replacement_persist_failure_restores_backup_and_retry_routes_to_fres
                 files_total: Some(1),
             },
             speed_samples,
-            speed_bps: Some(1.0),
         });
     }
     state.add_notification(
@@ -353,7 +351,7 @@ fn retained_replacement_persist_failure_restores_backup_and_retry_routes_to_fres
         "the unpersisted replacement must not stay Running"
     );
     assert!(
-        replacement_entry.speed_samples.is_empty() && replacement_entry.speed_bps.is_none(),
+        replacement_entry.speed_samples.is_empty(),
         "the replacement entry stops reporting speed"
     );
     assert_eq!(

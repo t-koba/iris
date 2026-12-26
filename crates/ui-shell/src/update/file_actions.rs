@@ -599,7 +599,7 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
                 } else {
                     job.progress.bytes_completed.max(pending.committed_bytes)
                 };
-                update_job_speed(job);
+                job.sample_speed();
             }
             let drive_overwrite_undo_recorded = item_result.drive_overwrite_undo_recorded;
             let remote_copy_without_guard = item_result.applied
@@ -635,7 +635,7 @@ fn handle_pending_item_completed(state: &mut AppState, message: Message) -> Task
         Err(failure) if failure.is_cancellation() => {
             if let Some(job) = state.jobs.iter_mut().find(|j| j.id == job_id) {
                 job.state = JobState::Canceled;
-                reset_job_speed(job);
+                job.speed_samples.clear();
             }
             if let Some(mut pending) = state.pending_operation.take_if(|p| p.job_id == job_id) {
                 // This item settled, but only explicit no-write evidence allows
@@ -866,7 +866,6 @@ fn handle_retained_move_confirm(
             files_total: Some(1),
         },
         speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
     });
     let max_in_flight =
         crate::update::file_ops::max_concurrent_transfers_for_items(std::slice::from_ref(&item));

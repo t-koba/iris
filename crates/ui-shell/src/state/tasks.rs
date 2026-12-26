@@ -13,7 +13,7 @@ use iris_core_domain::types::progress::ProgressInfo;
 use iris_core_domain::types::transfer::{JobId, JobState};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Debug)]
 pub enum ClipboardContent {
@@ -197,7 +197,45 @@ pub struct JobDisplayInfo {
     pub state: JobState,
     pub progress: ProgressInfo,
     pub speed_samples: VecDeque<(Instant, u64)>,
-    pub speed_bps: Option<f64>,
+}
+
+impl JobDisplayInfo {
+    const SPEED_WINDOW: Duration = Duration::from_secs(3);
+    const MIN_SAMPLE: Duration = Duration::from_millis(400);
+
+    pub(crate) fn sample_speed(&mut self) {
+        let now = Instant::now();
+        let bytes = self.progress.bytes_completed;
+        let samples = &mut self.speed_samples;
+        if samples
+            .back()
+            .is_some_and(|&(_, previous)| bytes < previous)
+        {
+            samples.clear();
+        }
+        while samples
+            .front()
+            .is_some_and(|&(at, _)| now.duration_since(at) > Self::SPEED_WINDOW)
+        {
+            samples.pop_front();
+        }
+        if samples
+            .back()
+            .is_none_or(|&(_, previous)| bytes != previous)
+        {
+            samples.push_back((now, bytes));
+        }
+    }
+
+    pub(crate) fn speed_bps(&self) -> Option<u64> {
+        let &(start, first) = self.speed_samples.front()?;
+        let &(end, last) = self.speed_samples.back()?;
+        let elapsed = end.duration_since(start);
+        if end.elapsed() > Self::SPEED_WINDOW || elapsed < Self::MIN_SAMPLE {
+            return None;
+        }
+        Some((last.saturating_sub(first) as f64 / elapsed.as_secs_f64()) as u64)
+    }
 }
 
 #[derive(Clone, Debug)]

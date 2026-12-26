@@ -100,7 +100,6 @@ pub(crate) fn start_ordinary_transfer(
             files_total: Some(items.len() as u64),
         },
         speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
     });
 
     let max_in_flight = max_concurrent_transfers_for_items(&items);
@@ -415,7 +414,7 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
     }
     if let Some(job) = state.jobs.iter_mut().find(|job| job.id == pending.job_id) {
         job.state = JobState::Completed;
-        reset_job_speed(job);
+        job.speed_samples.clear();
     }
     #[cfg(windows)]
     let next = state
@@ -578,7 +577,7 @@ pub fn cancel_job_state(state: &mut AppState, job_id: &JobId) -> Task<Message> {
     app_runtime().cancel_job(job_id);
     if let Some(job) = state.jobs.iter_mut().find(|job| job.id == *job_id) {
         job.state = JobState::Canceled;
-        reset_job_speed(job);
+        job.speed_samples.clear();
     }
     let cleanup = retire_uploads(job_id);
     let Some(pending) = state
@@ -724,7 +723,7 @@ pub fn fail_pending_job(state: &mut AppState, job_id: &JobId, failure_title: Str
     app_runtime().fail_job(job_id);
     if let Some(job) = state.jobs.iter_mut().find(|j| j.id == *job_id) {
         job.state = JobState::Failed;
-        reset_job_speed(job);
+        job.speed_samples.clear();
     }
     state.add_notification(
         NotificationSeverity::Error,

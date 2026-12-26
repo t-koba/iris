@@ -135,7 +135,6 @@ fn retained_retry_consent_seed_failed_job(state: &mut AppState, job_id: &JobId) 
             files_total: Some(1),
         },
         speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
     });
 }
 

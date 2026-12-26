@@ -76,7 +76,6 @@ fn running_transfer(state: &mut AppState, item_count: usize, max_in_flight: usiz
             files_total: Some(item_count as u64),
         },
         speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
     });
     job_id
 }
