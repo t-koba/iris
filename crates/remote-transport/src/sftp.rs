@@ -417,23 +417,18 @@ impl SftpHandle {
         }
     }
 
-    // Schedule independently of the local consumer, but bound both running
-    // and completed requests. Dropping the stream aborts queued work. Each
-    // task holds the handle until it can no longer send a request on it.
+    // Poll ranges together rather than letting a task per packet scramble the
+    // request sequence. The session drives queued I/O while the consumer is
+    // busy. Dropping the reader drops all outstanding request futures.
     fn transfer_reader(self: Arc<Self>, size: u64) -> impl tokio::io::AsyncBufRead + Unpin {
         let window = transfer_window(self.session.read_size);
         let offsets = (0..size).step_by(self.session.read_size);
         let chunks = stream::iter(offsets.chain([size]))
             .map(move |offset| {
                 let handle = Arc::clone(&self);
-                tokio_util::task::AbortOnDropHandle::new(
-                    self.session
-                        .runtime
-                        .spawn(async move { handle.transfer_chunk(offset, size).await }),
-                )
+                async move { handle.transfer_chunk(offset, size).await.map(Cursor::new) }
             })
-            .buffered(window)
-            .map(|result| result.map_err(io::Error::other)?.map(Cursor::new));
+            .buffered(window);
         StreamReader::new(chunks)
     }
 
