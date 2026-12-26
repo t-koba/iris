@@ -899,6 +899,24 @@
       "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
     },
     {
+      "package": "openjpeg2-pure-rs",
+      "version": "0.1.1",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/henriksson-lab/openjpeg2-pure-rs",
+      "package_commit": "6ecf75963ffa024d88246eb2edabe0f7a1364a0b",
+      "registry_checksum": "70cbec9906e23f99197f321718ce1f7e2fccd455e45c5b3f7d2bf5d7b635f192",
+      "source_commit": "6ecf75963ffa024d88246eb2edabe0f7a1364a0b",
+      "file": "LICENSE",
+      "sha256": "a6af136f3e15038a666b61f376612a07d9a4e48cb7c01adbf3e33b3f14ab49b6",
+      "license_id": "BSD-2-Clause",
+      "declared_expression": "BSD-2-Clause",
+      "source_note": "The packaged LICENSE is a C comment. Preserve the full OpenJPEG contributor list, redistribution terms and disclaimer rather than canonical BSD text."
+    },
+    {
       "package": "pageant",
       "version": "0.2.5",
       "targets": [

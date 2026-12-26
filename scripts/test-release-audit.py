@@ -71,11 +71,6 @@ def synthetic_cargo_notice_manifest(metadata, target, stage, artifact):
                 repository=dedication["repository"], package_commit=dedication["package_commit"],
                 registry_checksum=dedication["registry_checksum"],
             ))
-        elif source["name"] == "openjpeg2-pure-rs":
-            license_ids = ["BSD-2-Clause"]
-            digest = hashlib.sha256(b"BSD-2-Clause package license text").hexdigest()
-            source_kind = "package-file"
-            source_digest = digest
         else:
             license_ids = ["MIT"]
             digest = hashlib.sha256(b"synthetic MIT source text").hexdigest()
@@ -1099,27 +1094,14 @@ class BundledLinuxClosure(unittest.TestCase):
             return result
         def cargo_metadata_fixture():
             root_id = "path+$WORKSPACE/crates/ui-shell#iris-ui-shell@0.4.0"
-            third_id = "registry+https://example.invalid/index#third@0.4.0"
             packages = [
                 dict(id=root_id, name="iris-ui-shell", version="0.4.0", source=None,
                      manifest_path=str(ROOT / "crates/ui-shell/Cargo.toml"),
                      license=None, license_file=None, targets=[dict(kind=["lib"])]),
-                dict(id=third_id, name="third", version="0.4.0",
-                     source="registry+https://example.invalid/index",
-                     manifest_path="/cache/third/Cargo.toml",
-                     license="MIT OR Apache-2.0", license_file=None, targets=[dict(kind=["lib"])]),
-                dict(id="registry+https://example.invalid/index#openjpeg2-pure-rs@0.1.1",
-                     name="openjpeg2-pure-rs", version="0.1.1",
-                     source="registry+https://example.invalid/index",
-                     manifest_path="/cache/openjpeg2-pure-rs/Cargo.toml",
-                     license="BSD-2-Clause", license_file=None, targets=[dict(kind=["lib"])]),
             ]
             configured = configured_runtime_packages()
             configured[("third", "0.4.0")] = "MIT OR Apache-2.0"
-            configured[("openjpeg2-pure-rs", "0.1.1")] = "BSD-2-Clause"
             for (name, version), expression in sorted(configured.items()):
-                if any(package["name"] == name and package["version"] == version for package in packages):
-                    continue
                 packages.append(dict(
                     id=f"registry+https://example.invalid/index#{name}@{version}",
                     name=name, version=version, source="registry+https://example.invalid/index",

@@ -35,29 +35,20 @@ def report(platform="linux", license_id="MIT OR Apache-2.0"):
                     authors=authors or [])
     root = "path+$WORKSPACE/crates/ui-shell#iris-ui-shell@0.4.0"
     third_id = "registry+example#third@0.4.0"
-    openjpeg_id = "registry+example#openjpeg2-pure-rs@0.1.1"
     packages = [package(root, "iris-ui-shell", None, ["runtime"], None),
-                package(third_id, "third", "registry+example", ["runtime"], license_id, authors=["Third Author"]),
-                package(openjpeg_id, "openjpeg2-pure-rs", "registry+example", ["runtime"],
-                        "BSD-2-Clause", "0.1.1")]
+                package(third_id, "third", "registry+example", ["runtime"], license_id, authors=["Third Author"])]
     target = {"linux": "x86_64-unknown-linux-gnu", "macos": "aarch64-apple-darwin",
               "windows": "x86_64-pc-windows-msvc"}[platform]
     edges = [dict(source=root, destination=third_id, name="third",
-                  dependency_kind="normal", dependency_kinds=["normal"], proc_macro=False),
-             dict(source=root, destination=openjpeg_id, name="openjpeg2_pure_rs",
                   dependency_kind="normal", dependency_kinds=["normal"], proc_macro=False)]
     config = json.loads((ROOT / "packaging/third-party-notices/crates.json").read_text(encoding="utf-8"))
     configured = [row for row in config["clarifications"] if target in row["targets"]]
     clarifications = []
     licenses = [dict(id="MIT", sha256="c" * 64, source_sha256="c" * 64,
-                     source_kind="package-file", package_ids=[third_id]),
-                dict(id="BSD-2-Clause", sha256="1" * 64, source_sha256="1" * 64,
-                     source_kind="package-file", package_ids=[openjpeg_id])]
+                     source_kind="package-file", package_ids=[third_id])]
     notice_packages = [
         dict(id=third_id, name="third", version="0.4.0",
              declared_license="MIT OR Apache-2.0", license_ids=["MIT"]),
-        dict(id=openjpeg_id, name="openjpeg2-pure-rs", version="0.1.1",
-             declared_license="BSD-2-Clause", license_ids=["BSD-2-Clause"]),
     ]
     for row in configured:
         package_id = f"registry+example#{row['package']}@{row['version']}"
