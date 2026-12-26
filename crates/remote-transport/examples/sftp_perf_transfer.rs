@@ -5,9 +5,11 @@ use iris_remote_transport::{SftpClient, SftpConnectionOptions, SshAuthKind, Stag
 use std::{
     env,
     path::Path,
+    pin::Pin,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, BufWriter, ReadBuf};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -72,19 +74,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut bytes = 0;
         for (source, target, _) in &files {
             let length = source.metadata()?.len();
-            let mut input =
-                ReadHandle::buffered_file(tokio::fs::File::open(source).await?, length, None);
+            let mut input = UploadInput {
+                file: ReadHandle::buffered_file(tokio::fs::File::open(source).await?, length, None),
+                first_poll: None,
+                eof: None,
+            };
             let stage = target.with_extension("part");
             let mut readback = moving.then_some(Readback {
                 source,
                 started: None,
             });
             let mut writer = tokio::fs::File::create_new(&stage).await?;
+            let binding = Instant::now();
             if !client
                 .try_upload_stage(
                     &remote(mount, &stage)?,
                     &mut writer,
-                    input.stream.as_mut(),
+                    Pin::<&mut UploadInput>::new(&mut input),
                     length,
                     match readback.as_mut() {
                         Some(r) => StageUpload::Move { readback: Some(r) },
@@ -95,6 +101,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 return Err("mapped upload unavailable".into());
             }
+            let first = input.first_poll.ok_or("upload did not read input")?;
+            phases.bind += first.duration_since(binding);
+            phases.payload += input.eof.ok_or("missing upload EOF")?.duration_since(first);
             if let Some(observed) = readback {
                 phases.readback += observed.started.ok_or("missing upload readback")?.elapsed();
                 phases.sync(&writer).await?;
@@ -180,6 +189,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[derive(Default)]
 struct Phases {
     login: Duration,
+    bind: Duration,
+    payload: Duration,
     readback: Duration,
     verify: Duration,
     sync: Duration,
@@ -191,6 +202,31 @@ impl Phases {
         stage.sync_all().await?;
         self.sync += start.elapsed();
         Ok(())
+    }
+}
+
+// The uploader starts reading after binding the stage and probes EOF
+// after draining WRITE replies. Observe both boundaries without changing
+// the transfer path or excluding setup and verification from elapsed time.
+struct UploadInput {
+    file: ReadHandle,
+    first_poll: Option<Instant>,
+    eof: Option<Instant>,
+}
+
+impl AsyncRead for UploadInput {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.first_poll.get_or_insert_with(Instant::now);
+        let available = buf.remaining();
+        std::task::ready!(self.file.stream.as_mut().poll_read(cx, buf))?;
+        if available != 0 && buf.remaining() == available {
+            self.eof = Some(Instant::now());
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -248,8 +284,9 @@ fn remote(mount: &Path, path: &Path) -> Result<String, &'static str> {
 fn report(direction: &str, bytes: u64, started: Instant, phases: Phases) {
     let elapsed = started.elapsed();
     println!(
-        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} readback_close_ms={} verify_ms={} sync_ms={}",
+        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} bind_ms={} upload_payload_ms={} readback_close_ms={} verify_ms={} sync_ms={}",
         elapsed.as_millis(),
-        bytes as f64 / 1048576.0 / elapsed.as_secs_f64(), phases.login.as_millis(), phases.readback.as_millis(), phases.verify.as_millis(), phases.sync.as_millis()
+        bytes as f64 / 1048576.0 / elapsed.as_secs_f64(), phases.login.as_millis(),
+        phases.bind.as_millis(), phases.payload.as_millis(), phases.readback.as_millis(), phases.verify.as_millis(), phases.sync.as_millis()
     );
 }
