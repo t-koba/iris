@@ -31,8 +31,9 @@ transient failures; a numeric `Retry-After` on HTTP 429 or 503 raises that wait 
 to the configured cap. Retries otherwise back off exponentially from
 `IRIS_PREVIEW_CORPUS_RETRY_DELAY_SECONDS` (default two seconds), capped by
 `IRIS_PREVIEW_CORPUS_MAX_RETRY_DELAY_SECONDS` (default 30 seconds).
-`IRIS_PREVIEW_CORPUS_RETRIES` sets the retry count; `release.yml` still defaults to
-one retry. Policy, status, size and digest failures are not retried. Downloads and
+`IRIS_PREVIEW_CORPUS_RETRIES` sets the retry count. Paired parity jobs fetch
+before native builds and default to five retries (60 seconds of total backoff
+per file without `Retry-After`); `release.yml` defaults to one retry. Policy, status, size and digest failures are not retried. Downloads and
 generated fixtures use private partial files and atomic installation. The output
 directory must not exist; on failure, the helper removes the directory it created.
 The caller removes successful output.

@@ -1760,18 +1760,10 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn("          toolchain: 1.99.0\n", block)
             self.assertIn(f"      - uses: {RUST_CACHE}\n", block)
             self.assertIn("cargo fetch --locked", block)
-            for needle in ("IRIS_PREVIEW_CORPUS_MAX_BYTES:",
-                           "IRIS_PREVIEW_CORPUS_TIMEOUT_SECONDS:",
-                           "IRIS_PREVIEW_CORPUS_RETRIES:",
-                           "IRIS_PREVIEW_CORPUS_RETRY_DELAY_SECONDS:",
-                           ):
-                self.assertIn(needle, block, f"{job} misses corpus/latency env {needle}")
             # The producer fixes 2 warmups and 8x3 samples; workflow variables
             # for them were inert and must not be offered as choices again.
             self.assertNotIn("IRIS_PREVIEW_LATENCY_WARMUPS:", block)
             self.assertNotIn("IRIS_PREVIEW_LATENCY_SAMPLES:", block)
-            self.assertIn("IRIS_PREVIEW_CORPUS_MAX_BYTES: ${{ vars.IRIS_PREVIEW_CORPUS_MAX_BYTES", block)
-            self.assertIn("        run: python3 scripts/fetch-preview-corpus.py --output", block)
             self.assertNotIn("--corpus tests/preview-corpus", block)
             platform = job.removeprefix("parity-")
             if platform == "windows":
@@ -1959,8 +1951,12 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_each_parity_job_fetches_bytes_into_its_corpus_directory(self):
         jobs = ["parity-linux", "parity-macos", "parity-windows"]
-        self.assertEqual(len(jobs), 3)
-        for job in jobs[:10]:
+        shared = self.evidence.split("\njobs:\n", 1)[0]
+        for key in ("MAX_BYTES", "TIMEOUT_SECONDS", "RETRIES", "RETRY_DELAY_SECONDS",
+                    "MAX_RETRY_DELAY_SECONDS"):
+            var = f"IRIS_PREVIEW_CORPUS_{key}"
+            self.assertIn(f"  {var}: ${{{{ vars.{var} || ", shared)
+        for job in jobs:
             block = self.job_block(self.evidence, job)
             self.assertTrue(block, f"missing job {job}")
             fetches = re.findall(
