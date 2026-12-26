@@ -427,7 +427,7 @@ impl JobStoreRepository {
 
     pub(crate) fn job_ids(&self) -> Result<Vec<JobId>, JobStoreError> {
         let mut stmt = self.conn.prepare("SELECT id FROM persisted_jobs")?;
-        let ids = stmt.query_map([], |row| row.get(0).map(JobId))?;
+        let ids = stmt.query_map([], |row| row.get::<_, i64>(0).map(|id| JobId(id as u64)))?;
         Ok(ids.collect::<Result<_, _>>()?)
     }
 
