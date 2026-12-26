@@ -9,7 +9,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncRead, BufReader, BufWriter, ReadBuf};
+use tokio::io::{AsyncRead, ReadBuf};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -153,27 +153,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .open_mapped_read(&path, metadata.len(), metadata.modified()?)
                 .await
                 .ok_or("mapped read unavailable")?;
-            // Match the local relay's buffers instead of issuing a file write
-            // for every 8 KiB returned by tokio::io::copy.
-            let file = tokio::fs::File::create_new(destination).await?;
+            let mut file = tokio::fs::File::create_new(destination).await?;
             file.set_len(metadata.len()).await?;
             let capacity = file_buffer_capacity(handle.content_length);
-            let mut input = BufReader::with_capacity(capacity, handle.stream);
-            let mut output = BufWriter::with_capacity(capacity, file);
             let mut observed = moving.then(Hasher::new);
-            let copied = if let Some(hash) = &mut observed {
-                iris_platform_integration::copy::copy_to_move_stage(
-                    &mut input,
-                    &mut output,
-                    capacity,
-                    |chunk| {
+            let copied = iris_platform_integration::copy::stream_to_stage(
+                handle.stream,
+                &mut file,
+                capacity,
+                moving && metadata.len() > capacity as u64,
+                |chunk| {
+                    if let Some(hash) = &mut observed {
                         hash.update(chunk);
-                    },
-                )
-                .await?
-            } else {
-                tokio::io::copy_buf(&mut input, &mut output).await?
-            };
+                    }
+                },
+            )
+            .await?;
             if copied != metadata.len() {
                 return Err("incomplete download".into());
             }
@@ -181,7 +176,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let start = Instant::now();
                 check_download(hash, destination, copied)?;
                 phases.verify += start.elapsed();
-                phases.sync(output.get_ref()).await?;
+                phases.sync(&file).await?;
                 std::fs::remove_file(target)?;
             }
             bytes += copied;

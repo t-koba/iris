@@ -3,7 +3,7 @@ use std::fs::OpenOptions;
 use std::path::Path;
 use std::pin::Pin;
 use tokio::fs;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, BufReader, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
 
 pub fn open_file_for_read(path: &Path, sequential: bool) -> std::io::Result<fs::File> {
     let std_file = open_std_file_for_read(path, sequential)?;
@@ -70,25 +70,20 @@ pub(crate) async fn write_stream_to_open_file(
 }
 
 async fn copy_to_stage(
-    file: fs::File,
+    mut file: fs::File,
     reader: impl AsyncRead + Unpin,
     length: Option<u64>,
     local_move: bool,
 ) -> Result<(), BackendError> {
     let capacity = iris_core_domain::types::read_handle::file_buffer_capacity(length);
-    let mut reader = BufReader::with_capacity(capacity, reader);
-    let mut writer = BufWriter::with_capacity(capacity, file);
-    let copied = if local_move {
-        iris_platform_integration::copy::copy_to_move_stage(
-            &mut reader,
-            &mut writer,
-            capacity,
-            |_| {},
-        )
-        .await
-    } else {
-        tokio::io::copy_buf(&mut reader, &mut writer).await
-    }
+    let copied = iris_platform_integration::copy::stream_to_stage(
+        reader,
+        &mut file,
+        capacity,
+        local_move && length.is_some_and(|len| len > capacity as u64),
+        |_| {},
+    )
+    .await
     .map_err(|e| BackendError::Internal(Box::new(e)))?;
     if let Some(expected) = length {
         if copied != expected {

@@ -1,45 +1,52 @@
 use crate::file_times::preserve_modified_time_of;
 use std::{io, path::Path};
 
-/// Stream a whole file from offset zero. On Linux, submit each completed
-/// buffer for writeback while filling the next. This is not a durability
-/// barrier: the caller still verifies the stage and syncs before publication.
-pub async fn copy_to_move_stage(
-    input: &mut (impl tokio::io::AsyncBufRead + Unpin),
-    output: &mut tokio::io::BufWriter<tokio::fs::File>,
-    batch_bytes: usize,
+/// Batch file writes even when the network reader repeatedly goes pending.
+/// Unlike a duplex stream, a stage need not flush to unblock its reader.
+/// Request Linux writeback only for whole local Moves starting at offset zero;
+/// the caller still verifies and syncs the file before publication.
+pub async fn stream_to_stage(
+    mut input: impl tokio::io::AsyncRead + Unpin,
+    output: &mut tokio::fs::File,
+    capacity: usize,
+    local_move: bool,
     mut observe: impl FnMut(&[u8]),
 ) -> io::Result<u64> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    #[cfg(target_os = "linux")]
-    let mut submitted = 0;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     #[cfg(target_os = "linux")]
     let mut pending: Option<tokio::task::JoinHandle<io::Result<()>>> = None;
     #[cfg(not(target_os = "linux"))]
-    let _ = batch_bytes;
+    let _ = local_move;
+    let mut buffer = Vec::with_capacity(capacity.max(1));
     let mut copied = 0;
     loop {
-        let chunk = input.fill_buf().await?;
-        let len = chunk.len();
-        if len == 0 {
+        buffer.clear();
+        while buffer.len() < buffer.capacity() {
+            if input.read_buf(&mut buffer).await? == 0 {
+                break;
+            }
+        }
+        if buffer.is_empty() {
             break;
         }
-        observe(chunk);
-        output.write_all(chunk).await?;
-        input.consume(len);
-        copied += len as u64;
+        observe(&buffer);
+        output.write_all(&buffer).await?;
+        copied += buffer.len() as u64;
+        if buffer.len() < buffer.capacity() {
+            break; // EOF with a partial final buffer
+        }
         #[cfg(target_os = "linux")]
-        if copied - submitted > batch_bytes as u64 {
+        if local_move {
             use std::os::fd::AsFd;
             output.flush().await?;
             if let Some(task) = pending.take() {
                 task.await??;
             }
-            let fd = output.get_ref().as_fd().try_clone_to_owned()?;
+            let fd = output.as_fd().try_clone_to_owned()?;
+            let start = copied - buffer.len() as u64;
             pending = Some(tokio::task::spawn_blocking(move || {
-                start_writeback(fd, submitted, copied)
+                start_writeback(fd, start, copied)
             }));
-            submitted = copied;
         }
     }
     output.flush().await?;
