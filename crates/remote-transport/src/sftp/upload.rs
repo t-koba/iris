@@ -73,11 +73,12 @@ impl SftpClient {
 
         // Bounded parallel requests, all acknowledged before CLOSE. No retry
         // through the mount once the source has been consumed.
+        let window = transfer_window(write_size);
         let mut writes = stream::FuturesUnordered::new();
         let mut data = vec![0; length.min(write_size as u64) as usize];
         let mut reader = reader;
         for offset in (0..length).step_by(write_size) {
-            if writes.len() == TRANSFER_WINDOW {
+            if writes.len() == window {
                 writes.next().await.expect("full write window")?;
             }
             let count = (length - offset).min(write_size as u64) as usize;

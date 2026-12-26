@@ -27,7 +27,12 @@ pub use russh_sftp::protocol::{FileAttributes as SftpMetadata, StatusCode as Sft
 // SFTP v3 recommends support for packets carrying 32 KiB reads/writes.
 const SFTP_READ_CHUNK_BYTES: usize = 32 * 1024;
 
-const TRANSFER_WINDOW: usize = 8;
+// OpenSSH defaults to 64 requests of 32 KiB. Keep both the request
+// count and payload budget bounded when the peer advertises other sizes.
+fn transfer_window(payload: usize) -> usize {
+    const MAX_REQUESTS: usize = 64;
+    (MAX_REQUESTS * SFTP_READ_CHUNK_BYTES / payload).clamp(1, MAX_REQUESTS)
+}
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -60,9 +65,11 @@ const DATA_HEADER: u64 = 4 + 1 + 4 + 4;
 fn payload_size(packet: Option<u64>, payload: Option<u64>, header: u64) -> Option<usize> {
     let size = packet
         .unwrap_or(u64::MAX)
+        .min(u64::from(
+            russh_sftp::client::Config::default().max_packet_len,
+        ))
         .saturating_sub(header)
-        .min(payload.unwrap_or(u64::MAX))
-        .min(connection::SSH_MAX_PACKET_BYTES as u64);
+        .min(payload.unwrap_or(SFTP_READ_CHUNK_BYTES as u64));
     (size != 0).then_some(size as usize)
 }
 
@@ -394,6 +401,7 @@ impl SftpHandle {
         self: Arc<Self>,
         size: u64,
     ) -> impl futures_util::Stream<Item = io::Result<Vec<u8>>> {
+        let window = transfer_window(self.session.read_size);
         let offsets = (0..size).step_by(self.session.read_size);
         stream::iter(offsets.chain([size]))
             .map(move |offset| {
@@ -404,7 +412,7 @@ impl SftpHandle {
                         .spawn(async move { handle.transfer_chunk(offset, size).await }),
                 )
             })
-            .buffered(TRANSFER_WINDOW)
+            .buffered(window)
             .map(|result| result.map_err(io::Error::other)?)
     }
 

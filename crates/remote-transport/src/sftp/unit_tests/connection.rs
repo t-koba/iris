@@ -25,7 +25,6 @@ fn ssh_client_config_enables_keepalive_and_nodelay() {
         Some(Duration::from_secs(KEEPALIVE_SECS))
     );
     assert!(config.nodelay);
-    assert_eq!(config.window_size, 2 * 1024 * 1024);
 }
 
 #[test]

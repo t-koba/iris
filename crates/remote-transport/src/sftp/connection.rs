@@ -16,7 +16,6 @@ use tracing::debug;
 use crate::{RemoteTransportMapping, SshAuthKind, SSH_AGENT_UNSUPPORTED_MESSAGE};
 
 pub(super) const KEEPALIVE_SECS: u64 = 30;
-pub(super) const SSH_MAX_PACKET_BYTES: usize = 240 * 1024;
 
 pub(super) const DEFAULT_KEY_CANDIDATES: [&str; 2] = ["id_ed25519", "id_ecdsa"];
 
@@ -309,8 +308,9 @@ pub(super) fn ssh_client_config() -> client::Config {
     let mut config = client::Config::default();
     config.keepalive_interval = Some(Duration::from_secs(KEEPALIVE_SECS));
     config.nodelay = true;
-    config.window_size = 2 * 1024 * 1024;
-    config.maximum_packet_size = SSH_MAX_PACKET_BYTES as u32;
+    // Largest inbound channel frame accepted without a russh diagnostic.
+    // One SFTP message may span multiple frames in either direction.
+    config.maximum_packet_size = u32::from(u16::MAX);
     // Keep the library's supported set and fallback order. On CPUs with
     // AES-GCM acceleration, negotiate it first for bulk transfers.
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
