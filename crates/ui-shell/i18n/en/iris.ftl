@@ -644,7 +644,6 @@ settings-remote-transfer-ssh-user = SSH user
 settings-remote-transfer-remote-base = Remote base
 settings-remote-transfer-ssh-auth = SSH auth
 settings-remote-transfer-identity-file = Identity file
-settings-remote-transfer-ssh-secret = SSH password/passphrase
 settings-remote-transfer-notes = Notes
 notification-remote-secret-load-failed-title = Remote credential unavailable
 notification-remote-secret-load-failed-body = The saved SSH secret for { $host } could not be loaded, so the mapping was disabled. { $error }

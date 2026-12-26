@@ -38,7 +38,7 @@ This is Iris's first public release. **Keep backups of irreplaceable data** and 
 
 Direct SFTP browsing is read-only. Downloads and move verification queue reads together to reduce out-of-order disk access. Completed downloads release their server slot before the next file opens. When a server omits file types, Iris checks entries in parallel. Unsupported checks or server limits leave the type unknown rather than hiding the folder listing. After a disconnect or a timeout opening a file or folder, select the location again. Connection setup times out after 30 seconds.
 
-For mounted SMB/NFS shares, **enable SSH transfers only if both paths refer to the same files and changes are visible in both directions**. Eligible copies and moves use SFTP in either direction. If multiple enabled mappings share the most specific mount path, Iris uses the mount rather than guessing which server to use. Iris checks the temporary upload file through both paths before sending your data.
+For mounted SMB/NFS shares, **enable SSH transfers only if both paths refer to the same files and changes are visible in both directions**. Eligible copies and moves use SFTP in either direction. Re-enter your password or key passphrase after changing the server, port, user, authentication method or key file. If multiple enabled mappings share the most specific mount path, Iris uses the mount rather than guessing which server to use. Iris checks the temporary upload file through both paths before sending your data.
 
 Moves may take longer than copies because Iris verifies the data and waits for it to be saved. Moving to a share can transfer the file twice: once to upload it and once to check it. If the SSH server lacks write synchronization, Iris uses the mount instead. If synchronization fails after upload, Iris keeps the original. Moving from a share uses the mount if SSH can’t open a temporary hard link to the original. On Linux and macOS, canceling during SSH setup lets Iris clean up this link in the background.
 
@@ -88,7 +88,7 @@ Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読�
 
 SFTP への直接接続は読み取り専用です。ダウンロードや移動の検証では読み取り要求をまとめて送り、ディスクアクセスの順序の乱れを抑えます。ダウンロード完了時には次のファイルを開く前にサーバー側のハンドルを解放します。サーバーがファイルの種類を返さない場合、複数の項目を並行して調べます。確認操作が未対応の場合やサーバーの上限に達した場合も、種類を未確定のまま一覧を表示します。切断された場合やファイル・フォルダーを開く際にタイムアウトした場合は、接続先を選び直してください。接続の待ち時間は 30 秒です。
 
-マウントした SMB/NFS 共有では、**両方のパスが同じファイルを指し、変更が双方向に反映される場合に限り** SSH 転送を有効にしてください。条件を満たすコピーや移動は双方向に SFTP を使います。最も深いパスで複数の有効なマッピングが一致した場合は、接続先を推測せずマウントを使います。アップロード前に両方のパスから一時ファイルを確認します。
+マウントした SMB/NFS 共有では、**両方のパスが同じファイルを指し、変更が双方向に反映される場合に限り** SSH 転送を有効にしてください。条件を満たすコピーや移動は双方向に SFTP を使います。サーバー・ポート・ユーザー・認証方式・鍵ファイルを変更した場合はパスワードや鍵のパスフレーズを再入力してください。最も深いパスで複数の有効なマッピングが一致した場合は、接続先を推測せずマウントを使います。アップロード前に両方のパスから一時ファイルを確認します。
 
 移動ではデータを照合して保存完了を待つため、コピーより時間がかかることがあります。共有への移動ではアップロード後に検証のためファイル全体を読み戻し、通信量が 2 倍になる場合があります。SSH サーバーが書き込みの同期に対応しない場合はマウントを使い、転送後の同期に失敗した場合は原本を残します。共有からの移動で原本への一時ハードリンクを SSH から開けない場合はマウントを使います。Linux と macOS では SSH 接続処理中にキャンセルすると、このリンクをバックグラウンドで削除します。
 

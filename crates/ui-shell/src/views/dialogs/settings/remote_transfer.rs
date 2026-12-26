@@ -118,18 +118,10 @@ fn labeled_input<'a>(
     placeholder: &'a str,
     value: &'a str,
     field: crate::remote_transport::EditField,
-    input_width: Option<Length>,
 ) -> iced::widget::Row<'a, Message> {
-    let mut input = text_input(placeholder, value)
+    let input = text_input(placeholder, value)
         .on_input(move |updated| RemoteTransportMessage::EditField(field, updated).into())
         .size(11);
-    if field == crate::remote_transport::EditField::SshPassword {
-        input = input.secure(true);
-    }
-    if let Some(width) = input_width {
-        input = input.width(width);
-    }
-
     row![text(label).size(11).width(Length::Fixed(140.0)), input]
         .spacing(6)
         .align_y(iced::Alignment::Center)
@@ -204,21 +196,18 @@ pub(super) fn build_remote_transport_edit_form<'a>(
             "/Volumes/share",
             &buffer.local_mount_path,
             Field::LocalPath,
-            None
         ),
         labeled_input(
             tr("settings-remote-transfer-host"),
             "nas.local / 192.168.1.10",
             &buffer.host,
             Field::Host,
-            None
         ),
         labeled_input(
             tr("settings-remote-transfer-ssh-user"),
             "user",
             &buffer.ssh_username,
             Field::SshUser,
-            None
         ),
         ssh_port_row,
         labeled_input(
@@ -226,7 +215,6 @@ pub(super) fn build_remote_transport_edit_form<'a>(
             "/volume1/share",
             &buffer.remote_base_path,
             Field::RemoteBase,
-            None
         ),
         row![
             text(tr("settings-remote-transfer-ssh-auth"))
@@ -242,30 +230,42 @@ pub(super) fn build_remote_transport_edit_form<'a>(
         ]
         .spacing(6)
         .align_y(iced::Alignment::Center),
+    ]
+    .push_maybe((buffer.auth == SshAuthKind::IdentityFile).then(|| {
         labeled_input(
             tr("settings-remote-transfer-identity-file"),
             "/Users/name/.ssh/id_ed25519",
             &buffer.ssh_identity_file,
             Field::SshIdentityFile,
-            None
-        ),
-        labeled_input(
-            tr("settings-remote-transfer-ssh-secret"),
-            "Password/IdentityFile only",
-            &buffer.ssh_password,
-            Field::SshPassword,
-            None
-        ),
-        labeled_input(
-            tr("settings-remote-transfer-notes"),
-            "Optional",
-            &buffer.notes,
-            Field::Notes,
-            None
-        ),
-        validation_hint,
-        buttons,
-    ]
+        )
+    }))
+    .push_maybe((buffer.auth != SshAuthKind::Agent).then(|| {
+        let auth = buffer.auth;
+        let label = if auth == SshAuthKind::Password {
+            "connections-password-label"
+        } else {
+            "connections-sftp-passphrase"
+        };
+        row![
+            text(tr(label)).size(11).width(Length::Fixed(140.0)),
+            text_input("", &buffer.ssh_password)
+                .secure(true)
+                .size(11)
+                .on_input(
+                    move |value| RemoteTransportMessage::EditSecret(auth, value.into()).into()
+                )
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center)
+    }))
+    .push(labeled_input(
+        tr("settings-remote-transfer-notes"),
+        "Optional",
+        &buffer.notes,
+        Field::Notes,
+    ))
+    .push(validation_hint)
+    .push(buttons)
     .spacing(6)
     .into()
 }

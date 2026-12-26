@@ -1,5 +1,6 @@
 use crate::i18n::tr;
 use crate::messages::{Message, RemoteTransportMessage};
+use crate::remote_transport::{EditField, SshAuthKind};
 use crate::runtime::app_runtime;
 use crate::state::{AppState, NotificationSeverity};
 use iced::Task;
@@ -25,11 +26,44 @@ pub fn handle(state: &mut AppState, message: RemoteTransportMessage) -> Task<Mes
         RemoteTransportMessage::SaveEdit => save_edit(state),
         RemoteTransportMessage::SecretDeleted(result) => secret_deleted(state, result),
         RemoteTransportMessage::EditField(field, value) => {
-            edit_field(state, field, value);
+            let Some(buffer) = &mut state.remote_transport_edit_buffer else {
+                return Task::none();
+            };
+            match field {
+                EditField::LocalPath => buffer.local_mount_path = value,
+                EditField::RemoteBase => buffer.remote_base_path = value,
+                EditField::Notes => buffer.notes = value,
+                EditField::SshPort => replace_binding(
+                    &mut buffer.ssh_port,
+                    value.trim().parse().unwrap_or(0),
+                    &mut buffer.ssh_password,
+                ),
+                EditField::Host => {
+                    replace_binding(&mut buffer.host, value, &mut buffer.ssh_password)
+                }
+                EditField::SshUser => {
+                    replace_binding(&mut buffer.ssh_username, value, &mut buffer.ssh_password)
+                }
+                EditField::SshIdentityFile => replace_binding(
+                    &mut buffer.ssh_identity_file,
+                    value,
+                    &mut buffer.ssh_password,
+                ),
+            }
             Task::none()
         }
         RemoteTransportMessage::EditAuth(auth) => {
-            edit_auth(state, auth);
+            if let Some(buffer) = &mut state.remote_transport_edit_buffer {
+                replace_binding(&mut buffer.auth, auth, &mut buffer.ssh_password);
+            }
+            Task::none()
+        }
+        RemoteTransportMessage::EditSecret(auth, value) => {
+            if let Some(buffer) = &mut state.remote_transport_edit_buffer {
+                if buffer.auth == auth && auth != SshAuthKind::Agent {
+                    buffer.ssh_password = value.into_nonempty().unwrap_or_default();
+                }
+            }
             Task::none()
         }
     }
@@ -156,18 +190,6 @@ pub fn save_edit(state: &mut AppState) -> Task<Message> {
     Task::none()
 }
 
-pub fn edit_field(state: &mut AppState, field: crate::remote_transport::EditField, value: String) {
-    if let Some(buffer) = state.remote_transport_edit_buffer.as_mut() {
-        field.apply(buffer, value);
-    }
-}
-
-pub fn edit_auth(state: &mut AppState, auth: crate::remote_transport::SshAuthKind) {
-    if let Some(buffer) = state.remote_transport_edit_buffer.as_mut() {
-        buffer.auth = auth;
-    }
-}
-
 fn secret_deleted(state: &mut AppState, result: Result<(), String>) -> Task<Message> {
     if let Err(error) = result {
         state.add_notification(
@@ -178,4 +200,41 @@ fn secret_deleted(state: &mut AppState, result: Result<(), String>) -> Task<Mess
         );
     }
     Task::none()
+}
+
+// A passphrase used locally must never become a remote account password.
+fn replace_binding<T: Eq>(field: &mut T, value: T, secret: &mut String) {
+    if *field != value {
+        secret.clear();
+        *field = value;
+    }
+}
+
+#[test]
+fn mapping_secret_stays_with_its_login_and_auth_method() {
+    use RemoteTransportMessage::{EditAuth, EditField as Edit, EditSecret};
+    let mut state = AppState::default();
+    add_new(&mut state);
+    let mut edit = |message| {
+        let _ = handle(&mut state, message);
+        !state
+            .remote_transport_edit_buffer
+            .as_ref()
+            .unwrap()
+            .ssh_password
+            .is_empty()
+    };
+    let key = SshAuthKind::DefaultKey;
+    let password = SshAuthKind::Password;
+    let secret = EditSecret(key, String::from("test-value").into());
+    edit(EditAuth(key));
+    assert!(edit(secret.clone()));
+    assert!(edit(Edit(EditField::RemoteBase, "/photos".into())));
+    assert!(!edit(EditAuth(password)));
+    assert!(!edit(secret));
+    assert!(edit(EditSecret(
+        password,
+        String::from("test-value").into()
+    )));
+    assert!(!edit(Edit(EditField::Host, "other.example".into())));
 }

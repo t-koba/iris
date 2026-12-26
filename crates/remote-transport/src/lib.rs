@@ -160,7 +160,7 @@ pub struct RemoteTransportMapping {
     pub auth: SshAuthKind,
     /// Used with `IdentityFile` authentication.
     pub ssh_identity_file: String,
-    /// Password for `Password` authentication, or the key passphrase for `IdentityFile`.
+    /// Password for `Password` authentication, or the key passphrase for key authentication.
     pub ssh_password: String,
     /// Disabled mappings are ignored at runtime.
     pub enabled: bool,
@@ -273,37 +273,6 @@ impl RemoteTransportMapping {
                     return Err(RemoteTransportValidationError::EmptySshPassword);
                 }
                 Ok(())
-            }
-        }
-    }
-}
-
-/// Text fields of the edit dialog, so the update handler can use a single `match`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EditField {
-    LocalPath,
-    Host,
-    SshUser,
-    SshPort,
-    SshIdentityFile,
-    SshPassword,
-    RemoteBase,
-    Notes,
-}
-
-impl EditField {
-    /// Writes `value` into the field; an empty numeric field resets it to 0.
-    pub fn apply(self, buf: &mut RemoteTransportMapping, value: String) {
-        match self {
-            EditField::LocalPath => buf.local_mount_path = value,
-            EditField::Host => buf.host = value,
-            EditField::SshUser => buf.ssh_username = value,
-            EditField::SshIdentityFile => buf.ssh_identity_file = value,
-            EditField::SshPassword => buf.ssh_password = value,
-            EditField::RemoteBase => buf.remote_base_path = value,
-            EditField::Notes => buf.notes = value,
-            EditField::SshPort => {
-                buf.ssh_port = value.trim().parse::<u16>().unwrap_or(0);
             }
         }
     }

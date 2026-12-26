@@ -640,7 +640,6 @@ settings-remote-transfer-ssh-user = SSH ユーザー
 settings-remote-transfer-remote-base = リモートベース
 settings-remote-transfer-ssh-auth = SSH 認証
 settings-remote-transfer-identity-file = identity file
-settings-remote-transfer-ssh-secret = SSH パスワード/パスフレーズ
 settings-remote-transfer-notes = メモ
 notification-remote-secret-load-failed-title = リモート認証情報を利用できません
 notification-remote-secret-load-failed-body = { $host } の保存済み SSH secret を読み込めなかったため、このマッピングを無効化しました。{ $error }
