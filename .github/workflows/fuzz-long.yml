@@ -27,7 +27,6 @@ jobs:
           - raw_x3f_parse
           - config_load
           - remote_transport_mount_table
-          - segment_parse
           - ngram_normalize
           - filter_token_parse
           - smb_transform_parse

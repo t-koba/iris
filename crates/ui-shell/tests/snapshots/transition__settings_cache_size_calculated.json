@@ -1,6 +1,6 @@
 {
   "case": "transition__settings_cache_size_calculated",
-  "message": "Settings(StorageUsageCalculated(StorageUsage { thumbnail_bytes: 16777216, index_bytes: 0, tile_bytes: 0, log_bytes: 0, quarantined_bytes: 0 }))",
+  "message": "Settings(StorageUsageCalculated(StorageUsage { thumbnail_bytes: 16777216, tile_bytes: 0, log_bytes: 0, quarantined_bytes: 0 }))",
   "before": {
     "active_pane": 0,
     "dual_pane_enabled": false,

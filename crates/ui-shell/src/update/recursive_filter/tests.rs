@@ -129,9 +129,17 @@ async fn recursive_pdf_lossy_paths_never_read_unicode_siblings() {
         )
         .unwrap();
     }
-    let mut records = walk_local(temp.path(), &WalkOptions::default(), || false)
-        .unwrap()
-        .records;
+    let mut records = Vec::new();
+    walk_local(
+        temp.path(),
+        false,
+        || false,
+        |record| {
+            records.push(record);
+            true
+        },
+    )
+    .unwrap();
     assert_eq!(records.len(), 3);
     assert_eq!(
         records
@@ -152,7 +160,7 @@ async fn recursive_pdf_lossy_paths_never_read_unicode_siblings() {
         &CancellationToken::new(),
         false,
         limits,
-        PdfScanLabels::localized(),
+        &PdfScanLabels::localized(),
     )
     .await;
     for (index, record) in records.iter().enumerate() {
@@ -235,9 +243,17 @@ async fn recursive_image_lossy_paths_never_read_unicode_siblings() {
     image::RgbImage::new(7, 11)
         .save(temp.path().join("native-\u{FFFD}.png"))
         .unwrap();
-    let mut records = walk_local(temp.path(), &WalkOptions::default(), || false)
-        .unwrap()
-        .records;
+    let mut records = Vec::new();
+    walk_local(
+        temp.path(),
+        false,
+        || false,
+        |record| {
+            records.push(record);
+            true
+        },
+    )
+    .unwrap();
     assert_eq!(records.len(), 2);
     let mut model = FilterModel {
         content: true,
@@ -252,7 +268,7 @@ async fn recursive_image_lossy_paths_never_read_unicode_siblings() {
         &token,
         false,
         limits,
-        PdfScanLabels::localized(),
+        &PdfScanLabels::localized(),
     )
     .await;
     assert!(records.iter().all(|record| record.width.is_none()));
@@ -264,7 +280,7 @@ async fn recursive_image_lossy_paths_never_read_unicode_siblings() {
         &token,
         false,
         limits,
-        PdfScanLabels::localized(),
+        &PdfScanLabels::localized(),
     )
     .await;
     let lossy = records

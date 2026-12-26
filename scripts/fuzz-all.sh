@@ -25,7 +25,6 @@ run_target raw_cr3_box
 run_target raw_x3f_parse
 run_target config_load
 run_target remote_transport_mount_table
-run_target segment_parse
 run_target ngram_normalize
 run_target filter_token_parse
 run_target smb_packet_parse

@@ -15,9 +15,6 @@ pub async fn calculate_storage_usage() -> StorageUsage {
                     StorageCategory::Thumbnail => {
                         usage.thumbnail_bytes = usage.thumbnail_bytes.saturating_add(size);
                     }
-                    StorageCategory::Index => {
-                        usage.index_bytes = usage.index_bytes.saturating_add(size);
-                    }
                     StorageCategory::Tile => {
                         usage.tile_bytes = usage.tile_bytes.saturating_add(size);
                     }

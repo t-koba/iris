@@ -231,7 +231,6 @@ pub(super) fn build_cache_settings_section<'a>(
 fn storage_usage_rows<'a>(usage: &StorageUsage) -> iced::widget::Column<'a, Message> {
     column![
         storage_usage_row("settings-cache-category-thumbnails", usage.thumbnail_bytes),
-        storage_usage_row("settings-cache-category-index", usage.index_bytes),
         storage_usage_row("settings-cache-category-tiles", usage.tile_bytes),
         storage_usage_row("settings-cache-category-logs", usage.log_bytes),
         storage_usage_row(

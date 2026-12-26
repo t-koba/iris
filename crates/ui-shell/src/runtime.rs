@@ -277,7 +277,6 @@ pub struct SmbNativeConnectRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageCategory {
     Thumbnail,
-    Index,
     Tile,
     Log,
     Quarantine,

@@ -7,7 +7,7 @@ use crate::i18n::{initialize, tr};
 async fn missing_user_root_keeps_only_private_caches_on_disk() {
     let runtime = AppRuntime::initialize_at(None);
     let root = runtime
-        .cache_dir("index")
+        .cache_dir("thumbnail-cache")
         .unwrap()
         .parent()
         .unwrap()
@@ -40,9 +40,6 @@ async fn missing_user_root_and_temp_keeps_local_browsing() {
     assert!(runtime.mutate_cloud_accounts(|_| Ok(())).await.is_err());
     let local = tempfile::tempdir().unwrap();
     std::fs::write(local.path().join("photo.jpg"), []).unwrap();
-    assert!(runtime
-        .filter_index_cache_path(local.path(), false)
-        .is_none());
     let resolved = runtime.resolve_backend(local.path());
     let dir = runtime
         .object_ref_for_path(local.path(), &resolved)

@@ -310,19 +310,19 @@ mod tests {
     fn clear_disk_cache_dirs_removes_all_cache_categories_and_recreates_dirs() {
         let temp = tempfile::tempdir().expect("tempdir");
         let thumbnail_dir = temp.path().join("thumbnails");
-        let index_dir = temp.path().join("index");
+        let open_dir = temp.path().join("open-cache");
         let tile_dir = temp.path().join("tiles");
         std::fs::create_dir_all(&thumbnail_dir).expect("thumbnail dir");
-        std::fs::create_dir_all(&index_dir).expect("index dir");
+        std::fs::create_dir_all(&open_dir).expect("open dir");
         std::fs::create_dir_all(&tile_dir).expect("tile dir");
         std::fs::write(thumbnail_dir.join("thumb.bin"), b"thumb").expect("thumb");
-        std::fs::write(index_dir.join("root.idx"), b"index").expect("index");
+        std::fs::write(open_dir.join("preview"), b"open").expect("preview");
         std::fs::write(tile_dir.join("8-227-100.png"), b"tile").expect("tile");
 
-        clear_disk_cache_dirs(&[thumbnail_dir.clone(), index_dir.clone(), tile_dir.clone()])
+        clear_disk_cache_dirs(&[thumbnail_dir.clone(), open_dir.clone(), tile_dir.clone()])
             .expect("clear cache dirs");
 
-        for dir in [thumbnail_dir, index_dir, tile_dir] {
+        for dir in [thumbnail_dir, open_dir, tile_dir] {
             assert!(dir.is_dir());
             assert_eq!(
                 std::fs::read_dir(&dir).expect("read dir").count(),

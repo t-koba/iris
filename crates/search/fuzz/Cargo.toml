@@ -14,13 +14,6 @@ iris-search = { path = ".." }
 libfuzzer-sys = "0.4"
 
 [[bin]]
-name = "segment_parse"
-path = "fuzz_targets/segment_parse.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "ngram_normalize"
 path = "fuzz_targets/ngram_normalize.rs"
 test = false

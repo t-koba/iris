@@ -204,7 +204,6 @@ impl AppRuntime {
         [
             (StorageCategory::Thumbnail, "thumbnail-cache"),
             (StorageCategory::Thumbnail, "open-cache"),
-            (StorageCategory::Index, "index"),
             (StorageCategory::Tile, "map-tiles"),
         ]
         .into_iter()
@@ -213,17 +212,6 @@ impl AppRuntime {
 
     pub fn cache_directories(&self) -> Vec<PathBuf> {
         self.cache_storage().map(|(_, path)| path).collect()
-    }
-
-    pub fn filter_index_cache_path(&self, root: &Path, show_hidden: bool) -> Option<PathBuf> {
-        let root = root.to_string_lossy();
-        let hidden_mode = if show_hidden {
-            "include-hidden"
-        } else {
-            "hide-hidden"
-        };
-        let hash = short_config_hash(&["filter-index-v1", hidden_mode, &root]);
-        Some(self.cache_dir("index")?.join(format!("{hash}.idx")))
     }
 
     pub fn storage_directories(&self) -> Vec<(StorageCategory, PathBuf)> {

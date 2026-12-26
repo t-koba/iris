@@ -17,7 +17,7 @@ case "$target" in
   remote_transport_mount_table)
     crate_dir="crates/remote-transport"
     ;;
-  segment_parse|ngram_normalize|filter_token_parse)
+  ngram_normalize|filter_token_parse)
     crate_dir="crates/search"
     ;;
   smb_packet_parse|smb_negotiate_parse|smb_transform_parse|smb_ntlmssp_parse|smb_directory_parse)

@@ -1,6 +1,5 @@
 use crate::ngram::normalize_text;
 use crate::segment::{IndexedKind, SegmentRecord};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -104,29 +103,12 @@ impl Default for FilterModel {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct FilterHit<'a> {
-    pub record: &'a SegmentRecord,
-    pub score: u32,
-    pub annotation: Option<String>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContentSnippet {
     pub snippet: String,
     /// Byte range of the match inside the text the snippet was taken from:
     /// the searched text itself, or its normalized form when only that matched.
     pub match_byte_range: std::ops::Range<usize>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Facets {
-    pub kinds: BTreeMap<IndexedKind, usize>,
-    pub cameras: BTreeMap<String, usize>,
-    pub lenses: BTreeMap<String, usize>,
-    pub gps_present: usize,
-    pub gps_absent: usize,
-    pub gps_points: Vec<(f32, f32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -150,31 +132,12 @@ impl CompiledFilter {
         }
     }
 
-    pub fn matches_record<'a>(
-        &self,
-        record: &'a SegmentRecord,
-        annotation: Option<String>,
-    ) -> Option<FilterHit<'a>> {
-        if !self.matches_non_text_predicates(record) {
-            return None;
-        }
-
-        let score = if self.normalized_text.is_empty() {
-            0
-        } else {
-            let name_score =
-                fuzzy_score_normalized(&normalize_text(&record.name), &self.normalized_text);
-            if self.model.content && annotation.is_some() {
-                name_score.map_or(120, |score| score.saturating_add(80))
-            } else {
-                name_score?
-            }
-        };
-        Some(FilterHit {
-            record,
-            score,
-            annotation,
-        })
+    pub fn matches_record(&self, record: &SegmentRecord, content_hit: bool) -> bool {
+        self.matches_non_text_predicates(record)
+            && (self.normalized_text.is_empty()
+                || (self.model.content && content_hit)
+                || fuzzy_score_normalized(&normalize_text(&record.name), &self.normalized_text)
+                    .is_some())
     }
 
     fn matches_non_text_predicates(&self, record: &SegmentRecord) -> bool {
@@ -216,27 +179,6 @@ impl CompiledFilter {
 
 pub fn fuzzy_name_score(candidate: &str, query: &str) -> Option<u32> {
     fuzzy_score_normalized(&normalize_text(candidate), &normalize_text(query))
-}
-
-pub fn facets_for_records<'a>(records: impl IntoIterator<Item = &'a SegmentRecord>) -> Facets {
-    let mut facets = Facets::default();
-    for record in records {
-        *facets.kinds.entry(record.kind).or_insert(0) += 1;
-        if let Some(camera) = record.camera.as_deref().filter(|value| !value.is_empty()) {
-            *facets.cameras.entry(camera.to_string()).or_insert(0) += 1;
-        }
-        if let Some(lens) = record.lens.as_deref().filter(|value| !value.is_empty()) {
-            *facets.lenses.entry(lens.to_string()).or_insert(0) += 1;
-        }
-        match (record.gps_lat, record.gps_lon) {
-            (Some(lat), Some(lon)) => {
-                facets.gps_present += 1;
-                facets.gps_points.push((lat, lon));
-            }
-            _ => facets.gps_absent += 1,
-        }
-    }
-    facets
 }
 
 pub fn verify_content_match(
@@ -382,23 +324,13 @@ fn next_char_boundary(text: &str, byte_index: usize, max_chars: usize) -> usize 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::segment::Segment;
 
-    /// Every hit, best first.
-    fn filter_segment(segment: &Segment, model: FilterModel) -> Vec<FilterHit<'_>> {
-        let batch = segment.records().len().max(1);
-        crate::stream::filter_records_incremental(
-            segment.records().iter().map(|r| (r, None)),
-            Some(segment.records().len()),
-            model,
-            batch,
-            || false,
-        )
-        .flat_map(|event| match event {
-            crate::stream::FilterEvent::Hits(hits) => hits,
-            _ => Vec::new(),
-        })
-        .collect()
+    fn filter_records(records: &[SegmentRecord], model: FilterModel) -> Vec<&SegmentRecord> {
+        let filter = CompiledFilter::new(model);
+        records
+            .iter()
+            .filter(|record| filter.matches_record(record, false))
+            .collect()
     }
 
     fn record(path: &str) -> SegmentRecord {
@@ -407,12 +339,9 @@ mod tests {
 
     #[test]
     fn fuzzy_score_matches_subsequence_with_kana_folding() {
-        let segment = Segment::new(vec![
-            record("/root/カメラ写真.jpg"),
-            record("/root/memo.txt"),
-        ]);
-        let hits = filter_segment(
-            &segment,
+        let records = [record("/root/カメラ写真.jpg"), record("/root/memo.txt")];
+        let hits = filter_records(
+            &records,
             FilterModel {
                 text: "かめら".to_string(),
                 ..Default::default()
@@ -420,7 +349,7 @@ mod tests {
         );
 
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].record.name, "カメラ写真.jpg");
+        assert_eq!(hits[0].name, "カメラ写真.jpg");
     }
 
     #[test]
@@ -444,10 +373,10 @@ mod tests {
         let mut pdf = record("/root/doc.pdf");
         pdf.kind = IndexedKind::Pdf;
         pdf.mtime_secs = 75;
-        let segment = Segment::new(vec![jpg, pdf]);
+        let records = [jpg, pdf];
 
-        let hits = filter_segment(
-            &segment,
+        let hits = filter_records(
+            &records,
             FilterModel {
                 kinds: vec![IndexedKind::Image],
                 date: Some(RangeFilter {
@@ -471,7 +400,7 @@ mod tests {
         );
 
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].record.name, "photo.jpg");
+        assert_eq!(hits[0].name, "photo.jpg");
     }
 
     #[test]
@@ -502,23 +431,5 @@ mod tests {
         let snippet = verify_content_match(text, "caf\u{e9}", 3).expect("snippet");
 
         assert!(snippet.snippet.contains("caf\u{e9}"), "{}", snippet.snippet);
-    }
-
-    #[test]
-    fn facets_count_available_values_and_gps_points() {
-        let mut with_gps = record("/root/a.jpg");
-        with_gps.kind = IndexedKind::Image;
-        with_gps.camera = Some("Nikon".to_string());
-        with_gps.gps_lat = Some(35.5);
-        with_gps.gps_lon = Some(139.5);
-        let without_gps = record("/root/b.pdf");
-
-        let facets = facets_for_records([&with_gps, &without_gps]);
-
-        assert_eq!(facets.kinds.get(&IndexedKind::Image), Some(&1));
-        assert_eq!(facets.cameras.get("Nikon"), Some(&1));
-        assert_eq!(facets.gps_present, 1);
-        assert_eq!(facets.gps_absent, 1);
-        assert_eq!(facets.gps_points, vec![(35.5, 139.5)]);
     }
 }

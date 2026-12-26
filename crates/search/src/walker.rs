@@ -3,23 +3,6 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WalkOptions {
-    pub recursive: bool,
-    pub include_hidden: bool,
-    pub max_entries: Option<usize>,
-}
-
-impl Default for WalkOptions {
-    fn default() -> Self {
-        Self {
-            recursive: true,
-            include_hidden: false,
-            max_entries: None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WalkStats {
     pub visited_dirs: usize,
@@ -27,97 +10,84 @@ pub struct WalkStats {
     pub skipped_symlinks: usize,
     /// Entries or subdirectories that could not be read (permission denied, vanished mid-walk).
     pub skipped_unreadable: usize,
-    pub truncated: bool,
+
     pub cancelled: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct WalkResult {
-    pub records: Vec<SegmentRecord>,
-    pub stats: WalkStats,
+/// Visit records as they are discovered, without following links. A false
+/// return from the visitor stops the walk, including in nested directories.
+pub fn walk_local(
+    root: &Path,
+    include_hidden: bool,
+    mut is_cancelled: impl FnMut() -> bool,
+    mut visit: impl FnMut(SegmentRecord) -> bool,
+) -> std::io::Result<WalkStats> {
+    let mut stats = WalkStats::default();
+    walk_dir(
+        root,
+        include_hidden,
+        &mut stats,
+        &mut is_cancelled,
+        &mut visit,
+    )?;
+    Ok(stats)
 }
 
-pub fn walk_local<C>(
+fn walk_dir(
     root: &Path,
-    options: &WalkOptions,
-    mut is_cancelled: C,
-) -> std::io::Result<WalkResult>
-where
-    C: FnMut() -> bool,
-{
-    let mut result = WalkResult {
-        records: Vec::new(),
-        stats: WalkStats::default(),
-    };
-    walk_dir(root, options, &mut result, &mut is_cancelled)?;
-    result.records.sort_by(|lhs, rhs| lhs.path.cmp(&rhs.path));
-    Ok(result)
-}
-
-fn walk_dir<C>(
-    root: &Path,
-    options: &WalkOptions,
-    result: &mut WalkResult,
-    is_cancelled: &mut C,
-) -> std::io::Result<()>
-where
-    C: FnMut() -> bool,
-{
-    if result.stats.truncated || result.stats.cancelled {
-        return Ok(());
-    }
+    include_hidden: bool,
+    stats: &mut WalkStats,
+    is_cancelled: &mut impl FnMut() -> bool,
+    visit: &mut impl FnMut(SegmentRecord) -> bool,
+) -> std::io::Result<()> {
     if is_cancelled() {
-        result.stats.cancelled = true;
+        stats.cancelled = true;
         return Ok(());
     }
-    result.stats.visited_dirs += 1;
+    stats.visited_dirs += 1;
     for entry in fs::read_dir(root)? {
         if is_cancelled() {
-            result.stats.cancelled = true;
+            stats.cancelled = true;
             return Ok(());
         }
         let Ok(entry) = entry else {
-            result.stats.skipped_unreadable += 1;
+            stats.skipped_unreadable += 1;
             continue;
         };
         let path = entry.path();
         let file_name = entry.file_name();
-        if !options.include_hidden && is_hidden(&file_name.to_string_lossy()) {
-            result.stats.skipped_hidden += 1;
+        if !include_hidden && is_hidden(&file_name.to_string_lossy()) {
+            stats.skipped_hidden += 1;
             continue;
         }
 
         let Ok(metadata) = fs::symlink_metadata(&path) else {
-            result.stats.skipped_unreadable += 1;
+            stats.skipped_unreadable += 1;
             continue;
         };
         if metadata.file_type().is_symlink() {
-            result.stats.skipped_symlinks += 1;
+            stats.skipped_symlinks += 1;
             continue;
         }
 
         let is_dir = metadata.is_dir();
-        result.records.push(record_from_metadata(&path, &metadata));
-        if reached_limit(options, result) {
-            result.stats.truncated = true;
+        if !visit(record_from_metadata(&path, &metadata)) {
+            stats.cancelled = true;
             return Ok(());
         }
-        if is_dir && options.recursive {
+        if is_dir {
             // A subdirectory that cannot be opened is skipped, not fatal: one unreadable
             // folder must not discard the results of the whole tree. The root itself still
             // fails the walk when it cannot be read.
-            if walk_dir(&path, options, result, is_cancelled).is_err() {
-                result.stats.skipped_unreadable += 1;
+            if walk_dir(&path, include_hidden, stats, is_cancelled, visit).is_err() {
+                stats.skipped_unreadable += 1;
+            }
+            if stats.cancelled {
+                return Ok(());
             }
         }
     }
     Ok(())
-}
-
-fn reached_limit(options: &WalkOptions, result: &WalkResult) -> bool {
-    options
-        .max_entries
-        .is_some_and(|max_entries| result.records.len() >= max_entries)
 }
 
 fn record_from_metadata(path: &Path, metadata: &fs::Metadata) -> SegmentRecord {
@@ -167,12 +137,27 @@ fn is_hidden(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct Listing {
+        records: Vec<SegmentRecord>,
+        stats: WalkStats,
+    }
+    fn collect(path: &Path) -> std::io::Result<Listing> {
+        let mut records = Vec::new();
+        let stats = walk_local(
+            path,
+            false,
+            || false,
+            |r| {
+                records.push(r);
+                true
+            },
+        )?;
+        Ok(Listing { records, stats })
+    }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn walk_local_distinguishes_colliding_lossy_native_locators() {
-        use crate::reconcile::{reconcile_segment, ReconcileStats};
-        use crate::segment::Segment;
         use iris_platform_integration::staging::encode_path;
         use std::collections::HashSet;
         use std::ffi::OsString;
@@ -185,9 +170,7 @@ mod tests {
         for path in [&first, &second, &unicode] {
             fs::write(path, b"same size and timestamp-independent identity").unwrap();
         }
-        let records = walk_local(dir.path(), &WalkOptions::default(), || false)
-            .unwrap()
-            .records;
+        let records = collect(dir.path()).unwrap().records;
         assert_eq!(records.len(), 3);
         assert!(records
             .iter()
@@ -226,63 +209,20 @@ mod tests {
             })
             .collect::<HashSet<_>>();
         assert_eq!(keys.len(), 3);
-
-        let inserted = reconcile_segment(&Segment::default(), records.clone());
-        assert_eq!(
-            inserted.stats,
-            ReconcileStats {
-                inserted: 3,
-                ..ReconcileStats::default()
-            }
-        );
-        assert_eq!(inserted.segment.records().len(), 3);
-        let cache_dir = tempfile::tempdir().unwrap();
-        let cache = cache_dir.path().join("colliding.idx");
-        fs::write(&cache, inserted.segment.to_bytes().unwrap()).unwrap();
-        let restored = Segment::read(&cache).unwrap();
-        assert_eq!(restored, inserted.segment);
-
-        // A fresh rescan must preserve both locators, not reuse one colliding record twice.
-        let fresh = reconcile_segment(&restored, records);
-        assert_eq!(
-            fresh.stats,
-            ReconcileStats {
-                unchanged: 3,
-                ..ReconcileStats::default()
-            }
-        );
-        assert_eq!(fresh.segment, restored);
         fs::remove_file(&first).unwrap();
-        let remaining = walk_local(dir.path(), &WalkOptions::default(), || false)
-            .unwrap()
-            .records;
-        let removed = reconcile_segment(&restored, remaining);
-        assert_eq!(
-            removed.stats,
-            ReconcileStats {
-                removed: 1,
-                unchanged: 2,
-                ..ReconcileStats::default()
-            }
-        );
-        assert_eq!(removed.segment.records().len(), 2);
-        assert!(removed
-            .segment
-            .records()
+        let remaining = collect(dir.path()).unwrap().records;
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining
             .iter()
             .any(|record| record.native_locator == Some(encode_path(&second))));
-        assert!(removed
-            .segment
-            .records()
+        assert!(remaining
             .iter()
             .all(|record| record.native_locator != Some(encode_path(&first))));
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
-    fn walk_local_preserves_lossy_marker_through_cache_and_reconcile() {
-        use crate::reconcile::{reconcile_segment, ReconcileStats};
-        use crate::segment::Segment;
+    fn walk_local_preserves_lossy_marker() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
@@ -295,9 +235,7 @@ mod tests {
         .unwrap();
         fs::write(dir.path().join("native-\u{FFFD}.txt"), b"B").unwrap();
         fs::write(dir.path().join("日本語.txt"), b"Unicode").unwrap();
-        let records = walk_local(dir.path(), &WalkOptions::default(), || false)
-            .unwrap()
-            .records;
+        let records = collect(dir.path()).unwrap().records;
         assert_eq!(records.len(), 3);
         let colliding = records
             .iter()
@@ -316,131 +254,31 @@ mod tests {
                 .unwrap()
                 .local_path_is_lossy
         );
-
-        let segment = Segment::new(records.clone());
-        let cache_path = dir.path().join("root.idx");
-        fs::write(&cache_path, segment.to_bytes().unwrap()).unwrap();
-        let restored = Segment::read(&cache_path).unwrap();
-        assert_eq!(restored, segment);
-        let reconciled = reconcile_segment(&restored, records.clone());
-        assert_eq!(reconciled.segment, segment);
-        assert_eq!(
-            reconciled.stats,
-            ReconcileStats {
-                unchanged: 3,
-                ..ReconcileStats::default()
-            }
-        );
-
-        // Both directions must count deletion even though the display path remains.
-        for removed_lossy in [false, true] {
-            let remaining = records
-                .iter()
-                .filter(|record| {
-                    record.name == "日本語.txt" || record.local_path_is_lossy != removed_lossy
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            let result = reconcile_segment(&restored, remaining.clone());
-            assert_eq!(
-                result.stats,
-                ReconcileStats {
-                    unchanged: 2,
-                    removed: 1,
-                    ..ReconcileStats::default()
-                }
-            );
-            assert_eq!(result.segment.records(), remaining);
-            let reinserted = reconcile_segment(&result.segment, records.clone());
-            assert_eq!(reinserted.segment, segment);
-            assert_eq!(
-                reinserted.stats,
-                ReconcileStats {
-                    unchanged: 2,
-                    inserted: 1,
-                    ..ReconcileStats::default()
-                }
-            );
-        }
     }
 
     #[test]
-    fn cache_and_reconcile_preserve_colliding_lossy_native_locators() {
-        use crate::reconcile::{reconcile_segment, ReconcileStats};
-        use crate::segment::Segment;
-
-        let records = ["native-first", "native-second"]
-            .into_iter()
-            .map(|locator| SegmentRecord {
-                native_locator: Some(locator.into()),
-                path: "a\u{FFFD}.txt".into(),
-                local_path_is_lossy: true,
-                name: "a\u{FFFD}.txt".into(),
-                size: 1,
-                mtime_secs: 0,
-                kind: IndexedKind::File,
-                width: None,
-                height: None,
-                capture_secs: None,
-                capture_offset_min: None,
-                camera: None,
-                lens: None,
-                gps_lat: None,
-                gps_lon: None,
-            })
-            .collect::<Vec<_>>();
-        let segment = Segment::new(records.clone());
-        let dir = tempfile::tempdir().unwrap();
-        let cache_path = dir.path().join("colliding.idx");
-        fs::write(&cache_path, segment.to_bytes().unwrap()).unwrap();
-        let restored = Segment::read(&cache_path).unwrap();
-        assert_eq!(restored.records(), records);
-
-        let inserted = reconcile_segment(&Segment::default(), records.clone());
-        assert_eq!(
-            inserted.stats,
-            ReconcileStats {
-                inserted: 2,
-                ..ReconcileStats::default()
-            }
-        );
-        assert_eq!(inserted.segment, restored);
-
-        let remaining = [records[1].clone()];
-        let removed = reconcile_segment(&restored, remaining.clone());
-        assert_eq!(
-            removed.stats,
-            ReconcileStats {
-                removed: 1,
-                unchanged: 1,
-                ..ReconcileStats::default()
-            }
-        );
-        assert_eq!(removed.segment.records(), remaining);
-    }
-
-    #[test]
-    fn walk_local_classifies_and_sorts_recursive_records() {
+    fn walk_local_classifies_recursive_records() {
         let dir = tempfile::tempdir().expect("tempdir");
         fs::create_dir(dir.path().join("nested")).expect("nested");
         fs::write(dir.path().join("b.pdf"), b"pdf").expect("pdf");
         fs::write(dir.path().join("a.jpg"), b"jpg").expect("jpg");
         fs::write(dir.path().join("nested/c.mp4"), b"video").expect("video");
 
-        let result = walk_local(dir.path(), &WalkOptions::default(), || false).expect("walk");
-        let names = result
+        let result = collect(dir.path()).expect("walk");
+        let mut names = result
             .records
             .iter()
             .map(|record| (record.name.as_str(), record.kind))
             .collect::<Vec<_>>();
 
+        names.sort_unstable();
         assert_eq!(
             names,
             vec![
                 ("a.jpg", IndexedKind::Image),
                 ("b.pdf", IndexedKind::Pdf),
-                ("nested", IndexedKind::Directory),
                 ("c.mp4", IndexedKind::Video),
+                ("nested", IndexedKind::Directory),
             ]
         );
         assert_eq!(result.stats.visited_dirs, 2);
@@ -454,7 +292,7 @@ mod tests {
                 .expect("modern image");
         }
 
-        let result = walk_local(dir.path(), &WalkOptions::default(), || false).expect("walk");
+        let result = collect(dir.path()).expect("walk");
         assert_eq!(result.records.len(), 5);
         assert!(result
             .records
@@ -463,86 +301,28 @@ mod tests {
     }
 
     #[test]
-    fn walk_local_skips_hidden_and_respects_non_recursive_mode() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        fs::create_dir(dir.path().join("nested")).expect("nested");
-        fs::write(dir.path().join(".secret.pdf"), b"hidden").expect("hidden");
-        fs::write(dir.path().join("nested/c.pdf"), b"nested").expect("nested file");
-
-        let result = walk_local(
+    fn walk_stops_when_consumer_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", ".hidden"] {
+            fs::write(dir.path().join(name), []).unwrap();
+        }
+        let mut seen = Vec::new();
+        let stats = walk_local(
             dir.path(),
-            &WalkOptions {
-                recursive: false,
-                include_hidden: false,
-                max_entries: None,
-            },
+            false,
             || false,
-        )
-        .expect("walk");
-
-        assert_eq!(
-            result
-                .records
-                .iter()
-                .map(|record| record.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["nested"]
-        );
-        assert_eq!(result.stats.skipped_hidden, 1);
-        assert_eq!(result.stats.visited_dirs, 1);
-    }
-
-    #[test]
-    fn walk_local_stops_at_entry_limit() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        fs::write(dir.path().join("a.txt"), b"a").expect("a");
-        fs::write(dir.path().join("b.txt"), b"b").expect("b");
-
-        let result = walk_local(
-            dir.path(),
-            &WalkOptions {
-                max_entries: Some(1),
-                ..Default::default()
+            |record| {
+                seen.push(record.name);
+                false
             },
-            || false,
         )
-        .expect("walk");
-
-        assert_eq!(result.records.len(), 1);
-        assert!(result.stats.truncated);
-        assert!(!result.stats.cancelled);
-    }
-
-    #[test]
-    fn walk_local_can_cancel_before_reading_root() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        fs::write(dir.path().join("a.txt"), b"a").expect("a");
-
-        let result = walk_local(dir.path(), &WalkOptions::default(), || true).expect("walk");
-
-        assert!(result.records.is_empty());
-        assert_eq!(result.stats.visited_dirs, 0);
-        assert!(result.stats.cancelled);
-        assert!(!result.stats.truncated);
-    }
-
-    #[test]
-    fn walk_local_can_cancel_between_directory_entries() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        fs::write(dir.path().join("a.txt"), b"a").expect("a");
-        fs::write(dir.path().join("b.txt"), b"b").expect("b");
-        let mut checks = 0;
-
-        let result = walk_local(dir.path(), &WalkOptions::default(), || {
-            checks += 1;
-            checks > 1
-        })
-        .expect("walk");
-
-        assert!(result.records.is_empty());
-        assert_eq!(result.stats.visited_dirs, 1);
-        assert!(result.stats.cancelled);
-        assert!(!result.stats.truncated);
+        .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(stats.cancelled);
+        assert_eq!(collect(dir.path()).unwrap().stats.skipped_hidden, 1);
+        let stats = walk_local(dir.path(), true, || true, |_| panic!("cancelled")).unwrap();
+        assert!(stats.cancelled);
+        assert_eq!(stats.visited_dirs, 0);
     }
 
     #[cfg(unix)]
@@ -565,7 +345,7 @@ mod tests {
             return;
         }
 
-        let result = walk_local(dir.path(), &WalkOptions::default(), || false).expect("walk");
+        let result = collect(dir.path()).expect("walk");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore");
 
         assert_eq!(result.stats.skipped_unreadable, 1);
@@ -586,7 +366,7 @@ mod tests {
         fs::write(outside.path().join("outside.pdf"), b"outside").expect("outside");
         symlink(outside.path(), dir.path().join("outside-link")).expect("symlink");
 
-        let result = walk_local(dir.path(), &WalkOptions::default(), || false).expect("walk");
+        let result = collect(dir.path()).expect("walk");
 
         assert!(result.records.is_empty());
         assert_eq!(result.stats.skipped_symlinks, 1);

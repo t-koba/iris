@@ -8,11 +8,9 @@ use iced::Task;
 use iris_core_domain::types::list::ListEntry;
 use iris_core_domain::types::metadata::MediaMetadata;
 use iris_core_domain::types::object::{ObjectKey, ObjectRef, StableId};
-use iris_search::filter::{facets_for_records, verify_content_match, FilterModel, GpsFilter};
-use iris_search::reconcile::reconcile_segment;
-use iris_search::segment::{IndexedKind, Segment, SegmentRecord};
-use iris_search::stream::{filter_records_incremental, FilterEvent};
-use iris_search::walker::{walk_local, WalkOptions};
+use iris_search::filter::{verify_content_match, CompiledFilter, FilterModel, GpsFilter};
+use iris_search::segment::{IndexedKind, SegmentRecord};
+use iris_search::walker::walk_local;
 use iris_thumb_preview::pdf_text::PdfTextLimits;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -47,29 +45,86 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
         stream::channel::<Message>(
             16,
             move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
-                let root = PathBuf::from(&path);
-                let index_cache_path = app_runtime().filter_index_cache_path(&root, show_hidden);
+                // Backpressure bounds both the walker's read-ahead and the metadata work.
+                const BATCH: usize = 128;
+                let (sender, mut receiver) = tokio::sync::mpsc::channel(BATCH);
                 let walk_token = cancellation_token.clone();
-                let walk_root = root.clone();
-                let walk_result = tokio::task::spawn_blocking(move || {
+                let walker = tokio::task::spawn_blocking(move || {
                     walk_local(
-                        &walk_root,
-                        &WalkOptions {
-                            recursive: true,
-                            include_hidden: show_hidden,
-                            max_entries: None,
-                        },
-                        || walk_token.is_cancelled(),
+                        Path::new(&path),
+                        show_hidden,
+                        || walk_token.is_cancelled() || sender.is_closed(),
+                        |record| sender.blocking_send(record).is_ok(),
                     )
-                })
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result.map_err(|error| error.to_string()));
-
-                let Ok(walk_result) = walk_result else {
-                    let error = walk_result
-                        .err()
-                        .unwrap_or_else(|| "recursive filter failed".to_string());
+                });
+                let filter = CompiledFilter::new(model.clone());
+                let mut scanned = 0;
+                let mut points = Vec::new();
+                let mut records = Vec::with_capacity(BATCH);
+                let mut pending = ProjectionBatch::default();
+                let mut first_batch_sent = false;
+                loop {
+                    let count = tokio::select! {
+                        _ = cancellation_token.cancelled() => return,
+                        count = receiver.recv_many(&mut records, BATCH) => count,
+                    };
+                    if count == 0 {
+                        break;
+                    }
+                    scanned += count;
+                    let mut annotations = enrich_recursive_records_if_needed(
+                        &mut records,
+                        &model,
+                        &cancellation_token,
+                        collect_gps_points,
+                        pdf_limits,
+                        &pdf_scan_labels,
+                    )
+                    .await;
+                    if cancellation_token.is_cancelled() {
+                        return;
+                    }
+                    let mut items = Vec::new();
+                    for (index, record) in records.drain(..).enumerate() {
+                        if collect_gps_points {
+                            points.extend(record.gps_lat.zip(record.gps_lon));
+                        }
+                        let annotation = annotations.remove(&index);
+                        if filter.matches_record(&record, annotation.is_some()) {
+                            items.push((
+                                record.path,
+                                annotation,
+                                record.local_path_is_lossy,
+                                record.native_locator,
+                            ));
+                        }
+                    }
+                    pending.extend(list_entries_for_paths_with_annotations(items).await);
+                    if cancellation_token.is_cancelled() {
+                        return;
+                    }
+                    if pending.is_empty() || (first_batch_sent && !pending.is_due()) {
+                        continue;
+                    }
+                    let batch = PaneMessage::RecursiveFilterBatch {
+                        run_id,
+                        entries: pending.take(),
+                        scanned,
+                        done: false,
+                    };
+                    if output.send(Message::Pane(pane_idx, batch)).await.is_err() {
+                        return;
+                    }
+                    first_batch_sent = true;
+                }
+                if cancellation_token.is_cancelled() {
+                    return;
+                }
+                let result = walker
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result.map_err(|error| error.to_string()));
+                if let Err(error) = result {
                     let _ = output
                         .send(Message::Pane(
                             pane_idx,
@@ -77,130 +132,30 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                         ))
                         .await;
                     return;
-                };
-
-                if cancellation_token.is_cancelled() {
-                    return;
-                }
-                let cache_path_for_read = index_cache_path.clone();
-                let records = walk_result.records;
-                let segment = tokio::task::spawn_blocking(move || match cache_path_for_read {
-                    Some(path) => reconcile_records_with_index_cache(&path, records),
-                    None => Segment::new(records),
-                })
-                .await
-                .unwrap_or_default();
-                if cancellation_token.is_cancelled() {
-                    return;
-                }
-                let mut records = segment.into_records();
-                let mut annotations = enrich_recursive_records_if_needed(
-                    &mut records,
-                    &model,
-                    &cancellation_token,
-                    collect_gps_points,
-                    pdf_limits,
-                    pdf_scan_labels,
-                )
-                .await;
-                if cancellation_token.is_cancelled() {
-                    return;
                 }
                 if collect_gps_points {
-                    let points = facets_for_records(&records).gps_points;
-                    if output
+                    let _ = output
                         .send(Message::Pane(
                             pane_idx,
                             PaneMessage::RecursiveFilterGpsPoints { run_id, points },
                         ))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                        .await;
                 }
-                let segment = Segment::new(records);
-                if let Some(cache_path_for_write) = index_cache_path {
-                    let cache_segment = segment.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        cache_segment.write_atomic(&cache_path_for_write)
-                    })
+                let _ = output
+                    .send(Message::Pane(
+                        pane_idx,
+                        PaneMessage::RecursiveFilterBatch {
+                            run_id,
+                            entries: pending.take(),
+                            scanned,
+                            done: true,
+                        },
+                    ))
                     .await;
-                }
-                if cancellation_token.is_cancelled() {
-                    return;
-                }
-                let filter_token = cancellation_token.clone();
-                // Annotations belong to this query only, never to the index cache.
-                let records = segment
-                    .records()
-                    .iter()
-                    .zip((0..).map(move |index| annotations.remove(&index)));
-                let events = filter_records_incremental(
-                    records,
-                    Some(segment.records().len()),
-                    model,
-                    128,
-                    || filter_token.is_cancelled(),
-                );
-                let mut pending = ProjectionBatch::default();
-                let mut first_batch_sent = false;
-                for event in events {
-                    if cancellation_token.is_cancelled() {
-                        return;
-                    }
-                    // Each group of hits is followed by its cumulative counts.
-                    let (stats, done) = match event {
-                        FilterEvent::Started { .. } => continue,
-                        FilterEvent::Hits(hits) => {
-                            let items = hits
-                                .into_iter()
-                                .map(|hit| {
-                                    (
-                                        hit.record.path.clone(),
-                                        hit.annotation,
-                                        hit.record.local_path_is_lossy,
-                                        hit.record.native_locator.clone(),
-                                    )
-                                })
-                                .collect();
-                            let entries = list_entries_for_paths_with_annotations(items).await;
-                            if cancellation_token.is_cancelled() {
-                                return;
-                            }
-                            pending.extend(entries);
-                            continue;
-                        }
-                        FilterEvent::Progress(stats) => (stats, false),
-                        FilterEvent::Finished(stats) => (stats, true),
-                        FilterEvent::Cancelled(_) => return,
-                    };
-                    if !done && (pending.is_empty() || (first_batch_sent && !pending.is_due())) {
-                        continue;
-                    }
-                    let batch = PaneMessage::RecursiveFilterBatch {
-                        run_id,
-                        entries: pending.take(),
-                        scanned: stats.scanned,
-                        done,
-                    };
-                    if output.send(Message::Pane(pane_idx, batch)).await.is_err() {
-                        return;
-                    }
-                    first_batch_sent = true;
-                }
             },
         ),
         |message| message,
     )
-}
-
-fn reconcile_records_with_index_cache(cache_path: &Path, records: Vec<SegmentRecord>) -> Segment {
-    let existing = Segment::read_cache(cache_path)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    reconcile_segment(&existing, records).segment
 }
 
 async fn enrich_recursive_records_if_needed(
@@ -209,7 +164,7 @@ async fn enrich_recursive_records_if_needed(
     cancellation_token: &CancellationToken,
     collect_gps_points: bool,
     pdf_limits: PdfTextLimits,
-    labels: PdfScanLabels,
+    labels: &PdfScanLabels,
 ) -> HashMap<usize, String> {
     let mut annotations = HashMap::new();
     let needs_pdf_content = model.content && !model.text.trim().is_empty();

@@ -286,7 +286,6 @@ impl Iterator for ThumbnailCacheLruKeys<'_> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StorageUsage {
     pub thumbnail_bytes: u64,
-    pub index_bytes: u64,
     pub tile_bytes: u64,
     pub log_bytes: u64,
     pub quarantined_bytes: u64,
@@ -295,7 +294,6 @@ pub struct StorageUsage {
 impl StorageUsage {
     pub fn total_bytes(&self) -> u64 {
         self.thumbnail_bytes
-            .saturating_add(self.index_bytes)
             .saturating_add(self.tile_bytes)
             .saturating_add(self.log_bytes)
             .saturating_add(self.quarantined_bytes)
