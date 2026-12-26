@@ -198,20 +198,9 @@ impl WriteDestination {
         #[cfg(windows)]
         let file =
             open_verified_stage(&self.path, &self.stage_identity, File::options().read(true))?;
-        #[cfg(target_os = "linux")]
-        let complete = {
-            use rustix::fs::{statx, AtFlags, StatxFlags};
-            let stat = statx(
-                file,
-                "",
-                AtFlags::EMPTY_PATH | AtFlags::STATX_FORCE_SYNC,
-                StatxFlags::SIZE,
-            )
-            .map_err(|e| internal(e.into()))?;
-            stat.stx_mask & StatxFlags::SIZE.bits() != 0 && stat.stx_size == length
-        };
-        #[cfg(not(target_os = "linux"))]
-        let complete = file.metadata().map_err(internal)?.len() == length;
+        #[cfg(windows)]
+        let file = &file;
+        let complete = fresh_stage_size(file).map_err(internal)? == length;
         if !complete {
             return Err(internal(io::Error::other("mounted stage length changed")));
         }
@@ -295,6 +284,25 @@ impl WriteDestination {
             )
         }
     }
+}
+
+pub(super) fn fresh_stage_size(file: &File) -> io::Result<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{statx, AtFlags, StatxFlags};
+        let stat = statx(
+            file,
+            "",
+            AtFlags::EMPTY_PATH | AtFlags::STATX_FORCE_SYNC,
+            StatxFlags::SIZE,
+        )?;
+        if stat.stx_mask & StatxFlags::SIZE.bits() == 0 {
+            return Err(io::Error::other("missing mounted stage size"));
+        }
+        Ok(stat.stx_size)
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(file.metadata()?.len())
 }
 
 #[cfg(windows)]

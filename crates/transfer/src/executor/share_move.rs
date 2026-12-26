@@ -140,6 +140,7 @@ impl StageTransport for CheckedDownload {
         stage: &mut tokio::fs::File,
         mut input: Pin<&mut (dyn AsyncRead + Send)>,
         length: u64,
+        _readback: Option<&mut dyn iris_core_domain::types::read_handle::StageReadback>,
     ) -> io::Result<bool> {
         let mut hash = Sha256::new();
         let mut payload = vec![0; 256 * 1024];

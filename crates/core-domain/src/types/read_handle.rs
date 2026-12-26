@@ -9,3 +9,11 @@ pub struct ReadHandle {
     pub content_length: Option<u64>,
     pub content_range: Option<ByteRange>,
 }
+
+/// Ordered readback through the same bound handle that wrote a private stage.
+/// Call `begin` after the final write acknowledgment, before issuing reads.
+#[async_trait::async_trait]
+pub trait StageReadback: Send {
+    async fn begin(&mut self, stage: &tokio::fs::File) -> std::io::Result<()>;
+    fn update(&mut self, bytes: &[u8]);
+}

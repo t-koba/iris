@@ -188,7 +188,10 @@ async fn mapped_ssh_container() {
         (false, &remote, local.path()),
     ] {
         for moving in [false, true] {
-            for fault in ["conflict", "cancel", "lost stage"] {
+            let faults = ["conflict", "cancel", "lost stage"]
+                .into_iter()
+                .chain((upload && moving).then_some("changed stage"));
+            for fault in faults {
                 job += 1;
                 let dir = tempfile::tempdir_in(parent).unwrap();
                 let dst = dir.path().join("target");
@@ -202,6 +205,18 @@ async fn mapped_ssh_container() {
                             match fault {
                                 "conflict" => fs::write(&target, b"winner").unwrap(),
                                 "cancel" => cancel.cancel_job(&JobId(job)),
+                                "changed stage" => {
+                                    // A successful SSH readback must not authorize
+                                    // publishing a later, equal-length replacement.
+                                    let dir = fs::read_dir(target.parent().unwrap())
+                                        .unwrap()
+                                        .next()
+                                        .unwrap()
+                                        .unwrap();
+                                    let data = dir.path().join("data");
+                                    let len = fs::metadata(&data).unwrap().len();
+                                    fs::write(data, vec![0; len as usize]).unwrap();
+                                }
                                 _ => fs::remove_dir_all(target.parent().unwrap()).unwrap(),
                             }
                         }),

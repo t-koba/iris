@@ -240,10 +240,22 @@ impl BackendAdapter for LocalFsAdapter {
         })
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))??;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut readback = self
+            .verification
+            .as_ref()
+            .and(transport)
+            .map(|_| super::super::verified_move::Readback::default());
         let uploaded = if let Some((transport, length)) = transport {
             let mut stage = fs::File::from_std(file);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let observer = readback
+                .as_mut()
+                .map(|r| r as &mut dyn iris_core_domain::types::read_handle::StageReadback);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let observer = None;
             if transport
-                .try_write(target.path(), &mut stage, reader.as_mut(), length)
+                .try_write(target.path(), &mut stage, reader.as_mut(), length, observer)
                 .await
                 .map_err(|e| BackendError::Internal(Box::new(e)))?
             {
@@ -273,7 +285,7 @@ impl BackendAdapter for LocalFsAdapter {
                     });
                 }
                 check
-                    .verify(target)
+                    .verify(target, uploaded.and(readback))
                     .map_err(|e| BackendError::Internal(Box::new(e)))?
             } else {
                 &target

@@ -13,6 +13,7 @@ impl SftpClient {
         stage: &mut tokio::fs::File,
         reader: Pin<&mut (dyn AsyncRead + Send)>,
         length: u64,
+        readback: Option<&mut dyn iris_core_domain::types::read_handle::StageReadback>,
     ) -> io::Result<bool> {
         if !matches!(self.lstat(path).await, Ok(attrs) if attrs.file_type().is_file() && attrs.size == Some(0))
         {
@@ -69,6 +70,18 @@ impl SftpClient {
         .await?;
         if raw.fstat(id).await?.attrs.size != Some(length) {
             return Err(io::Error::other("SFTP stage length changed"));
+        }
+        if let Some(observe) = readback {
+            // Verify only after every WRITE was acknowledged. A fresh path
+            // open could read a different file than the challenge-bound one.
+            observe.begin(stage).await?;
+            let offsets = (0..length).step_by(connection::SSH_MAX_PACKET_BYTES);
+            let mut chunks = stream::iter(offsets.chain([length]))
+                .map(|offset| handle.transfer_chunk(offset, length))
+                .buffered(TRANSFER_WINDOW);
+            while let Some(data) = chunks.try_next().await? {
+                observe.update(&data);
+            }
         }
         handle.close().await?;
         Ok(true)

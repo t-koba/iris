@@ -525,6 +525,7 @@ async fn retained_proposal_success_restores_after_restart() {
             stage: &mut tokio::fs::File,
             mut reader: std::pin::Pin<&mut (dyn tokio::io::AsyncRead + Send)>,
             length: u64,
+            _readback: Option<&mut dyn iris_core_domain::types::read_handle::StageReadback>,
         ) -> std::io::Result<bool> {
             assert_eq!(tokio::io::copy(&mut reader, stage).await?, length);
             stage.sync_all().await?;

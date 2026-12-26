@@ -48,6 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &mut writer,
                 std::pin::Pin::<&mut tokio::fs::File>::new(&mut input),
                 length,
+                None,
             )
             .await?
         {

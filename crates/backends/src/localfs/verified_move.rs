@@ -24,6 +24,52 @@ pub struct VerifiedMove {
     verified: OnceLock<(WriteDestination, Metadata)>,
 }
 
+pub(super) struct Readback {
+    before: Option<Metadata>,
+    hash: Context,
+}
+
+impl Default for Readback {
+    fn default() -> Self {
+        Self {
+            before: None,
+            hash: Context::new(&SHA256),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl iris_core_domain::types::read_handle::StageReadback for Readback {
+    async fn begin(&mut self, stage: &tokio::fs::File) -> io::Result<()> {
+        let file = stage.try_clone().await?.into_std().await;
+        self.before = tokio::task::spawn_blocking(move || {
+            let size = super::staged_write::fresh_stage_size(&file)?;
+            let meta = file.metadata()?;
+            Ok::<_, io::Error>((size == meta.len()).then_some(meta))
+        })
+        .await??;
+        Ok(())
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.hash.update(data);
+    }
+}
+
+impl Readback {
+    fn verified_digest(self, stage: &Metadata) -> Option<Digest> {
+        // A cached pre-read stat is not proof. On incoherent mounts compare
+        // bytes through the refreshed stage instead, just like a mount copy.
+        let meta = self.before?;
+        (meta.dev() == stage.dev()
+            && meta.ino() == stage.ino()
+            && meta.len() == stage.len()
+            && meta.ctime() == stage.ctime()
+            && meta.ctime_nsec() == stage.ctime_nsec())
+        .then(|| self.hash.finish())
+    }
+}
+
 struct BoundReader {
     stream: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
     hash: Context,
@@ -119,44 +165,50 @@ impl VerifiedMove {
         Some(handle)
     }
 
-    pub(super) fn verify(&self, target: WriteDestination) -> io::Result<&WriteDestination> {
+    pub(super) fn verify(
+        &self,
+        target: WriteDestination,
+        readback: Option<Readback>,
+    ) -> io::Result<&WriteDestination> {
         let mut stage = target.verification_file()?;
         let mut original = self.source.reader()?;
-        #[cfg(target_os = "macos")]
-        {
-            copy_attributes(&original, stage)?;
-            original.rewind()?;
-        }
-        stage.rewind()?;
-        let mut hash = self.downloaded.get().map(|_| Context::new(&SHA256));
-        let mut right = vec![0; 256 * 1024];
-        let mut left = if hash.is_none() {
-            vec![0; right.len()]
-        } else {
-            Vec::new()
-        };
         let before = stage.metadata()?;
         if before.len() != self.metadata().len() {
             return Err(io::Error::other("wrong move length"));
         }
+        stage.rewind()?;
+        let uploaded = readback.and_then(|readback| readback.verified_digest(&before));
+        let digest = uploaded.as_ref().or(self.downloaded.get());
+        let mut hash = digest.map(|_| Context::new(&SHA256));
+        let mut bytes = vec![0; 256 * 1024];
+        let mut check = if hash.is_none() {
+            vec![0; bytes.len()]
+        } else {
+            Vec::new()
+        };
         let mut remaining = before.len();
         while remaining != 0 {
             check_cancel(&self.cancel)?;
-            let n = remaining.min(right.len() as u64) as usize;
-            stage.read_exact(&mut right[..n])?;
-            if let Some(hash) = hash.as_mut() {
-                hash.update(&right[..n]);
+            let n = remaining.min(bytes.len() as u64) as usize;
+            let chunk = &mut bytes[..n];
+            if uploaded.is_some() {
+                original.read_exact(chunk)?;
             } else {
-                original.read_exact(&mut left[..n])?;
-                if left[..n] != right[..n] {
+                stage.read_exact(chunk)?;
+            }
+            if let Some(hash) = hash.as_mut() {
+                hash.update(chunk);
+            } else {
+                original.read_exact(&mut check[..n])?;
+                if check[..n] != *chunk {
                     return Err(io::Error::other("move verification failed"));
                 }
             }
             remaining -= n as u64;
         }
-        if let Some(hash) = hash {
-            if self.downloaded.get().map(AsRef::as_ref) != Some(hash.finish().as_ref()) {
-                return Err(io::Error::other("download verification failed"));
+        if let (Some(hash), Some(expected)) = (hash, digest) {
+            if hash.finish().as_ref() != expected.as_ref() {
+                return Err(io::Error::other("move verification failed"));
             }
         }
         self.source.revalidate()?;
@@ -164,6 +216,8 @@ impl VerifiedMove {
         if (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()) {
             return Err(io::Error::other("stage changed during verification"));
         }
+        #[cfg(target_os = "macos")]
+        copy_attributes(&original, stage)?;
         use std::os::unix::fs::PermissionsExt;
         // A move must not publish a private source with broader read access.
         let mode = (before.mode() | 0o111) & self.metadata().mode() & 0o777;

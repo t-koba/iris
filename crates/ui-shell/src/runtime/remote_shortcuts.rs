@@ -20,6 +20,7 @@ impl iris_backends::localfs::adapter::StageTransport for Upload {
         stage: &mut tokio::fs::File,
         reader: std::pin::Pin<&mut (dyn tokio::io::AsyncRead + Send)>,
         length: u64,
+        readback: Option<&mut dyn iris_core_domain::types::read_handle::StageReadback>,
     ) -> std::io::Result<bool> {
         let Some(remote) = self.mapping.remote_path_for(path) else {
             return Ok(false);
@@ -27,7 +28,7 @@ impl iris_backends::localfs::adapter::StageTransport for Upload {
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(std::io::ErrorKind::Interrupted.into()),
-            result = self.client.try_upload_stage(&remote, stage, reader, length) => {
+            result = self.client.try_upload_stage(&remote, stage, reader, length, readback) => {
                 #[cfg(all(test, target_os = "linux"))]
                 if matches!(result, Ok(true)) {
                     let _ = tests::SSH_READY.try_with(|hook| hook(true));

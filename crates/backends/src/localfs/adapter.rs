@@ -76,6 +76,7 @@ pub trait StageTransport: Send + Sync {
         stage: &mut fs::File,
         reader: Pin<&mut (dyn AsyncRead + Send)>,
         length: u64,
+        readback: Option<&mut dyn iris_core_domain::types::read_handle::StageReadback>,
     ) -> std::io::Result<bool>;
 }
 
