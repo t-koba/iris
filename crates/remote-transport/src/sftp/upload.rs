@@ -294,9 +294,16 @@ impl SftpClient {
             if verifying {
                 let _ = acked_tx.send(length);
                 tokio::try_join!(sync, verify.as_mut())?;
+                // The gated stream cloned the verifier handle; release it
+                // (verify first: it borrows the reader) so finish_transfer
+                // below sees the sole remaining strong reference.
+                drop(verify);
+                drop(gated_reader);
             } else if verifier.is_some() {
                 // Verification already finished during the payload.
                 sync.await?;
+                drop(verify);
+                drop(gated_reader);
             } else {
                 drop(verify);
                 drop(gated_reader);
