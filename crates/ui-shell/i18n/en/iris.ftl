@@ -649,6 +649,7 @@ pdf-text-scan-incomplete = PDF text scan incomplete
 pdf-text-scan-match-unknown = PDF text scan incomplete; match unknown
 
 retained-move-title = Move with recovery copy
+retained-move-sequence = Keep this original as a recovery copy. { $count } more to review. Cancel stops here; earlier moves stand.
 retained-move-intro = The original will be kept as a recovery copy. Nothing will be deleted now.
 retained-move-source = Original: { $path }
 retained-move-destination = Destination: { $path }

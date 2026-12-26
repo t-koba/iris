@@ -381,6 +381,10 @@ async fn retained_retry_consent_cancel_keeps_failed_pending_and_releases_proposa
     });
     app_runtime().store_retained_move_proposal(&new_id, proposal);
 
+    state.mapped_move_tail = Some((
+        new_id.clone(),
+        vec![state.pending_operation.as_ref().expect("old job").items[0].clone()].into_iter(),
+    ));
     // The dialog Cancel button sends `DialogMessage::Close`; the update garbage
     // collector then releases the proposal keyed by the dismissed dialog.
     let _ = crate::update::update(&mut state, Message::Dialog(DialogMessage::Close));
@@ -388,6 +392,10 @@ async fn retained_retry_consent_cancel_keeps_failed_pending_and_releases_proposa
     assert!(
         state.active_dialog.is_none(),
         "canceling consent closes the dialog"
+    );
+    assert!(
+        state.mapped_move_tail.is_none(),
+        "cancel also stops the remaining selection"
     );
     assert!(
         state.retained_move_preparing.is_none(),
@@ -521,6 +529,22 @@ fn eligible_retained_fixture() -> (
     };
     let item = crate::state::PendingFileItem::new(source, destination);
     (dir, drive, item)
+}
+
+#[cfg(windows)]
+#[test]
+fn finishing_one_mapped_move_requires_new_consent_for_the_next() {
+    let (_dir, _drive, item) = eligible_retained_fixture();
+    let id = JobId(9_801_605);
+    let mut state = AppState::default();
+    let mut pending = retained_retry_consent_failed_pending(&id, item.clone());
+    pending.failed.clear();
+    pending.current_index = 1;
+    state.pending_operation = Some(pending);
+    state.mapped_move_tail = Some((id.clone(), vec![item].into_iter()));
+    let _ = super::file_ops::process_pending_operation(&mut state);
+    assert!(state.pending_operation.is_none());
+    assert_ne!(state.retained_move_preparing.expect("next review"), id);
 }
 
 #[cfg(windows)]

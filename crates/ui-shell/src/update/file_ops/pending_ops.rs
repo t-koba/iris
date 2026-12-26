@@ -29,6 +29,24 @@ pub fn start_pending_file_operation_with_undo_action(
     if state.file_operation_busy(None) {
         return crate::update::operation_busy(state);
     }
+    // Each retained proposal owns a different recovery location. Never let
+    // consent, pins or a persisted retry cover an unreviewed second file.
+    #[cfg(windows)]
+    if is_move
+        && items.len() > 1
+        && matches!(undo_action, Some(PendingUndoAction::RecordTransfer))
+        && items.iter().all(|item| {
+            let runtime = app_runtime();
+            let dest = runtime.backend_id_for_path(Path::new(&item.destination_path));
+            item.source.key.backend_id != dest
+                && item.source.key.backend_id.0.starts_with("local")
+                && dest.0.starts_with("local")
+                && (runtime.has_mapped_parent(Path::new(&item.source.display_path))
+                    != runtime.has_mapped_parent(Path::new(&item.destination_path)))
+        })
+    {
+        return start_next_mapped_move(state, items.into_iter());
+    }
     #[cfg(windows)]
     if let Some(task) = try_start_retained_move(state, &items, is_move, &undo_action, None) {
         return task;
@@ -302,6 +320,28 @@ fn unreplayed_op(op: &UndoableOp, pending: &PendingFileOperation) -> UndoableOp 
     }
 }
 
+#[cfg(windows)]
+fn start_next_mapped_move(
+    state: &mut AppState,
+    mut items: std::vec::IntoIter<PendingFileItem>,
+) -> Task<Message> {
+    let Some(item) = items.next() else {
+        return Task::none();
+    };
+    // Re-enter normal admission, including conflict handling, for this name.
+    let task = start_pending_file_operation(state, vec![item], true);
+    if items.len() != 0 {
+        if let Some(owner) = state
+            .retained_move_preparing
+            .as_ref()
+            .or_else(|| state.pending_operation.as_ref().map(|p| &p.job_id))
+        {
+            state.mapped_move_tail = Some((owner.clone(), items));
+        }
+    }
+    task
+}
+
 fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
     let Some(pending) = state.pending_operation.take() else {
         return Task::none();
@@ -395,6 +435,13 @@ fn finish_pending_operation(state: &mut AppState) -> Task<Message> {
         completion_body,
         vec![NotificationAction::Dismiss],
     );
+    #[cfg(windows)]
+    if let Some((_, tail)) = state
+        .mapped_move_tail
+        .take_if(|(id, _)| *id == pending.job_id)
+    {
+        completion_tasks.push(start_next_mapped_move(state, tail));
+    }
     Task::batch(completion_tasks)
 }
 

@@ -866,6 +866,11 @@ fn handle_retained_move_confirm(
             .is_some_and(|current| current.job_id == *old)
         {
             if let Some(current) = state.pending_operation.as_ref() {
+                if let Some((owner, _)) = &mut state.mapped_move_tail {
+                    if owner == old {
+                        *owner = job_id.clone();
+                    }
+                }
                 state.retained_retry_backup = Some(RetainedRetryBackup {
                     replacement_job_id: job_id.clone(),
                     saved: Box::new(current.clone()),

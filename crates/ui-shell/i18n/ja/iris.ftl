@@ -645,6 +645,7 @@ pdf-text-scan-incomplete = PDF 本文の走査は不完全です
 pdf-text-scan-match-unknown = PDF 本文の走査は不完全です。一致の有無は不明です
 
 retained-move-title = 復旧用コピーを残す移動
+retained-move-sequence = この原本を復旧用に残します。この後に残り { $count } 件を確認します。キャンセルしても完了した移動は戻りません。
 retained-move-intro = 元のファイルは復旧用コピーとして残ります。今は何も削除しません。
 retained-move-source = 移動元: { $path }
 retained-move-destination = 移動先: { $path }

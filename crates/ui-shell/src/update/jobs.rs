@@ -243,6 +243,12 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
                     }
                     if let Some(saved) = take_retained_retry_backup_for(state, &job_id) {
                         if saved.job_id == *old {
+                            #[cfg(windows)]
+                            if let Some((owner, _)) = &mut state.mapped_move_tail {
+                                if *owner == job_id {
+                                    *owner = old.clone();
+                                }
+                            }
                             state.pending_operation = Some(*saved);
                             if let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) {
                                 job.state = JobState::Failed;

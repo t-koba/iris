@@ -20,7 +20,8 @@ of photos, RAW images, video, and PDFs.
   Uploads use a checked sibling stage. If SSH setup fails, Iris uses the mount instead.
   On Linux and macOS, moving to a new name verifies the staged file before sending the original
   to Trash. For downloads, a temporary hard link can avoid reading the file again over the mount.
-  Windows supports a confirmed single-file move between NTFS and a supported mapped share drive.
+  Windows asks about each file separately when moving between NTFS and a supported mapped share drive.
+  Cancel stops the selection without reversing completed moves. Unconfirmed files are not queued across restarts.
   For moves from a share, SSH requires temporary hard links. Recover local originals in Jobs;
   share originals stay in the original folder with `.iris-recovery`
   appended and must be restored or removed manually.
@@ -95,8 +96,7 @@ of photos, RAW images, video, and PDFs.
   deletes the retained copy and removes the record (the destination is untouched). Until you discard
   it, Restore can bring the original back. Retrying a retained Move asks for confirmation again, and
   Iris never falls back to an ordinary copy-delete move for it. This flow covers a single regular
-  file to an NTFS destination that does not yet exist; folders, symbolic links, several files at
-  once, and destinations on other backends keep the ordinary rules above. Ordinary local copy-delete
+  file to an NTFS destination that does not yet exist; folders, symbolic links, multi-file moves without a mapped share, and destinations on other backends keep the ordinary rules above. Ordinary local copy-delete
   moves remain disabled; the retained flow above is the exception for the one-file case.
 - **Other:** command palette, configurable shortcuts, English/Japanese UI, and light/dark themes.
 - **Select by pattern:** Open the command palette (Ctrl+P or ⌘P), choose **Select by pattern**, type a pattern such as `IMG_????.jpg`, and press Enter. Iris matches whole names of loaded, visible items, case-sensitively. `?` matches one Unicode scalar and `*` zero or more, including line breaks. Everything else is literal. Matches replace the selection without changing the filter, sort or folder. Esc, invalid input or no matches leave the selection unchanged.

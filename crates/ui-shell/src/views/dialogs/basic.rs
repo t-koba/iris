@@ -421,6 +421,7 @@ pub fn view_retained_move_dialog<'a>(
     source: &'a str,
     destination: &'a str,
     recovery: &'a str,
+    remaining: usize,
 ) -> Element<'a, Message> {
     // Review paths come from held handles: GUID for a journaled local
     // recovery directory, UNC for a manually managed share file.
@@ -428,7 +429,12 @@ pub fn view_retained_move_dialog<'a>(
     let content = column![
         text(tr("retained-move-title")).size(16),
         iced::widget::rule::horizontal(1),
-        text(tr("retained-move-intro")).size(12),
+        text(if remaining == 0 {
+            tr("retained-move-intro")
+        } else {
+            tr_with("retained-move-sequence", &[("count", remaining.into())])
+        })
+        .size(12),
         container(
             column![
                 text(tr_with("retained-move-source", &[("path", source.into())])).size(11),

@@ -182,7 +182,17 @@ fn view_with_dialog<'a>(
             destination,
             recovery,
             ..
-        } => dialogs::view_retained_move_dialog(job_id, source, destination, recovery),
+        } => dialogs::view_retained_move_dialog(
+            job_id,
+            source,
+            destination,
+            recovery,
+            state
+                .mapped_move_tail
+                .as_ref()
+                .filter(|(owner, _)| owner == job_id)
+                .map_or(0, |(_, tail)| tail.len()),
+        ),
     };
 
     // A transfer waits on the conflict question, so a stray click beside it must not answer it.

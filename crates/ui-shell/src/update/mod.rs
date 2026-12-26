@@ -240,19 +240,24 @@ fn cancel_stale_sftp_open(state: &mut AppState) {
 }
 
 #[cfg(windows)]
-fn gc_stale_retained_move(state: &AppState) {
+fn gc_stale_retained_move(state: &mut AppState) {
     let active = match &state.active_dialog {
         Some(crate::state::DialogState::RetainedMoveConfirm { job_id, .. }) => Some(job_id),
         _ => None,
     };
-    crate::runtime::app_runtime().gc_retained_move_proposals(
-        active,
-        state.retained_move_preparing.as_ref(),
-        state
-            .pending_operation
-            .as_ref()
-            .map(|pending| &pending.job_id),
-    );
+    let preparing = state.retained_move_preparing.as_ref();
+    let pending = state
+        .pending_operation
+        .as_ref()
+        .map(|pending| &pending.job_id);
+    if state
+        .mapped_move_tail
+        .as_ref()
+        .is_some_and(|(id, _)| ![active, preparing, pending].contains(&Some(id)))
+    {
+        state.mapped_move_tail = None;
+    }
+    crate::runtime::app_runtime().gc_retained_move_proposals(active, preparing, pending);
 }
 
 fn operation_busy(state: &mut AppState) -> Task<Message> {
