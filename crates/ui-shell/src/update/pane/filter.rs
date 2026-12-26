@@ -210,8 +210,6 @@ pub(super) fn handle(state: &mut AppState, pane_idx: usize, msg: PaneMessage) ->
             if state.pane(pane_idx).filter_run_id == run_id {
                 let pane = state.pane_mut(pane_idx);
                 pane.clear_entries();
-                pane.selected_indices.clear();
-                pane.focused_index = None;
                 pane.filter_recursive_running = false;
                 pane.filter_cancellation_token = None;
                 pane.filter_gps_points.clear();

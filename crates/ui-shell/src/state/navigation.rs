@@ -191,8 +191,7 @@ pub struct PaneState {
     pub filter_recursive_matched: usize,
     pub filter_cancellation_token: Option<CancellationToken>,
     pub metadata_hydration_inflight: HashSet<ObjectKey>,
-    pub last_click_index: Option<EntryIndex>,
-    pub last_click_at: Option<Instant>,
+    pub last_click: Option<(EntryIndex, Instant)>,
     pub view_mode: ViewMode,
     pub sort_key: SortKey,
     pub sort_order: SortOrder,
@@ -303,8 +302,7 @@ impl Default for PaneState {
             filter_recursive_matched: 0,
             filter_cancellation_token: None,
             metadata_hydration_inflight: HashSet::new(),
-            last_click_index: None,
-            last_click_at: None,
+            last_click: None,
             view_mode: ViewMode::List,
             sort_key: SortKey::Name,
             sort_order: SortOrder::Ascending,
@@ -463,13 +461,25 @@ impl PaneState {
         self.rebuild_visible_indices();
     }
 
-    pub fn replace_entries(&mut self, entries: Vec<ListEntry>) {
+    pub(crate) fn record_click(&mut self, index: EntryIndex, now: Instant) -> bool {
+        const DOUBLE_CLICK_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(400);
+        self.last_click
+            .replace((index, now))
+            .is_some_and(|(previous, at)| {
+                previous == index && now.duration_since(at) <= DOUBLE_CLICK_THRESHOLD
+            })
+    }
+
+    fn reset_entry_interactions(&mut self) {
         self.inline_rename = None;
         self.selected_indices.clear();
         self.selection_anchor_key = None;
         self.focused_index = None;
-        self.last_click_index = None;
-        self.last_click_at = None;
+        self.last_click = None;
+    }
+
+    pub fn replace_entries(&mut self, entries: Vec<ListEntry>) {
+        self.reset_entry_interactions();
         self.entries = entries;
         self.facet_counts = FacetCounts::default();
         for entry in &self.entries {
@@ -488,7 +498,8 @@ impl PaneState {
         self.visible_file_indices.clear();
         self.visible_list_row_offsets.clear();
         self.visible_list_row_offsets.push(0.0);
-        self.inline_rename = None;
+        self.reset_entry_interactions();
+        self.metadata_hydration_inflight.clear();
         self.facet_counts = FacetCounts::default();
     }
 
@@ -552,10 +563,6 @@ impl PaneState {
         let run_id = self.next_filter_run_id();
         let cancellation_token = CancellationToken::new();
         self.clear_entries();
-        self.metadata_hydration_inflight.clear();
-        self.selected_indices.clear();
-        self.selection_anchor_key = None;
-        self.focused_index = None;
         self.load_state = PaneLoadState::LoadingInitial;
         self.filter_recursive_running = true;
         self.filter_recursive_scanned = 0;

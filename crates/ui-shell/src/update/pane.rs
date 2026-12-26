@@ -25,7 +25,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-const DOUBLE_CLICK_THRESHOLD_MS: u64 = 400;
 const PATH_SUGGESTION_LIMIT: usize = 8;
 pub(super) const MAP_TILE_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 

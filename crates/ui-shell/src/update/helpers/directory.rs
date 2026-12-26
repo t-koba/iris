@@ -44,12 +44,6 @@ pub fn reset_pane_directory_state(state: &mut AppState, pane_idx: usize) {
     pane.remote_path_request = None;
     pane.directory_load_request = None;
     pane.clear_entries();
-    pane.metadata_hydration_inflight.clear();
-    pane.selected_indices.clear();
-    pane.selection_anchor_key = None;
-    pane.focused_index = None;
-    pane.last_click_index = None;
-    pane.last_click_at = None;
     pane.stop_recursive_filter();
     pane.load_state = PaneLoadState::Idle;
     pane.set_filter_query(String::new());

@@ -95,9 +95,6 @@ pub(super) fn handle(state: &mut AppState, pane_idx: usize, msg: PaneMessage) ->
                 && !pane.entries.is_empty();
             if !preserve_entries {
                 pane.clear_entries();
-                pane.metadata_hydration_inflight.clear();
-                pane.selected_indices.clear();
-                pane.focused_index = None;
             }
             pane.directory_load_request = None;
             pane.load_state = if has_partial_remote_results {

@@ -1,6 +1,6 @@
 # Iris — first public release
 
-Iris is a cross-platform file manager for local disks, network shares (SMB/NFS), read-only SFTP, S3, pCloud, Google Drive, OneDrive and HTTPS WebDAV. Use two panes and tabs to compare folders, or drag files onto a folder to copy or move them.
+Iris is a cross-platform file manager for local disks, network shares (SMB/NFS), read-only SFTP, S3, pCloud, Google Drive, OneDrive and HTTPS WebDAV. Refreshing a listing or starting a subfolder search resets double-click detection. Use two panes and tabs to compare folders, or drag files onto a folder to copy or move them.
 
 View photos, embedded RAW previews, videos and PDFs. Search subfolders by name, file details, GPS area or PDF text. PDF search does not perform OCR and may miss text. **Native screen-reader support is not available yet.**
 
@@ -30,7 +30,7 @@ Release-package startup checks passed on Ubuntu 24.04 LTS (x86_64), macOS 26.7.3
 
 ## 日本語
 
-Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読み取り専用の SFTP、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV を扱えるファイルマネージャーです。2 ペインとタブでフォルダーを見比べたり、ファイルをフォルダーにドラッグしてコピーや移動をしたりできます。
+Iris はローカルディスク、ネットワーク共有（SMB/NFS）、読み取り専用の SFTP、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV を扱えるファイルマネージャーです。一覧の更新時やサブフォルダー検索の開始時にダブルクリックの判定をリセットします。2 ペインとタブでフォルダーを見比べたり、ファイルをフォルダーにドラッグしてコピーや移動をしたりできます。
 
 写真、RAW に埋め込まれたプレビュー画像、動画、PDF を表示できます。名前、ファイル情報、GPS の範囲、PDF 本文でサブフォルダーも検索できます。PDF 本文検索は OCR を行わず、一部の文字を抽出できない場合があります。**ネイティブのスクリーンリーダー対応はまだありません。**
 

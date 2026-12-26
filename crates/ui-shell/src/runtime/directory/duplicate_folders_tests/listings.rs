@@ -214,8 +214,7 @@ async fn duplicate_folder_navigation_preserves_object_identity() {
         let open_a = if pane == 0 {
             let pane = state.pane_mut(pane);
             // Simulate the second click without depending on the test runner's timing.
-            pane.last_click_index = Some(a);
-            pane.last_click_at = Some(std::time::Instant::now() + StdDuration::from_secs(60));
+            pane.record_click(a, std::time::Instant::now() + StdDuration::from_secs(60));
             PaneMessage::SelectItem(a)
         } else {
             state.pane_mut(pane).focused_index = Some(a);

@@ -433,16 +433,18 @@ fn append_entries_respects_active_filter_projection() {
 }
 
 #[test]
-fn replace_entries_clears_the_double_click_tracker() {
+fn double_click_requires_the_same_listing() {
     let mut pane = PaneState::default();
-    pane.replace_entries(vec![tmp_entry("alpha.txt"), tmp_entry("bravo.txt")]);
-    pane.last_click_index = pane.visible_indices().first().copied();
-    pane.last_click_at = Some(std::time::Instant::now());
-
-    pane.replace_entries(vec![tmp_entry("bravo.txt"), tmp_entry("alpha.txt")]);
-
-    assert_eq!(pane.last_click_index, None);
-    assert_eq!(pane.last_click_at, None);
+    let now = std::time::Instant::now();
+    pane.replace_entries(vec![tmp_entry("alpha.txt")]);
+    let index = pane.visible_indices()[0];
+    assert!(!pane.record_click(index, now));
+    pane.replace_entries(vec![tmp_entry("bravo.txt")]);
+    assert!(!pane.record_click(index, now));
+    let _ = pane.begin_recursive_filter();
+    pane.append_entries(vec![tmp_entry("charlie.txt")]);
+    assert!(!pane.record_click(index, now));
+    assert!(pane.record_click(index, now));
 }
 
 #[test]

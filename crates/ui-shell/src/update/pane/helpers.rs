@@ -9,20 +9,13 @@ pub(super) fn handle_select_item(
         return Task::none();
     };
     state.active_pane = pane_idx;
-    let now = std::time::Instant::now();
-    let is_double_click = state.pane(pane_idx).last_click_index == Some(index)
-        && state
-            .pane(pane_idx)
-            .last_click_at
-            .map(|t| now.duration_since(t) <= Duration::from_millis(DOUBLE_CLICK_THRESHOLD_MS))
-            .unwrap_or(false);
-
+    let is_double_click = state
+        .pane_mut(pane_idx)
+        .record_click(index, std::time::Instant::now());
     let shift = state.keyboard_modifiers.shift();
     let command = state.keyboard_modifiers.command();
     {
         let pane = state.pane_mut(pane_idx);
-        pane.last_click_index = Some(index);
-        pane.last_click_at = Some(now);
 
         if shift {
             pane.select_range_to(index, command);
