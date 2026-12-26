@@ -188,7 +188,8 @@ pub struct PaneState {
     pub filter_run_id: u64,
     pub filter_recursive_running: bool,
     pub filter_recursive_scanned: usize,
-    pub filter_recursive_matched: usize,
+    /// The worker already applied the query, including metadata absent from ListEntry.
+    pub showing_recursive_results: bool,
     pub filter_cancellation_token: Option<CancellationToken>,
     pub metadata_hydration_inflight: HashSet<ObjectKey>,
     pub last_click: Option<(EntryIndex, Instant)>,
@@ -299,7 +300,7 @@ impl Default for PaneState {
             filter_run_id: 0,
             filter_recursive_running: false,
             filter_recursive_scanned: 0,
-            filter_recursive_matched: 0,
+            showing_recursive_results: false,
             filter_cancellation_token: None,
             metadata_hydration_inflight: HashSet::new(),
             last_click: None,
@@ -479,6 +480,7 @@ impl PaneState {
     }
 
     pub fn replace_entries(&mut self, entries: Vec<ListEntry>) {
+        self.showing_recursive_results = false;
         self.reset_entry_interactions();
         self.entries = entries;
         self.facet_counts = FacetCounts::default();
@@ -498,6 +500,7 @@ impl PaneState {
         self.visible_file_indices.clear();
         self.visible_list_row_offsets.clear();
         self.visible_list_row_offsets.push(0.0);
+        self.showing_recursive_results = false;
         self.reset_entry_interactions();
         self.metadata_hydration_inflight.clear();
         self.facet_counts = FacetCounts::default();
@@ -517,16 +520,7 @@ impl PaneState {
         self.visible_entry_positions
             .resize(self.entries.len(), ENTRY_NOT_VISIBLE);
 
-        let mut new_visible_indices: Vec<EntryIndex> = if self.filter_query.trim().is_empty() {
-            (first_new_index..self.entries.len())
-                .map(entry_index)
-                .collect()
-        } else {
-            (first_new_index..self.entries.len())
-                .filter(|index| self.entry_matches_filter(*index))
-                .map(entry_index)
-                .collect()
-        };
+        let mut new_visible_indices = self.matching_indices_from(first_new_index);
         if new_visible_indices.is_empty() {
             return;
         }
@@ -562,11 +556,12 @@ impl PaneState {
         self.cancel_filter_task();
         let run_id = self.next_filter_run_id();
         let cancellation_token = CancellationToken::new();
+        self.directory_load_request = None;
         self.clear_entries();
+        self.showing_recursive_results = true;
         self.load_state = PaneLoadState::LoadingInitial;
         self.filter_recursive_running = true;
         self.filter_recursive_scanned = 0;
-        self.filter_recursive_matched = 0;
         self.filter_gps_points.clear();
         self.filter_map_tiles.clear();
         self.filter_map_tiles_loading.clear();
@@ -583,7 +578,6 @@ impl PaneState {
         }
         self.filter_recursive_running = false;
         self.filter_recursive_scanned = 0;
-        self.filter_recursive_matched = 0;
         self.filter_gps_points.clear();
         self.filter_map_tiles.clear();
         self.filter_map_tiles_loading.clear();
@@ -600,7 +594,7 @@ impl PaneState {
         let Some(entry) = self.entries.get(index) else {
             return false;
         };
-        entry_matches_model(entry, &self.filter_model)
+        self.showing_recursive_results || entry_matches_model(entry, &self.filter_model)
     }
 
     pub fn visible_entries(&self) -> impl Iterator<Item = (EntryIndex, &ListEntry)> {
@@ -731,18 +725,19 @@ impl PaneState {
         self.rebuild_visible_indices();
     }
 
+    fn matching_indices_from(&self, start: usize) -> Vec<EntryIndex> {
+        let indices = start..self.entries.len();
+        if self.showing_recursive_results || !self.is_filter_active() {
+            return indices.map(entry_index).collect();
+        }
+        indices
+            .filter(|&index| self.entry_matches_filter(index))
+            .map(entry_index)
+            .collect()
+    }
+
     pub fn rebuild_visible_indices(&mut self) {
-        let mut indices: Vec<EntryIndex> = if self.filter_query.trim().is_empty() {
-            (0..self.entries.len()).map(entry_index).collect()
-        } else {
-            self.entries
-                .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| {
-                    entry_matches_model(entry, &self.filter_model).then_some(entry_index(index))
-                })
-                .collect()
-        };
+        let mut indices = self.matching_indices_from(0);
         sort_visible_indices_by(&self.entries, &mut indices, self.sort_key, self.sort_order);
         self.visible_entry_indices = indices;
         self.finish_visible_projection();

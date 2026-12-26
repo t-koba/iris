@@ -12,7 +12,8 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
             request,
             entries,
         } => {
-            if state.pane(0).directory_target() != target {
+            if state.pane(0).showing_recursive_results || state.pane(0).directory_target() != target
+            {
                 return Task::none();
             }
             if request.is_none() && state.pane(0).directory_load_request.is_some() {
@@ -89,7 +90,10 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
         }
         DirectoryMessage::LoadFailed { target, error } => {
             let pane = state.pane_mut(0);
-            if pane.directory_target() == target && pane.directory_load_request.is_none() {
+            if !pane.showing_recursive_results
+                && pane.directory_target() == target
+                && pane.directory_load_request.is_none()
+            {
                 pane.load_state = PaneLoadState::Failed { message: error };
             }
         }
@@ -148,7 +152,8 @@ fn schedule_directory_refresh(
     if state.pane(pane_idx).current_path.is_empty() {
         return Task::none();
     }
-    if state.pane(pane_idx).current_path != path {
+    // A directory watch cannot refresh a recursive result set.
+    if state.pane(pane_idx).showing_recursive_results || state.pane(pane_idx).current_path != path {
         return Task::none();
     }
 

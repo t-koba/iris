@@ -291,7 +291,6 @@ fn recursive_filter_batches_ignore_stale_runs() {
                 run_id: stale,
                 entries: vec![local_entry("/tmp/stale.txt", false)],
                 scanned: 1,
-                matched: 1,
                 done: true,
             },
         ),
@@ -308,7 +307,6 @@ fn recursive_filter_batches_ignore_stale_runs() {
                 run_id,
                 entries: vec![local_entry("/tmp/live.txt", false)],
                 scanned: 2,
-                matched: 1,
                 done: true,
             },
         ),
@@ -318,7 +316,7 @@ fn recursive_filter_batches_ignore_stale_runs() {
     assert_eq!(pane.entries.len(), 1);
     assert_eq!(pane.entries[0].name, "live.txt");
     assert_eq!(pane.filter_recursive_scanned, 2);
-    assert_eq!(pane.filter_recursive_matched, 1);
+    assert_eq!(pane.visible_indices().len(), 1);
     assert!(!pane.filter_recursive_running);
     assert_eq!(pane.load_state, PaneLoadState::Loaded);
 }
@@ -332,27 +330,26 @@ fn recursive_filter_hits_reuse_normal_selection_and_preview_paths() {
     let hit = local_entry("/tmp/root/nested/report.pdf", false);
     let expected_ref = hit.object_ref.clone();
 
-    let batch = |entries, matched, done| {
+    let batch = |entries, done| {
         Message::Pane(
             0,
             PaneMessage::RecursiveFilterBatch {
                 run_id,
                 entries,
                 scanned: 10,
-                matched,
                 done,
             },
         )
     };
     let _ = update(
         &mut state,
-        batch(vec![local_entry("/tmp/a.txt", false), hit], 2, false),
+        batch(vec![local_entry("/tmp/a.txt", false), hit], false),
     );
     assert_eq!(state.pane(0).focused_index, Some(0));
     let _ = update(&mut state, Message::Pane(0, PaneMessage::SelectItem(1)));
     let _ = update(
         &mut state,
-        batch(vec![local_entry("/tmp/b.txt", false)], 3, true),
+        batch(vec![local_entry("/tmp/b.txt", false)], true),
     );
 
     assert_eq!(state.pane(0).focused_index, Some(1));
@@ -486,4 +483,52 @@ fn gps_failed_tile_is_retried_after_backoff() {
 
     assert!(state.pane(0).filter_map_tiles_loading.contains(&tile));
     assert!(!state.pane(0).filter_map_tiles_failed.contains_key(&tile));
+}
+
+#[tokio::test]
+async fn recursive_pdf_text_hits_survive_sort_until_the_search_is_cleared() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let nested = root.path().join("nested");
+    std::fs::create_dir(&nested).expect("nested folder");
+    // Both texts contain all query trigrams; only one contains the phrase.
+    for (name, text) in [
+        ("doc.pdf", "needle"),
+        ("other.pdf", "need edle"),
+        ("needle.pdf", "need edle"),
+    ] {
+        let stream = format!("BT ({text}) Tj ET\n");
+        std::fs::write(nested.join(name), format!("%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Contents 4 0 R >> endobj\n4 0 obj << /Length {} >> stream\n{stream}endstream endobj\n%%EOF",stream.len())).expect("write pdf");
+    }
+    let mut state = AppState::default();
+    state.pane_mut(0).current_path = root.path().to_string_lossy().into_owned();
+    let task = update(
+        &mut state,
+        Message::Pane(
+            0,
+            PaneMessage::SetFilter("needle scope:recursive content:true".into()),
+        ),
+    );
+    for message in collect_task_messages(task).await {
+        let _ = update(&mut state, message);
+    }
+    let pane = state.pane_mut(0);
+    assert_eq!(pane.visible_indices().len(), 2);
+    pane.sort_entries();
+    {
+        let mut hits = pane.visible_entries().map(|(_, entry)| entry);
+        let doc = hits.next().expect("text hit");
+        assert_eq!(doc.name, "doc.pdf");
+        assert!(doc
+            .annotation
+            .as_deref()
+            .expect("snippet")
+            .contains("needle"));
+        assert_eq!(hits.next().expect("name hit").name, "needle.pdf");
+    }
+    let task = update(&mut state, Message::ClearFilter);
+    for message in collect_task_messages(task).await {
+        let _ = update(&mut state, message);
+    }
+    assert_eq!(state.pane(0).entries.len(), 1);
+    assert_eq!(state.pane(0).entries[0].name, "nested");
 }

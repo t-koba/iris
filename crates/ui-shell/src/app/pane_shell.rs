@@ -207,7 +207,7 @@ fn view_filter_bar(state: &AppState, pane_idx: usize) -> Element<'_, Message> {
         tr_with(
             "pane-filter-recursive-progress",
             &[
-                ("matches", pane.filter_recursive_matched.into()),
+                ("matches", match_count.into()),
                 ("scanned", pane.filter_recursive_scanned.into()),
             ],
         )

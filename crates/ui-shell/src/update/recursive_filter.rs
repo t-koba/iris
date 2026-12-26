@@ -157,6 +157,18 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                                     &pdf_scan_labels,
                                 )
                                 .await;
+                                // Bloom signatures only nominate candidates. Keep a filename
+                                // match independently of whether the PDF text confirmed it.
+                                if hit.content_candidate
+                                    && annotation.is_none()
+                                    && iris_search::filter::fuzzy_name_score(
+                                        &hit.record.name,
+                                        &filter_text,
+                                    )
+                                    .is_none()
+                                {
+                                    continue;
+                                }
                                 items.push((
                                     hit.record.path.clone(),
                                     annotation,
@@ -185,7 +197,6 @@ pub(super) fn recursive_filter_task(request: RecursiveFilterRequest) -> Task<Mes
                         run_id,
                         entries: pending.take(),
                         scanned: stats.scanned,
-                        matched: stats.matched,
                         done,
                     };
                     if output.send(Message::Pane(pane_idx, batch)).await.is_err() {

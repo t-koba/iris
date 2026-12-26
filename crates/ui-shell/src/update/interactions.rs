@@ -16,6 +16,10 @@ fn external_dnd_target(state: &AppState) -> Option<DndTarget> {
 
 /// Re-reads the folder shown in `pane_index`, keeping the current listing on screen meanwhile.
 pub(super) fn refresh_pane(state: &mut AppState, pane_index: usize) -> Task<Message> {
+    if state.pane(pane_index).showing_recursive_results {
+        let query = state.pane(pane_index).filter_query.clone();
+        return pane::handle_pane_message(state, pane_index, PaneMessage::SetFilter(query));
+    }
     let load_state = if state.pane(pane_index).entries.is_empty() {
         PaneLoadState::LoadingInitial
     } else {
@@ -286,8 +290,11 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::ClearFilter => {
             let pane_idx = state.active_pane;
-            state.pane_mut(pane_idx).set_filter_query(String::new());
-            return refresh_preview_for_selection(state);
+            return pane::handle_pane_message(
+                state,
+                pane_idx,
+                PaneMessage::SetFilter(String::new()),
+            );
         }
         Message::ToggleHiddenFiles => {
             state.show_hidden_files = !state.show_hidden_files;

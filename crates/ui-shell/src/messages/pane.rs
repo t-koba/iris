@@ -107,7 +107,6 @@ pub enum PaneMessage {
         run_id: u64,
         entries: Vec<ListEntry>,
         scanned: usize,
-        matched: usize,
         done: bool,
     },
     /// GPS points within the recursive filter scope.

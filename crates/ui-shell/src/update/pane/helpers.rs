@@ -48,67 +48,39 @@ pub(super) fn handle_set_filter(
     let PaneMessage::SetFilter(query) = message else {
         return Task::none();
     };
-    let (
-        path,
-        show_hidden,
-        model,
-        run_id,
-        cancellation_token,
-        should_run_recursive,
-        collect_gps_points,
-    ) = {
-        let show_hidden = state.show_hidden_files;
-        let pane = state.pane_mut(pane_idx);
-        pane.set_filter_query(query);
-        pane.scroll_y = 0.0;
-        let should_run_recursive = pane.is_filter_active()
-            && pane.filter_model.scope == Scope::Recursive
-            && !app_runtime().is_virtual_display_path(&pane.current_path);
-        let collect_gps_points = pane.filter_gps_picker_open;
-        if should_run_recursive {
-            let (run_id, cancellation_token) = pane.begin_recursive_filter();
-            (
-                pane.current_path.clone(),
-                show_hidden,
-                pane.filter_model.clone(),
-                run_id,
-                Some(cancellation_token),
-                true,
-                collect_gps_points,
-            )
+    let show_hidden = state.show_hidden_files;
+    let pdf_limits = state.pdf_text_search.limits();
+    let pane = state.pane_mut(pane_idx);
+    let restore_directory = pane.showing_recursive_results;
+    if restore_directory {
+        pane.clear_entries();
+    }
+    pane.set_filter_query(query);
+    pane.scroll_y = 0.0;
+    let task = if pane.is_filter_active()
+        && pane.filter_model.scope == Scope::Recursive
+        && !app_runtime().is_virtual_display_path(&pane.current_path)
+    {
+        let (run_id, cancellation_token) = pane.begin_recursive_filter();
+        recursive_filter_task(RecursiveFilterRequest {
+            pane_idx,
+            run_id,
+            path: pane.current_path.clone(),
+            show_hidden,
+            model: pane.filter_model.clone(),
+            cancellation_token,
+            collect_gps_points: pane.filter_gps_picker_open,
+            pdf_limits,
+        })
+    } else {
+        pane.stop_recursive_filter();
+        if restore_directory {
+            load_current_directory(state, pane_idx)
         } else {
-            pane.stop_recursive_filter();
-            (
-                String::new(),
-                show_hidden,
-                pane.filter_model.clone(),
-                pane.filter_run_id,
-                None,
-                false,
-                false,
-            )
+            schedule_visible_metadata_hydration(state, pane_idx)
         }
     };
-    if should_run_recursive {
-        let cancellation_token =
-            cancellation_token.expect("recursive filter has a cancellation token");
-        return Task::batch([
-            refresh_preview_for_selection(state),
-            recursive_filter_task(RecursiveFilterRequest {
-                pane_idx,
-                run_id,
-                path,
-                show_hidden,
-                model,
-                cancellation_token,
-                collect_gps_points,
-                pdf_limits: state.pdf_text_search.limits(),
-            }),
-        ]);
-    }
-    let preview_task = refresh_preview_for_selection(state);
-    let metadata_task = schedule_visible_metadata_hydration(state, pane_idx);
-    Task::batch([preview_task, metadata_task])
+    Task::batch([refresh_preview_for_selection(state), task])
 }
 
 pub(super) fn rename_object_task(target: ObjectRef, new_name: String) -> Task<Message> {

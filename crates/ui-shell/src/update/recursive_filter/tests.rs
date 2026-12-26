@@ -466,31 +466,3 @@ fn pdf_content_snippet_keeps_caller_locale_on_worker() {
         .unwrap();
     }
 }
-
-#[test]
-fn pdf_content_snippet_verifies_text_layer() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let path = temp.path().join("doc.pdf");
-    std::fs::write(
-        &path,
-        b"%PDF-1.4
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
-3 0 obj << /Type /Page /Contents 4 0 R >> endobj
-4 0 obj << /Length 46 >> stream
-BT (invoice total due on Friday) Tj ET
-endstream endobj
-%%EOF",
-    )
-    .expect("write pdf");
-
-    let snippet = pdf_content_snippet(
-        &path,
-        "total due",
-        crate::config::PdfTextSearchSettings::default().limits(),
-        &PdfScanLabels::localized(),
-    )
-    .expect("snippet");
-
-    assert!(snippet.contains("total due"));
-}

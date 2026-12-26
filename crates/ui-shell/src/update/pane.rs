@@ -142,6 +142,9 @@ pub fn handle_pane_message(
             return navigate_pane_to_path(state, pane_idx, path);
         }
 
+        PaneMessage::RetryDirectory if state.pane(pane_idx).showing_recursive_results => {
+            return super::interactions::refresh_pane(state, pane_idx);
+        }
         PaneMessage::RetryDirectory => return load_current_directory(state, pane_idx),
 
         PaneMessage::NavigateToBreadcrumb(index) => {

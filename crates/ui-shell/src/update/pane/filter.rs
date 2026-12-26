@@ -209,6 +209,7 @@ pub(super) fn handle(state: &mut AppState, pane_idx: usize, msg: PaneMessage) ->
             if state.pane(pane_idx).filter_run_id == run_id {
                 let pane = state.pane_mut(pane_idx);
                 pane.clear_entries();
+                pane.showing_recursive_results = true;
                 pane.filter_recursive_running = false;
                 pane.filter_cancellation_token = None;
                 pane.filter_gps_points.clear();
@@ -239,7 +240,6 @@ pub(super) fn handle(state: &mut AppState, pane_idx: usize, msg: PaneMessage) ->
             run_id,
             entries,
             scanned,
-            matched,
             done,
         } => {
             if state.pane(pane_idx).filter_run_id != run_id {
@@ -248,7 +248,6 @@ pub(super) fn handle(state: &mut AppState, pane_idx: usize, msg: PaneMessage) ->
             {
                 let pane = state.pane_mut(pane_idx);
                 pane.filter_recursive_scanned = scanned;
-                pane.filter_recursive_matched = matched;
                 pane.append_entries(entries);
                 pane.load_state = if done {
                     PaneLoadState::Loaded
