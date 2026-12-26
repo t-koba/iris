@@ -23,31 +23,11 @@ pub fn start_pending_file_operation_with_undo_action(
     is_move: bool,
     undo_action: Option<PendingUndoAction>,
 ) -> Task<Message> {
-    // A retained move reserves the next job identity until its prompt resolves.
-    let busy = state.pending_operation.is_some();
-    #[cfg(windows)]
-    let busy = busy
-        || state.retained_move_preparing.is_some()
-        || matches!(
-            state.active_dialog,
-            Some(crate::state::DialogState::RetainedMoveConfirm { .. })
-        );
-    if busy || items.is_empty() {
-        // Replay already popped its entry. No job will own it or report completion.
-        match undo_action {
-            Some(PendingUndoAction::RecordOp(op)) => state.undo_journal.push_redo(op),
-            Some(PendingUndoAction::PushRedo(op)) => state.undo_journal.push_undo_from_redo(op),
-            Some(PendingUndoAction::RecordTransfer) | None => {}
-        }
-        if busy {
-            state.add_notification(
-                NotificationSeverity::Warning,
-                tr("notification-operation-busy-title"),
-                tr("notification-operation-busy-message"),
-                vec![],
-            );
-        }
+    if items.is_empty() {
         return Task::none();
+    }
+    if state.file_operation_busy(None) {
+        return crate::update::operation_busy(state);
     }
     #[cfg(windows)]
     if let Some(task) = try_start_retained_move(state, &items, is_move, &undo_action, None) {

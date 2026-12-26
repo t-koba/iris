@@ -275,6 +275,11 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             // Stop starting new files right away, not only once the runtime reports the state.
             set_job_state_if(state, &job_id, JobState::Running, JobState::Paused);
         }
+        JobMessage::Resume(ref job_id) | JobMessage::Retry(ref job_id)
+            if state.file_operation_busy(Some(job_id)) =>
+        {
+            return operation_busy(state)
+        }
         JobMessage::Resume(job_id) => {
             app_runtime().resume_job(&job_id);
             set_job_state_if(state, &job_id, JobState::Paused, JobState::Running);
@@ -321,9 +326,6 @@ pub fn handle(state: &mut AppState, message: JobMessage) -> Task<Message> {
             // Non-retained: install the peeked restore without a second lookup.
             dismiss_job_decisions(state, &job_id);
             app_runtime().resume_job(&job_id);
-            if state.pending_operation.is_some() {
-                return Task::none();
-            }
             if install_restored_pending_operation(
                 state,
                 &job_id,
@@ -520,42 +522,6 @@ fn retry_retained_fresh_consent(
     Task::none()
 }
 
-/// A retained Retry must not disturb the retryable old job when the fresh
-/// prompt cannot start: another operation owns the lifecycle (a different
-/// pending job), a retained prompt is already preparing, or a retained dialog
-/// is already open.
-fn retained_retry_busy(state: &AppState, job_id: &JobId) -> bool {
-    if state
-        .pending_operation
-        .as_ref()
-        .is_some_and(|pending| pending.job_id != *job_id)
-    {
-        return true;
-    }
-    // Mirrors the retained guard in
-    // `update/file_ops/pending_ops.rs::start_pending_file_operation_with_undo_action`:
-    // one retained prompt owns the next job identity until it resolves.
-    #[cfg(windows)]
-    if state.retained_move_preparing.is_some()
-        || matches!(
-            &state.active_dialog,
-            Some(crate::state::DialogState::RetainedMoveConfirm { .. })
-        )
-    {
-        return true;
-    }
-    false
-}
-
-fn notify_operation_busy(state: &mut AppState) {
-    state.add_notification(
-        NotificationSeverity::Warning,
-        tr("notification-operation-busy-title"),
-        tr("notification-operation-busy-message"),
-        vec![],
-    );
-}
-
 /// UI-side remainder of superseding a retained job once its replacement is
 /// durably stored: dismiss its decisions and mark the Jobs entry canceled so a
 /// restart cannot resurrect it as an ordinary transfer. The persisted-job
@@ -577,10 +543,6 @@ pub(crate) fn supersede_retained_job(state: &mut AppState, old_job_id: &JobId) {
 /// fresh prompt is prepared and shown, so dismissing the prompt or a
 /// preparation failure leaves the job retryable; confirming replaces it.
 fn retry_retained_in_session(state: &mut AppState, job_id: &JobId) -> Task<Message> {
-    if retained_retry_busy(state, job_id) {
-        notify_operation_busy(state);
-        return Task::none();
-    }
     let (items, undo_action) = match state
         .pending_operation
         .as_ref()
@@ -610,10 +572,6 @@ fn retry_retained_restored(
     current_index: usize,
     skipped: std::collections::BTreeSet<usize>,
 ) -> Task<Message> {
-    if retained_retry_busy(state, job_id) {
-        notify_operation_busy(state);
-        return Task::none();
-    }
     let remaining = items
         .into_iter()
         .enumerate()

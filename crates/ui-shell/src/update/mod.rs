@@ -255,19 +255,24 @@ fn gc_stale_retained_move(state: &AppState) {
     );
 }
 
+fn operation_busy(state: &mut AppState) -> Task<Message> {
+    state.add_notification(
+        NotificationSeverity::Warning,
+        tr("notification-operation-busy-title"),
+        tr("notification-operation-busy-message"),
+        vec![],
+    );
+    Task::none()
+}
+
 fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
-    #[cfg(windows)]
-    let retained_busy = state.retained_move_preparing.is_some()
-        || matches!(
-            &state.active_dialog,
-            Some(crate::state::DialogState::RetainedMoveConfirm { .. })
-        );
-    #[cfg(not(windows))]
-    let retained_busy = false;
-    let mutation_is_busy = (state.pending_operation.is_some() || retained_busy)
+    let mutation_is_busy = state.file_operation_busy(None)
         && matches!(
             &message,
-            Message::Paste
+            Message::Undo
+                | Message::ConfirmRemoteUndo
+                | Message::Redo
+                | Message::Paste
                 | Message::DeleteSelected
                 | Message::Rename(..)
                 | Message::BatchRenameSelected
@@ -276,13 +281,7 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
                 | Message::MoveToOtherPane
         );
     if mutation_is_busy {
-        state.add_notification(
-            NotificationSeverity::Warning,
-            tr("notification-operation-busy-title"),
-            tr("notification-operation-busy-message"),
-            vec![],
-        );
-        return Task::none();
+        return operation_busy(state);
     }
 
     if state.context_menu.is_some() && matches!(message, Message::Sidebar(_) | Message::Tab(_)) {

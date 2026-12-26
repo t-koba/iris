@@ -11,12 +11,12 @@ use crate::update::undo_ops::{
 use iced::Task;
 
 pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
-    match msg {
+    let task = match msg {
         Message::Undo => {
-            let Some(op) = state.undo_journal.peek_undo().cloned() else {
+            let Some(op) = state.undo_journal.peek_undo() else {
                 return Task::none();
             };
-            if remote_copy_undo_unavailable(&op) {
+            if remote_copy_undo_unavailable(op) {
                 state.add_notification(
                     NotificationSeverity::Warning,
                     tr("notification-remote-copy-undo-unavailable-title"),
@@ -25,7 +25,7 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
                 );
                 return Task::none();
             }
-            if undo_requires_remote_confirmation(&op) {
+            if undo_requires_remote_confirmation(op) {
                 if !state.remote_copy_undo_enabled {
                     state.add_notification(
                         NotificationSeverity::Warning,
@@ -37,7 +37,7 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
                 }
                 state.active_dialog = Some(DialogState::RemoteUndoConfirmation {
                     item_count: op.items.len(),
-                    op,
+                    op: op.clone(),
                 });
                 return Task::none();
             }
@@ -47,21 +47,18 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
             perform_undo(state, op)
         }
         Message::ConfirmRemoteUndo => {
-            let expected_op = match &state.active_dialog {
-                Some(DialogState::RemoteUndoConfirmation { op, .. }) => Some(op.clone()),
-                _ => None,
+            let Some(DialogState::RemoteUndoConfirmation { op, .. }) = &state.active_dialog else {
+                return Task::none();
             };
+            let confirmed = state.undo_journal.peek_undo() == Some(op);
             state.active_dialog = None;
-            let Some(expected_op) = expected_op else {
-                return Task::none();
-            };
-            let Some(op) = state.undo_journal.pop_undo() else {
-                return Task::none();
-            };
-            if op != expected_op {
-                state.undo_journal.push_undo_from_redo(op);
+            if !confirmed {
                 return Task::none();
             }
+            let expected_op = state
+                .undo_journal
+                .pop_undo()
+                .expect("confirmed journal entry");
             perform_undo(state, expected_op)
         }
         Message::Redo => {
@@ -72,7 +69,7 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
         }
         Message::RecordUndoOp { kind, items } => {
             record_undo_op(state, kind, items);
-            Task::none()
+            return Task::none();
         }
         Message::UndoCompleted {
             op,
@@ -80,6 +77,7 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
             failure_title,
             result,
         } => {
+            state.replay_in_progress = false;
             let refresh = refresh_after_replay(state, &op);
             if let Some(completed) = redo_op.filter(|op| !op.items.is_empty()) {
                 state.undo_journal.push_redo(completed);
@@ -103,7 +101,7 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
                     );
                 }
             }
-            refresh
+            return refresh;
         }
         Message::RedoCompleted {
             op,
@@ -111,6 +109,7 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
             failure_title,
             result,
         } => {
+            state.replay_in_progress = false;
             let refresh = refresh_after_replay(state, undo_op.as_ref().unwrap_or(&op));
             if let Some(completed) = undo_op.filter(|op| !op.items.is_empty()) {
                 state.undo_journal.push_undo_from_redo(completed);
@@ -134,11 +133,15 @@ pub(super) fn handle(state: &mut AppState, msg: Message) -> Task<Message> {
                     );
                 }
             }
-            refresh
+            return refresh;
         }
         _ => {
             debug_assert!(false, "message routed to the wrong file action handler");
-            Task::none()
+            return Task::none();
         }
-    }
+    };
+    // Transfers install their own lifecycle synchronously. All other replays,
+    // including validation errors, return exactly one completion message.
+    state.replay_in_progress = state.pending_operation.is_none();
+    task
 }

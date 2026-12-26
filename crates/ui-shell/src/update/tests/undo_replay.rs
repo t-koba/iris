@@ -281,21 +281,6 @@ fn guarded_remote_copy_item() -> UndoItem {
 }
 
 #[test]
-fn remote_copy_undo_requires_confirmation_without_popping_stack() {
-    let mut state = AppState::default();
-    let op = undo_op(UndoOpKind::Copy, vec![guarded_remote_copy_item()]);
-    state.undo_journal.record(op);
-
-    let _ = update(&mut state, Message::Undo);
-
-    assert_eq!(state.undo_journal.undo_len(), 1);
-    assert!(matches!(
-        state.active_dialog,
-        Some(DialogState::RemoteUndoConfirmation { item_count: 1, .. })
-    ));
-}
-
-#[test]
 fn disabled_remote_copy_undo_warns_without_popping_stack() {
     let mut state = AppState::default();
     state.remote_copy_undo_enabled = false;
@@ -337,22 +322,43 @@ fn remote_copy_without_revision_guard_is_left_untouched_and_not_offered_for_undo
 }
 
 #[test]
-fn undo_completed_success_shows_notification() {
+fn repeated_shortcuts_leave_history_in_order_until_replay_completes() {
     let mut state = AppState::default();
-    let op = undo_op(UndoOpKind::Move, vec![undo_item("/tmp/a", "/tmp/b")]);
+    let earlier = replay_op();
+    let op = undo_op(UndoOpKind::Copy, vec![guarded_remote_copy_item()]);
+    let later = two_item_replay_op();
+    state.undo_journal.record(earlier.clone());
+    state.undo_journal.record(op.clone());
+    state.undo_journal.push_redo(later.clone());
 
+    let _ = update(&mut state, Message::Undo);
+    assert_eq!(state.undo_journal.peek_undo(), Some(&op));
+    assert!(matches!(
+        state.active_dialog,
+        Some(DialogState::RemoteUndoConfirmation { item_count: 1, .. })
+    ));
+    // Hold the task so both shortcuts arrive before the first result.
+    let _pending = update(&mut state, Message::ConfirmRemoteUndo);
+    let _ = update(&mut state, Message::Undo);
+    let _ = update(&mut state, Message::Redo);
+    assert_eq!(state.undo_journal.peek_undo(), Some(&earlier));
+    assert!(state.pending_operation.is_none());
     let _ = update(
         &mut state,
         Message::UndoCompleted {
-            op,
-            redo_op: None,
+            op: op.clone(),
+            redo_op: Some(op),
             failure_title: tr("notification-undo-failed-title"),
             result: Ok(()),
         },
     );
-
-    assert_eq!(state.notifications.len(), 1);
-    assert_eq!(state.notifications[0].severity, NotificationSeverity::Info);
+    assert_eq!(
+        state.notifications.last().unwrap().severity,
+        NotificationSeverity::Info
+    );
+    let _ = update(&mut state, Message::Redo);
+    assert!(state.pending_operation.is_some());
+    assert_eq!(state.undo_journal.pop_redo(), Some(later));
 }
 
 #[test]

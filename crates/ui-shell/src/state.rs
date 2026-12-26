@@ -275,6 +275,8 @@ pub struct AppState {
     /// A foreign (stale) callback leaves the backup untouched. Unconditional
     /// so Linux restores work.
     pub retained_retry_backup: Option<RetainedRetryBackup>,
+    /// A standalone replay owns file mutations until UndoCompleted or RedoCompleted.
+    pub(crate) replay_in_progress: bool,
     pub undo_journal: UndoJournal,
 
     pub notifications: Vec<Notification>,
@@ -380,6 +382,7 @@ impl Default for AppState {
             #[cfg(windows)]
             retained_move_preparing: None,
             retained_retry_backup: None,
+            replay_in_progress: false,
             undo_journal: UndoJournal::default(),
             notifications: Vec::new(),
             next_notification_id: 1,
@@ -412,6 +415,27 @@ pub fn theme_from_mode(mode: iced::theme::Mode) -> iced::Theme {
 }
 
 impl AppState {
+    /// Only the current transfer can resume or retry while it owns the pending slot.
+    pub(crate) fn file_operation_busy(
+        &self,
+        resuming: Option<&iris_core_domain::types::transfer::JobId>,
+    ) -> bool {
+        #[cfg(windows)]
+        if self.retained_move_preparing.is_some()
+            || matches!(
+                self.active_dialog,
+                Some(DialogState::RetainedMoveConfirm { .. })
+            )
+        {
+            return true;
+        }
+        self.replay_in_progress
+            || self
+                .pending_operation
+                .as_ref()
+                .is_some_and(|pending| Some(&pending.job_id) != resuming)
+    }
+
     pub fn active_pane(&self) -> &PaneState {
         self.panes[self.active_pane].active()
     }

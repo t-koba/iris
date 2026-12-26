@@ -27,7 +27,7 @@ impl ActionAvailability {
     pub fn for_state(state: &AppState) -> Self {
         let pane = state.active_pane();
         let selected = pane.selected_indices.len();
-        let can_mutate = state.pending_operation.is_none() && state.active_dialog.is_none();
+        let can_mutate = !state.file_operation_busy(None) && state.active_dialog.is_none();
         Self {
             has_selection: selected > 0,
             has_single_selection: selected == 1,
@@ -164,7 +164,7 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             Message::Paste,
         ));
     }
-    if state.undo_journal.can_undo() {
+    if availability.can_mutate && state.undo_journal.can_undo() {
         commands.push(command(
             "undo",
             "command-undo",
@@ -173,7 +173,7 @@ fn command_specs(state: &AppState) -> Vec<CommandSpec> {
             Message::Undo,
         ));
     }
-    if state.undo_journal.can_redo() {
+    if availability.can_mutate && state.undo_journal.can_redo() {
         commands.push(command(
             "redo",
             "command-redo",
