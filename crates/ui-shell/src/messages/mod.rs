@@ -336,14 +336,13 @@ pub enum SettingsMessage {
 #[derive(Debug, Clone)]
 pub enum RemoteTransportMessage {
     Redetect,
-    RedetectCompleted(Vec<crate::remote_transport::RemoteTransportMapping>),
     AddNew,
     Remove(String),
     ToggleEnabled(String),
     BeginEdit(String),
     CancelEdit,
     SaveEdit,
-    SecretDeleted(Result<(), String>),
+    Changed(Result<crate::config::LoadedMappings, String>),
     EditField(crate::remote_transport::EditField, String),
     EditAuth(SshAuthKind),
     EditSecret(SshAuthKind, SftpSecret),

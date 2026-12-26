@@ -4,7 +4,7 @@ use crate::remote_transport::RemoteTransportMapping;
 use crate::state::{ListColumnKind, ListColumnSpec};
 use iris_platform_integration::credential_store::OsCredentialStore;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,6 @@ use tokio::sync::{Mutex, MutexGuard};
 const SETTINGS_FILE_NAME: &str = "settings.json";
 const LAYOUT_FILE_NAME: &str = "layout.json";
 const CONNECTIONS_FILE_NAME: &str = "connections.json";
-const SSH_CREDENTIAL_SERVICE: &str = "iris-ssh";
 
 static CONFIG_IO: Mutex<()> = Mutex::const_new(());
 
@@ -87,7 +86,7 @@ async fn load_config_at(dir: Option<&Path>, store: &dyn CredentialStore) -> Layo
     };
     let notification_timeout_secs = settings.normalized_notification_timeout_secs();
     let (remote_transport_mappings, remote_transport_secret_warnings) =
-        load_remote_transport_mappings(connections.remote_transport_mappings).await;
+        load_remote_transport_mappings(connections.remote_transport_mappings, store).await;
 
     LayoutConfig {
         show_hidden_files: settings.show_hidden_files,
@@ -170,6 +169,7 @@ fn normalize_list_column_width(kind: ListColumnKind, width: f32) -> f32 {
 
 async fn load_remote_transport_mappings(
     mappings: Vec<RemoteTransportMappingFile>,
+    store: &dyn CredentialStore,
 ) -> (
     Vec<RemoteTransportMapping>,
     Vec<RemoteTransportSecretWarning>,
@@ -193,7 +193,10 @@ async fn load_remote_transport_mappings(
         if let Some(secret_ref) = secret_ref.as_deref() {
             let (updated, warning) = apply_ssh_secret_load_result(
                 mapping,
-                load_ssh_secret(secret_ref.to_string()).await,
+                store
+                    .load(&format!("ssh:{secret_ref}"))
+                    .await
+                    .map_err(|error| error.to_string()),
             );
             mapping = updated;
             if let Some(warning) = warning {
@@ -411,7 +414,7 @@ async fn save_config_at(
     let _lock = lock_config(dir).await?;
     let path = dir.join(CONNECTIONS_FILE_NAME);
     let mut connections = read_connections_for_update(&path).await?;
-    // Saved SFTP locations have dedicated locked mutations; a layout snapshot may be stale.
+    // Connections have dedicated locked mutations; a layout snapshot may be stale.
 
     let settings = SettingsFile {
         schema_version: SCHEMA_VERSION,
@@ -451,16 +454,10 @@ async fn save_config_at(
         sidebar_groups: config.sidebar_groups,
         tabs: config.tabs,
     };
-    persist_remote_transport_secrets(&config.remote_transport_mappings).await?;
-    connections.remote_transport_mappings = config
-        .remote_transport_mappings
-        .iter()
-        .map(RemoteTransportMappingFile::from)
-        .collect();
-
     atomic_write_json(&dir.join(SETTINGS_FILE_NAME), &settings).await?;
     atomic_write_json(&dir.join(LAYOUT_FILE_NAME), &layout).await?;
-    commit_connections(&path, &mut connections, store).await
+    retry_pending_sftp_deletions(&path, &mut connections, store).await;
+    Ok(())
 }
 
 /// Removes one saved location. Credential cleanup is journaled when the store is unavailable.
@@ -498,59 +495,87 @@ async fn save_sftp_location_at(
 ) -> Result<SavedSftpLocation, String> {
     let _lock = lock_config(dir).await?;
     let path = dir.join(CONNECTIONS_FILE_NAME);
-    let mut previous = read_connections_for_update(&path).await?;
+    let previous = read_connections_for_update(&path).await?;
     let new_credential = if let Some(secret) = secret {
         if secret.is_empty() {
             return Err("saved SFTP credential must not be empty".into());
         }
-        let mut random = [0; 16];
-        getrandom::fill(&mut random)
-            .map_err(|_| "could not generate a saved SFTP credential reference")?;
-        let reference = format!("{:032x}", u128::from_be_bytes(random));
-        if previous
-            .pending_sftp_credential_deletions
-            .contains(&reference)
-            || previous
-                .saved_sftp_locations
-                .iter()
-                .any(|saved| saved.credential_ref.as_ref() == Some(&reference))
-        {
-            return Err("could not reserve a saved SFTP credential reference".into());
-        }
+        let reference = fresh_reference()?;
         location.credential_ref = Some(reference.clone());
         Some((reference, secret))
     } else {
         None
     };
-    let mut locations = previous.saved_sftp_locations.clone();
-    if let Some(saved) = locations.iter_mut().find(|saved| saved.id == location.id) {
+    let mut updated = previous.clone();
+    let locations = &mut updated.saved_sftp_locations;
+    let old = locations.iter_mut().find(|saved| saved.id == location.id);
+    if new_credential.is_none()
+        && location.credential_ref.is_some()
+        && !old.as_ref().is_some_and(|saved| {
+            saved.credential_ref == location.credential_ref
+                && saved.same_credential_binding(&location)
+        })
+    {
+        return Err("saved SFTP credential must be stored before use".into());
+    }
+    if let Some(saved) = old {
         *saved = location.clone();
     } else {
         locations.push(location.clone());
     }
-    let mut updated = previous.clone();
-    replace_sftp_locations(
-        &mut updated,
-        locations,
-        new_credential
-            .as_ref()
-            .map(|(reference, _)| reference.as_str()),
-    )?;
+    validate_saved_sftp_locations(locations)?;
+    commit_update(&path, previous, &mut updated, new_credential, store).await?;
+    Ok(location)
+}
 
+fn fresh_reference() -> Result<String, String> {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(|_| "could not generate a credential reference")?;
+    Ok(format!("{:032x}", u128::from_be_bytes(random)))
+}
+
+fn active_credentials(file: &ConnectionsFile) -> HashSet<String> {
+    file.saved_sftp_locations
+        .iter()
+        .filter_map(|location| location.credential_ref.clone())
+        .chain(
+            file.remote_transport_mappings
+                .iter()
+                .filter_map(|mapping| Some(format!("ssh:{}", mapping.ssh_secret_ref.as_ref()?))),
+        )
+        .collect()
+}
+
+async fn commit_update(
+    path: &Path,
+    mut previous: ConnectionsFile,
+    updated: &mut ConnectionsFile,
+    new_credential: Option<(String, String)>,
+    store: &dyn CredentialStore,
+) -> Result<(), String> {
+    let active = active_credentials(&previous);
+    updated
+        .pending_sftp_credential_deletions
+        .extend(active.difference(&active_credentials(updated)).cloned());
     if let Some((reference, secret)) = new_credential {
-        // Journal the new key before touching the store. If the write or final commit fails,
-        // the old location remains intact and the uncommitted key can be collected on load/save.
-        previous
-            .pending_sftp_credential_deletions
-            .insert(reference.clone());
-        write_connections(&path, &mut previous).await?;
+        // Journal before touching the keyring; a failed store or commit leaves the
+        // previous binding intact and the uncommitted key owned by cleanup.
+        if active.contains(&reference)
+            || !previous
+                .pending_sftp_credential_deletions
+                .insert(reference.clone())
+        {
+            return Err("credential reference is already in use".into());
+        }
+        write_connections(path, &mut previous).await?;
         store
             .store(&reference, secret)
             .await
             .map_err(|error| error.to_string())?;
     }
-    commit_connections(&path, &mut updated, store).await?;
-    Ok(location)
+    write_connections(path, updated).await?;
+    retry_pending_sftp_deletions(path, updated, store).await;
+    Ok(())
 }
 
 async fn remove_sftp_location_at(
@@ -560,53 +585,14 @@ async fn remove_sftp_location_at(
 ) -> Result<bool, String> {
     let _lock = lock_config(dir).await?;
     let path = dir.join(CONNECTIONS_FILE_NAME);
-    let mut connections = read_connections_for_update(&path).await?;
-    let mut locations = connections.saved_sftp_locations.clone();
+    let previous = read_connections_for_update(&path).await?;
+    let mut connections = previous.clone();
+    let locations = &mut connections.saved_sftp_locations;
     let original_len = locations.len();
     locations.retain(|location| location.id != id);
     let removed = locations.len() != original_len;
-    if removed {
-        replace_sftp_locations(&mut connections, locations, None)?;
-    }
-    commit_connections(&path, &mut connections, store).await?;
+    commit_update(&path, previous, &mut connections, None, store).await?;
     Ok(removed)
-}
-
-fn replace_sftp_locations(
-    connections: &mut ConnectionsFile,
-    locations: Vec<SavedSftpLocation>,
-    new_reference: Option<&str>,
-) -> Result<(), String> {
-    validate_saved_sftp_locations(&locations)?;
-    let previous: HashMap<_, _> = connections
-        .saved_sftp_locations
-        .iter()
-        .filter_map(|location| Some((location.credential_ref.as_deref()?, location)))
-        .collect();
-    let mut active = HashSet::new();
-    for location in &locations {
-        if let Some(reference) = location.credential_ref.as_deref() {
-            if new_reference == Some(reference) {
-                if previous.contains_key(reference) {
-                    return Err("new SFTP credential reference is already in use".into());
-                }
-            } else if !previous
-                .get(reference)
-                .is_some_and(|old| old.id == location.id && old.same_credential_binding(location))
-            {
-                return Err("saved SFTP credential must be stored before use".into());
-            }
-            active.insert(reference);
-        }
-    }
-    connections.pending_sftp_credential_deletions.extend(
-        previous
-            .keys()
-            .filter(|reference| !active.contains(*reference))
-            .map(|reference| (*reference).to_owned()),
-    );
-    connections.saved_sftp_locations = locations;
-    Ok(())
 }
 
 async fn read_connections_for_update(path: &Path) -> Result<ConnectionsFile, String> {
@@ -626,17 +612,6 @@ async fn write_connections(path: &Path, connections: &mut ConnectionsFile) -> Re
         .map_err(|_| "could not write connections configuration".into())
 }
 
-async fn commit_connections(
-    path: &Path,
-    connections: &mut ConnectionsFile,
-    store: &dyn CredentialStore,
-) -> Result<(), String> {
-    // Only delete old keys after the locations that used them have been durably replaced.
-    write_connections(path, connections).await?;
-    retry_pending_sftp_deletions(path, connections, store).await;
-    Ok(())
-}
-
 async fn retry_pending_sftp_deletions(
     path: &Path,
     connections: &mut ConnectionsFile,
@@ -645,11 +620,7 @@ async fn retry_pending_sftp_deletions(
     if connections.pending_sftp_credential_deletions.is_empty() {
         return;
     }
-    let active: HashSet<_> = connections
-        .saved_sftp_locations
-        .iter()
-        .filter_map(|location| location.credential_ref.as_deref())
-        .collect();
+    let active = active_credentials(connections);
     let pending = std::mem::take(&mut connections.pending_sftp_credential_deletions);
     let before = pending.len();
     for reference in pending {
@@ -673,46 +644,81 @@ async fn retry_pending_sftp_deletions(
     }
 }
 
-async fn persist_remote_transport_secrets(
-    mappings: &[RemoteTransportMapping],
-) -> Result<(), String> {
-    for mapping in mappings {
-        if mapping.ssh_password.is_empty() {
-            continue;
+pub(crate) enum MappingChange {
+    Save(RemoteTransportMapping),
+    Remove(String),
+    Toggle(RemoteTransportMapping),
+    Detect(Vec<RemoteTransportMapping>),
+}
+
+pub type LoadedMappings = (
+    Vec<RemoteTransportMapping>,
+    Vec<RemoteTransportSecretWarning>,
+);
+
+pub(crate) async fn change_mapping(change: MappingChange) -> Result<LoadedMappings, String> {
+    let dir = config_dir().ok_or("configuration directory is unavailable")?;
+    tokio::spawn(async move { change_mapping_at(&dir, change, &OsCredentialStore).await })
+        .await
+        .map_err(|_| "mapping save task failed")?
+}
+
+async fn change_mapping_at(
+    dir: &Path,
+    change: MappingChange,
+    store: &dyn CredentialStore,
+) -> Result<LoadedMappings, String> {
+    let _lock = lock_config(dir).await?;
+    let path = dir.join(CONNECTIONS_FILE_NAME);
+    let previous = read_connections_for_update(&path).await?;
+    let mut updated = previous.clone();
+    let mappings = &mut updated.remote_transport_mappings;
+    let mut credential = None;
+    match change {
+        MappingChange::Save(mapping) => {
+            mapping.validate().map_err(|error| error.to_string())?;
+            let mut file = RemoteTransportMappingFile::from(&mapping);
+            if !mapping.ssh_password.is_empty() {
+                let reference = fresh_reference()?;
+                credential = Some((format!("ssh:{reference}"), mapping.ssh_password));
+                file.ssh_secret_ref = Some(reference);
+            }
+            if let Some(old) = mappings.iter_mut().find(|m| m.id == file.id) {
+                *old = file;
+            } else {
+                mappings.push(file);
+            }
         }
-        store_ssh_secret(mapping.id.clone(), mapping.ssh_password.clone()).await?;
+        MappingChange::Remove(id) => mappings.retain(|m| m.id != id),
+        MappingChange::Toggle(mapping) => {
+            let saved = mappings
+                .iter_mut()
+                .find(|m| m.id == mapping.id)
+                .ok_or("mapping no longer exists")?;
+            let mut expected = RemoteTransportMappingFile::from(&mapping);
+            expected.ssh_secret_ref = saved.ssh_secret_ref.clone();
+            if *saved != expected {
+                return Err("mapping changed; reload before toggling".into());
+            }
+            saved.enabled = !saved.enabled;
+        }
+        MappingChange::Detect(detected) => {
+            let mut existing = mappings
+                .iter()
+                .cloned()
+                .map(RemoteTransportMappingFile::into_mapping)
+                .collect::<Result<Vec<_>, _>>()?;
+            let start = existing.len();
+            crate::remote_transport::MappingTable::merge_auto_detected(&mut existing, detected);
+            mappings.extend(
+                existing[start..]
+                    .iter()
+                    .map(RemoteTransportMappingFile::from),
+            );
+        }
     }
-    Ok(())
-}
-
-pub async fn delete_remote_transport_secret(mapping_id: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        OsCredentialStore
-            .delete(SSH_CREDENTIAL_SERVICE, &mapping_id)
-            .map_err(|error| error.to_string())
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-async fn store_ssh_secret(mapping_id: String, secret: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        OsCredentialStore
-            .store(SSH_CREDENTIAL_SERVICE, &mapping_id, &secret)
-            .map_err(|error| error.to_string())
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-async fn load_ssh_secret(mapping_id: String) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || {
-        OsCredentialStore
-            .load(SSH_CREDENTIAL_SERVICE, &mapping_id)
-            .map_err(|error| error.to_string())
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    commit_update(&path, previous, &mut updated, credential, store).await?;
+    Ok(load_remote_transport_mappings(updated.remote_transport_mappings, store).await)
 }
 
 async fn atomic_write_json<T>(path: &Path, value: &T) -> Result<(), String>

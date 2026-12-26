@@ -2,6 +2,7 @@ use super::*;
 use crate::config::sftp_credentials::load_sftp_credential_with;
 use crate::remote_transport::SshAuthKind;
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::sync::Mutex as StdMutex;
 
 #[test]
@@ -95,12 +96,13 @@ async fn sftp_credential_round_trip_preserves_mount_mappings() {
     let store = MemoryStore::default();
     let mut mapping = RemoteTransportMapping::new_user_defined();
     mapping.host = "mount.example.test".into();
-    mapping.local_mount_path = "/mount".into();
-    let config = LayoutConfig {
-        remote_transport_mappings: vec![mapping.clone()],
-        ..LayoutConfig::default()
-    };
-    save_config_at(dir.path(), config, &store).await.unwrap();
+    mapping.remote_base_path = "/files".into();
+    mapping.local_mount_path = dir.path().to_string_lossy().into_owned();
+    mapping.auth = SshAuthKind::Password;
+    mapping.ssh_password = "synthetic-old".into();
+    change_mapping_at(dir.path(), MappingChange::Save(mapping.clone()), &store)
+        .await
+        .unwrap();
     let secret = "synthetic-password";
     let saved = save_sftp_location_at(dir.path(), password_location(), Some(secret.into()), &store)
         .await
@@ -121,6 +123,45 @@ async fn sftp_credential_round_trip_preserves_mount_mappings() {
         .unwrap();
     assert!(!json.contains(secret));
     assert!(!json.contains("pending_sftp_credential_deletions"));
+    assert!(!json.contains("synthetic-old"));
+    let mut replacement = mapping.clone();
+    replacement.host = "new.example.test".into();
+    replacement.ssh_password = "synthetic-new".into();
+    store.0.lock().unwrap().fail_after_write = true;
+    assert!(
+        change_mapping_at(dir.path(), MappingChange::Save(replacement.clone()), &store)
+            .await
+            .is_err()
+    );
+    store.0.lock().unwrap().unavailable = true;
+    let unavailable = load_config_at(Some(dir.path()), &store).await;
+    assert_eq!(unavailable.remote_transport_secret_warnings.len(), 1);
+    save_config_at(dir.path(), unavailable, &store)
+        .await
+        .unwrap();
+    {
+        let mut state = store.0.lock().unwrap();
+        state.unavailable = false;
+        state.fail_after_write = false;
+    }
+    let recovered = load_config_at(Some(dir.path()), &store).await;
+    assert_eq!(recovered.remote_transport_mappings[0].host, mapping.host);
+    assert_eq!(
+        recovered.remote_transport_mappings[0].ssh_password,
+        mapping.ssh_password
+    );
+    let (updated, _) = change_mapping_at(dir.path(), MappingChange::Save(replacement), &store)
+        .await
+        .unwrap();
+    assert_eq!(updated[0].ssh_password, "synthetic-new");
+    change_mapping_at(dir.path(), MappingChange::Remove(mapping.id), &store)
+        .await
+        .unwrap();
+    assert_eq!(store.0.lock().unwrap().credentials.len(), 1);
+    assert!(load_sftp_credential_with(&saved, &store)
+        .await
+        .unwrap()
+        .is_some());
 }
 
 #[tokio::test]

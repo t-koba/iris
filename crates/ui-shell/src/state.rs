@@ -333,6 +333,7 @@ pub struct AppState {
     pub(crate) sftp_mutation_pending: bool,
     pub(crate) pending_sftp_open: Option<PendingSftpOpen>,
     pub remote_transport_mappings: Vec<RemoteTransportMapping>,
+    pub mapping_busy: bool,
     pub remote_transport_edit_buffer: Option<RemoteTransportMapping>,
 }
 
@@ -440,6 +441,7 @@ impl Default for AppState {
             sftp_mutation_pending: false,
             pending_sftp_open: None,
             remote_transport_mappings: Vec::new(),
+            mapping_busy: false,
             remote_transport_edit_buffer: None,
         }
     }

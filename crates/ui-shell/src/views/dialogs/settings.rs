@@ -44,6 +44,7 @@ pub struct SettingsDialogView<'a> {
     pub saved_sftp_locations: &'a [SavedSftpLocation],
     pub sftp_busy: bool,
     pub remote_transport_mappings: &'a [RemoteTransportMapping],
+    pub mapping_busy: bool,
     pub remote_transport_edit_buffer: Option<&'a RemoteTransportMapping>,
 }
 
@@ -72,6 +73,7 @@ pub fn view_settings_dialog<'a>(view: SettingsDialogView<'a>) -> Element<'a, Mes
         saved_sftp_locations,
         sftp_busy,
         remote_transport_mappings,
+        mapping_busy,
         remote_transport_edit_buffer,
     } = view;
     let (title, description, section_content): (String, String, Element<'a, Message>) =
@@ -126,7 +128,9 @@ pub fn view_settings_dialog<'a>(view: SettingsDialogView<'a>) -> Element<'a, Mes
             SettingsSection::RemoteTransfer => (
                 tr("settings-section-remote-transfer"),
                 tr("settings-remote-transfer-description"),
-                if let Some(buffer) = remote_transport_edit_buffer {
+                if mapping_busy {
+                    text(tr("pane-loading")).into()
+                } else if let Some(buffer) = remote_transport_edit_buffer {
                     build_remote_transport_edit_form(buffer)
                 } else {
                     build_remote_transport_list(remote_transport_mappings, remote_copy_undo_enabled)

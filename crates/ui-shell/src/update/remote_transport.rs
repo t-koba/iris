@@ -1,3 +1,4 @@
+use crate::config::{LoadedMappings, MappingChange};
 use crate::i18n::tr;
 use crate::messages::{Message, RemoteTransportMessage};
 use crate::remote_transport::{EditField, SshAuthKind};
@@ -6,14 +7,28 @@ use crate::state::{AppState, NotificationSeverity};
 use iced::Task;
 
 pub fn handle(state: &mut AppState, message: RemoteTransportMessage) -> Task<Message> {
+    if state.mapping_busy && !matches!(message, RemoteTransportMessage::Changed(_)) {
+        return Task::none();
+    }
     match message {
-        RemoteTransportMessage::Redetect => redetect(state),
-        RemoteTransportMessage::RedetectCompleted(detected) => redetect_completed(state, detected),
+        RemoteTransportMessage::Redetect => {
+            state.mapping_busy = true;
+            Task::perform(
+                async {
+                    let detected =
+                        tokio::task::spawn_blocking(crate::remote_transport::seed_from_mount_table)
+                            .await
+                            .map_err(|_| "mount detection failed")?;
+                    crate::config::change_mapping(MappingChange::Detect(detected)).await
+                },
+                |result| RemoteTransportMessage::Changed(result).into(),
+            )
+        }
         RemoteTransportMessage::AddNew => {
             add_new(state);
             Task::none()
         }
-        RemoteTransportMessage::Remove(id) => remove(state, id),
+        RemoteTransportMessage::Remove(id) => change(state, MappingChange::Remove(id)),
         RemoteTransportMessage::ToggleEnabled(id) => toggle_enabled(state, id),
         RemoteTransportMessage::BeginEdit(id) => {
             begin_edit(state, id);
@@ -24,7 +39,22 @@ pub fn handle(state: &mut AppState, message: RemoteTransportMessage) -> Task<Mes
             Task::none()
         }
         RemoteTransportMessage::SaveEdit => save_edit(state),
-        RemoteTransportMessage::SecretDeleted(result) => secret_deleted(state, result),
+        RemoteTransportMessage::Changed(result) => {
+            state.mapping_busy = false;
+            match result {
+                Ok(loaded) => {
+                    state.remote_transport_edit_buffer = None;
+                    apply_mappings(state, loaded);
+                }
+                Err(error) => state.add_notification(
+                    NotificationSeverity::Warning,
+                    tr("notification-mapping-save-failed"),
+                    error,
+                    vec![],
+                ),
+            }
+            Task::none()
+        }
         RemoteTransportMessage::EditField(field, value) => {
             let Some(buffer) = &mut state.remote_transport_edit_buffer else {
                 return Task::none();
@@ -69,57 +99,32 @@ pub fn handle(state: &mut AppState, message: RemoteTransportMessage) -> Task<Mes
     }
 }
 
-pub fn redetect(_state: &mut AppState) -> Task<Message> {
-    Task::perform(
-        async {
-            tokio::task::spawn_blocking(crate::remote_transport::seed_from_mount_table)
-                .await
-                .unwrap_or_default()
-        },
-        |detected| RemoteTransportMessage::RedetectCompleted(detected).into(),
-    )
+pub(super) fn apply_mappings(state: &mut AppState, (mappings, warnings): LoadedMappings) {
+    state.remote_transport_mappings = mappings;
+    app_runtime().set_remote_transport_mappings(state.remote_transport_mappings.clone());
+    for warning in warnings {
+        let mut args = fluent_bundle::FluentArgs::new();
+        args.set("host", warning.host);
+        args.set("error", warning.error);
+        state.add_notification(
+            NotificationSeverity::Warning,
+            tr("notification-remote-secret-load-failed-title"),
+            crate::i18n::tr_args("notification-remote-secret-load-failed-body", Some(&args)),
+            vec![],
+        );
+    }
 }
 
-pub fn redetect_completed(
-    state: &mut AppState,
-    detected: Vec<crate::remote_transport::RemoteTransportMapping>,
-) -> Task<Message> {
-    let added = crate::remote_transport::MappingTable::merge_auto_detected(
-        &mut state.remote_transport_mappings,
-        detected,
-    );
-    tracing::info!("remote transport: {} mapping(s) auto-detected", added);
-    app_runtime().set_remote_transport_mappings(state.remote_transport_mappings.clone());
-    Task::done(Message::SaveLayoutConfig)
+fn change(state: &mut AppState, change: MappingChange) -> Task<Message> {
+    state.mapping_busy = true;
+    Task::perform(crate::config::change_mapping(change), |result| {
+        RemoteTransportMessage::Changed(result).into()
+    })
 }
 
 pub fn add_new(state: &mut AppState) {
     state.remote_transport_edit_buffer =
         Some(crate::remote_transport::RemoteTransportMapping::new_user_defined());
-}
-
-pub fn remove(state: &mut AppState, id: String) -> Task<Message> {
-    let deleted_mapping = state
-        .remote_transport_mappings
-        .iter()
-        .find(|mapping| mapping.id == id)
-        .cloned();
-    state
-        .remote_transport_mappings
-        .retain(|mapping| mapping.id != id);
-    app_runtime().set_remote_transport_mappings(state.remote_transport_mappings.clone());
-    let save = Task::done(Message::SaveLayoutConfig);
-    let Some(mapping) = deleted_mapping else {
-        return save;
-    };
-
-    Task::batch([
-        save,
-        Task::perform(
-            crate::config::delete_remote_transport_secret(mapping.id),
-            |result| RemoteTransportMessage::SecretDeleted(result).into(),
-        ),
-    ])
 }
 
 pub fn toggle_enabled(state: &mut AppState, id: String) -> Task<Message> {
@@ -139,9 +144,8 @@ pub fn toggle_enabled(state: &mut AppState, id: String) -> Task<Message> {
             }
         }
 
-        mapping.enabled = !mapping.enabled;
-        app_runtime().set_remote_transport_mappings(state.remote_transport_mappings.clone());
-        return Task::done(Message::SaveLayoutConfig);
+        let request = MappingChange::Toggle(mapping.clone());
+        return change(state, request);
     }
 
     Task::none()
@@ -162,42 +166,12 @@ pub fn cancel_edit(state: &mut AppState) {
     state.remote_transport_edit_buffer = None;
 }
 
-pub fn save_edit(state: &mut AppState) -> Task<Message> {
-    if let Some(buffer) = state.remote_transport_edit_buffer.take() {
-        if let Err(error) = buffer.validate() {
-            tracing::warn!(
-                "remote transfer mapping validation failed before save: {}",
-                error
-            );
-            state.remote_transport_edit_buffer = Some(buffer);
-            return Task::none();
+fn save_edit(state: &mut AppState) -> Task<Message> {
+    if let Some(buffer) = &state.remote_transport_edit_buffer {
+        if buffer.validate().is_ok() {
+            let change_request = MappingChange::Save(buffer.clone());
+            return change(state, change_request);
         }
-
-        if let Some(existing) = state
-            .remote_transport_mappings
-            .iter_mut()
-            .find(|mapping| mapping.id == buffer.id)
-        {
-            *existing = buffer;
-        } else {
-            state.remote_transport_mappings.push(buffer);
-        }
-
-        app_runtime().set_remote_transport_mappings(state.remote_transport_mappings.clone());
-        return Task::done(Message::SaveLayoutConfig);
-    }
-
-    Task::none()
-}
-
-fn secret_deleted(state: &mut AppState, result: Result<(), String>) -> Task<Message> {
-    if let Err(error) = result {
-        state.add_notification(
-            NotificationSeverity::Warning,
-            tr("notification-remote-secret-delete-failed-title"),
-            error,
-            vec![],
-        );
     }
     Task::none()
 }

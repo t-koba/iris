@@ -442,7 +442,10 @@ fn deserialize_pending_sftp_deletions<'de, D: Deserializer<'de>>(
 ) -> Result<BTreeSet<String>, D::Error> {
     let invalid = || de::Error::custom("invalid pending SFTP credential deletions");
     let references = BTreeSet::<String>::deserialize(deserializer).map_err(|_| invalid())?;
-    if references.iter().any(|r| !valid_sftp_token(r)) {
+    if references
+        .iter()
+        .any(|r| !valid_sftp_token(r.strip_prefix("ssh:").unwrap_or(r)))
+    {
         return Err(invalid());
     }
     Ok(references)
@@ -645,7 +648,7 @@ mod saved_sftp_auth {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemoteTransportMappingFile {
     pub(crate) id: String,
@@ -657,7 +660,7 @@ pub(crate) struct RemoteTransportMappingFile {
     #[serde(deserialize_with = "deserialize_auth_config")]
     pub(crate) auth: String,
     pub(crate) ssh_identity_file: String,
-    #[serde(deserialize_with = "deserialize_required_option")]
+    #[serde(deserialize_with = "deserialize_mapping_reference")]
     pub(crate) ssh_secret_ref: Option<String>,
     pub(crate) enabled: bool,
     pub(crate) auto_detected: bool,
@@ -675,7 +678,7 @@ impl From<&RemoteTransportMapping> for RemoteTransportMappingFile {
             remote_base_path: mapping.remote_base_path.clone(),
             auth: mapping.auth.as_config_str().to_string(),
             ssh_identity_file: mapping.ssh_identity_file.clone(),
-            ssh_secret_ref: (!mapping.ssh_password.is_empty()).then(|| mapping.id.clone()),
+            ssh_secret_ref: None,
             enabled: mapping.enabled,
             auto_detected: mapping.auto_detected,
             notes: mapping.notes.clone(),
@@ -720,4 +723,14 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(deserializer)
+}
+
+fn deserialize_mapping_reference<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let reference = Option::<String>::deserialize(deserializer)?;
+    if reference.as_deref().is_some_and(|r| !valid_sftp_token(r)) {
+        return Err(de::Error::custom("invalid mapping credential reference"));
+    }
+    Ok(reference)
 }

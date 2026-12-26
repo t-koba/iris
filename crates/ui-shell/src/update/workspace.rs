@@ -90,7 +90,7 @@ pub(super) fn layout_config_snapshot(state: &AppState) -> LayoutConfig {
             })
             .collect(),
         saved_sftp_locations: state.saved_sftp_locations.clone(),
-        remote_transport_mappings: state.remote_transport_mappings.clone(),
+        remote_transport_mappings: Vec::new(),
         remote_transport_secret_warnings: Vec::new(),
         quarantined_files: Vec::new(),
     }
@@ -492,8 +492,15 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             }
             let sftp_task =
                 super::connections::reload_saved_sftp_locations(state, config.saved_sftp_locations);
-            state.remote_transport_mappings = config.remote_transport_mappings;
-            app_runtime().set_remote_transport_mappings(state.remote_transport_mappings.clone());
+            if !state.mapping_busy {
+                super::remote_transport::apply_mappings(
+                    state,
+                    (
+                        config.remote_transport_mappings,
+                        config.remote_transport_secret_warnings,
+                    ),
+                );
+            }
             if !config.quarantined_files.is_empty() {
                 let mut args = FluentArgs::new();
                 args.set("files", config.quarantined_files.join(", "));
@@ -502,20 +509,6 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     tr("notification-config-reset-title"),
                     crate::i18n::tr_args("notification-config-reset-body", Some(&args)),
                     vec![crate::state::NotificationAction::Dismiss],
-                );
-            }
-            for warning in config.remote_transport_secret_warnings {
-                let mut args = FluentArgs::new();
-                args.set("host", warning.host);
-                args.set("error", warning.error);
-                state.add_notification(
-                    NotificationSeverity::Warning,
-                    tr("notification-remote-secret-load-failed-title"),
-                    crate::i18n::tr_args(
-                        "notification-remote-secret-load-failed-body",
-                        Some(&args),
-                    ),
-                    vec![],
                 );
             }
             clear_preview_state(state);

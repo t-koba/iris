@@ -153,6 +153,7 @@ fn view_with_dialog<'a>(
             saved_sftp_locations: &state.saved_sftp_locations,
             sftp_busy: !state.layout_restored || state.sftp_mutation_pending,
             remote_transport_mappings: &state.remote_transport_mappings,
+            mapping_busy: state.mapping_busy || !state.layout_restored,
             remote_transport_edit_buffer: state.remote_transport_edit_buffer.as_ref(),
         }),
         DialogState::ConnectNetwork { form } => dialogs::view_connect_network_dialog(form),
