@@ -907,6 +907,8 @@ impl AppRuntime {
                 Some(route) => (route.download, route.upload, Some(route.modified)),
                 None => (None, None, None),
             };
+            #[cfg(all(test, target_os = "linux"))]
+            let is_download = download.is_some();
             let handle = match download {
                 Some(handle) => handle,
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -922,6 +924,20 @@ impl AppRuntime {
                     .read(&src_ref, None)
                     .await
                     .map_err(|e| relay_transfer_error(e, context.guidance))?,
+            };
+            #[cfg(all(test, target_os = "linux"))]
+            let handle = if upload.is_none() {
+                use super::remote_shortcuts::tests::{observe_eof, Route};
+                observe_eof(
+                    if is_download {
+                        Route::Download
+                    } else {
+                        Route::Mount
+                    },
+                    handle,
+                )
+            } else {
+                handle
             };
             let root = dst_resolved.root_path.clone();
             let id = dst_resolved.backend_id.clone();

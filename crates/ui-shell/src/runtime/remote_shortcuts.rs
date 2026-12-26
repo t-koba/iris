@@ -67,7 +67,7 @@ impl iris_backends::localfs::adapter::StageTransport for Upload {
             result = self.client.try_upload_stage(&remote, stage, reader, length, readback) => {
                 #[cfg(all(test, target_os = "linux"))]
                 if matches!(result, Ok(true)) {
-                    let _ = tests::SSH_READY.try_with(|hook| hook(true));
+                    let _ = tests::STAGE_READY.try_with(|hook| hook(tests::Route::Upload));
                 }
                 // A cancellation while the server acknowledged CLOSE still
                 // precedes publication. Drop the stage rather than installing it.
@@ -137,7 +137,7 @@ impl AppRuntime {
                 bound
             };
             #[cfg(all(test, target_os = "linux"))]
-            if verification.is_some() && tests::SSH_READY.try_with(|_| ()).is_ok() {
+            if verification.is_some() && tests::STAGE_READY.try_with(|_| ()).is_ok() {
                 assert!(bound.is_some(), "unbound SSH Move download");
             }
             let handle = match bound {
@@ -148,8 +148,6 @@ impl AppRuntime {
                         .await?
                 }
             };
-            #[cfg(all(test, target_os = "linux"))]
-            let handle = tests::observe_download_eof(handle);
             (Some(handle), None)
         };
         Some(MappedCopy {
@@ -262,4 +260,4 @@ impl AppRuntime {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

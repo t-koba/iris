@@ -97,18 +97,27 @@ async fn failed_ssh_setup_is_shared_by_siblings_but_not_the_next_copy() {
 }
 
 #[cfg(target_os = "linux")]
-tokio::task_local! {
-    pub(super) static SSH_READY: Box<dyn Fn(bool) + Send + Sync>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum Route {
+    Upload,
+    Download,
+    Mount,
 }
 
-// Report actual SSH EOF, not just admission: the local stage is still private.
 #[cfg(target_os = "linux")]
-pub(super) fn observe_download_eof(
+tokio::task_local! {
+    pub(super) static STAGE_READY: Box<dyn Fn(Route) + Send + Sync>;
+}
+
+// Report actual EOF, not just admission: the local stage is still private.
+#[cfg(target_os = "linux")]
+pub(in crate::runtime) fn observe_eof(
+    route: Route,
     mut handle: iris_core_domain::types::read_handle::ReadHandle,
 ) -> iris_core_domain::types::read_handle::ReadHandle {
     use tokio::io::AsyncReadExt;
-    let end = futures_util::stream::poll_fn(|_| {
-        let _ = SSH_READY.try_with(|hook| hook(false));
+    let end = futures_util::stream::poll_fn(move |_| {
+        let _ = STAGE_READY.try_with(|hook| hook(route));
         std::task::Poll::Ready(None::<std::io::Result<std::io::Cursor<Vec<u8>>>>)
     });
     handle.stream = Box::pin(handle.stream.chain(tokio_util::io::StreamReader::new(end)));
@@ -151,13 +160,10 @@ async fn mapped_ssh_container() {
         )
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let undoable = SSH_READY
-        .scope(Box::new(move |upload| tx.send(upload).unwrap()), async {
+    let undoable = STAGE_READY
+        .scope(Box::new(move |route| tx.send(route).unwrap()), async {
             let uploaded = copy(1, &source, &remote, 0).await.unwrap();
-            assert!(
-                rx.try_recv().unwrap(),
-                "mount fallback instead of SSH upload"
-            );
+            assert_eq!(rx.try_recv().unwrap(), Route::Upload);
             assert!(uploaded.applied);
             assert_eq!(fs::read(&remote).unwrap(), payload);
             // Windows reviews each selected Move under its own job ID.
@@ -167,10 +173,7 @@ async fn mapped_ssh_container() {
             runtime.resume_move_connection(&JobId(9001), connection);
             let downloaded = copy(9001, &remote, &download, 0).await.unwrap();
             assert!(previous.upgrade().is_some(), "reconnected between files");
-            assert!(
-                !rx.try_recv().unwrap(),
-                "mount fallback instead of SSH download"
-            );
+            assert_eq!(rx.try_recv().unwrap(), Route::Download);
             assert_eq!(fs::read(&download).unwrap(), payload);
             assert!(downloaded.undoable);
             runtime
@@ -186,17 +189,23 @@ async fn mapped_ssh_container() {
         })
         .await;
     runtime.complete_job(&JobId(9001));
-    // Exercise both directions at the last SSH boundary. Remove the isolated
+    // Exercise both directions with the stage still private. Remove the isolated
     // destination directory to model loss of the stage before publication.
     let mut job = 10;
     for (upload, src, parent) in [
         (true, &source, mount.as_path()),
         (false, &remote, local.path()),
     ] {
-        for moving in [false, true] {
+        for (moving, ssh) in [(false, true), (true, true), (true, false)] {
+            runtime.set_remote_transport_mappings(if ssh { vec![map.clone()] } else { Vec::new() });
+            let expected = match (ssh, upload) {
+                (false, _) => Route::Mount,
+                (true, true) => Route::Upload,
+                (true, false) => Route::Download,
+            };
             let faults = ["conflict", "cancel", "lost stage"]
                 .into_iter()
-                .chain((upload && moving).then_some("changed stage"));
+                .chain((ssh && upload && moving).then_some("changed stage"));
             for fault in faults {
                 job += 1;
                 let dir = tempfile::tempdir_in(parent).unwrap();
@@ -204,7 +213,7 @@ async fn mapped_ssh_container() {
                 let target = dst.clone();
                 let cancel = runtime.clone();
                 let (observed, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let result = SSH_READY
+                let result = STAGE_READY
                     .scope(
                         Box::new(move |direction| {
                             observed.send(direction).unwrap();
@@ -239,8 +248,11 @@ async fn mapped_ssh_container() {
                         ),
                     )
                     .await;
-                assert_eq!(rx.try_recv().unwrap(), upload);
-                assert!(result.is_err(), "{fault}: upload={upload}, move={moving}");
+                assert_eq!(rx.try_recv().unwrap(), expected);
+                assert!(
+                    result.is_err(),
+                    "{fault}: upload={upload}, move={moving}, ssh={ssh}"
+                );
                 assert_eq!(fs::read(src).unwrap(), payload);
                 if fault == "conflict" {
                     assert_eq!(fs::read(&dst).unwrap(), b"winner");
@@ -271,15 +283,16 @@ async fn mapped_ssh_container() {
     fs::set_permissions(&source, fs::Permissions::from_mode(0o750)).unwrap();
     let moved = mount.join("moved");
     for (job, ssh) in [(30, true), (40, false)] {
-        if !ssh {
-            runtime.set_remote_transport_mappings(Vec::new());
-        }
+        runtime.set_remote_transport_mappings(if ssh { vec![map.clone()] } else { Vec::new() });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        SSH_READY
-            .scope(Box::new(move |upload| tx.send(upload).unwrap()), async {
+        STAGE_READY
+            .scope(Box::new(move |route| tx.send(route).unwrap()), async {
                 let result = move_file(job, &source, &moved, None).await.unwrap();
                 assert!(result.undoable && !source.exists());
-                assert_eq!(rx.try_recv().ok(), ssh.then_some(true));
+                assert_eq!(
+                    rx.try_recv().unwrap(),
+                    if ssh { Route::Upload } else { Route::Mount }
+                );
                 assert_eq!(fs::read(&moved).unwrap(), payload);
                 assert_eq!(
                     fs::metadata(&moved).unwrap().permissions().mode() & 0o7111,
@@ -312,7 +325,10 @@ async fn mapped_ssh_container() {
                     .await
                     .unwrap();
                 assert!(reversed.undoable && !moved.exists());
-                assert_eq!(rx.try_recv().ok(), ssh.then_some(false));
+                assert_eq!(
+                    rx.try_recv().unwrap(),
+                    if ssh { Route::Download } else { Route::Mount }
+                );
                 assert_eq!(fs::read(&source).unwrap(), payload);
                 assert_eq!(
                     fs::metadata(&source).unwrap().permissions().mode() & 0o7111,
