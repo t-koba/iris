@@ -628,9 +628,11 @@ impl BackendAdapter for S3Adapter {
         src: &ObjectRef,
         dst: &ObjectRef,
         options: CopyOptions,
-        control: Option<&dyn CopyControl>,
+        control: Option<Arc<dyn CopyControl>>,
     ) -> Result<CopyOutcome, BackendError> {
-        let (key, version) = self.copy_object_shared(src, dst, &options, control).await?;
+        let (key, version) = self
+            .copy_object_shared(src, dst, &options, control.as_deref())
+            .await?;
         let display_path = self.display_path_from_key(&key)?;
         let destination = ObjectRef {
             context: None,

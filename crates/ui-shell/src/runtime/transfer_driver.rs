@@ -806,7 +806,7 @@ impl AppRuntime {
                             CopyOptions {
                                 on_conflict: resolution,
                             },
-                            Some(control),
+                            Some(Arc::new(control.clone())),
                         )
                         .await
                         .map_err(|error| relay_transfer_error(error, context.guidance))?;

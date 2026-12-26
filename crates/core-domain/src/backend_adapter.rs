@@ -90,7 +90,7 @@ pub struct PinnedMoveChecksumEvidence {
 }
 
 /// Cooperative cancellation for a copy that can stop between backend requests.
-pub trait CopyControl: Sync {
+pub trait CopyControl: Send + Sync {
     /// Returns the caller's cancellation error if cancellation has been requested.
     fn check_cancelled(&self) -> Result<(), BackendError>;
 }
@@ -232,7 +232,7 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
         reader: Pin<Box<dyn AsyncRead + Send>>,
         content_length: Option<u64>,
         on_conflict: ConflictResolution,
-        _control: Option<Arc<dyn CopyControl + Send>>,
+        _control: Option<Arc<dyn CopyControl>>,
     ) -> Result<WriteOutcome, BackendError> {
         self.write_from_reader(dst, reader, content_length, on_conflict)
             .await
@@ -378,9 +378,9 @@ pub trait BackendAdapter: Send + Sync + std::any::Any {
         src: &ObjectRef,
         dst: &ObjectRef,
         options: CopyOptions,
-        control: Option<&dyn CopyControl>,
+        control: Option<Arc<dyn CopyControl>>,
     ) -> Result<CopyOutcome, BackendError> {
-        self.copy_with_control(src, dst, options, control)
+        self.copy_with_control(src, dst, options, control.as_deref())
             .await
             .map(|ticket| CopyOutcome {
                 ticket,

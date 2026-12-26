@@ -844,6 +844,41 @@ async fn cancelled_streamed_write_removes_partial_staging() {
 }
 
 #[tokio::test]
+async fn cancel_during_native_copy_keeps_the_previous_file_and_removes_staging() {
+    struct CancelWhenStaged(std::path::PathBuf);
+    impl iris_core_domain::backend_adapter::CopyControl for CancelWhenStaged {
+        fn check_cancelled(&self) -> Result<(), BackendError> {
+            if std::fs::read_dir(&self.0).unwrap().count() > 2 {
+                return Err(BackendError::Internal(Box::new(std::io::Error::from(
+                    std::io::ErrorKind::Interrupted,
+                ))));
+            }
+            Ok(())
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("src"), b"new").unwrap();
+    std::fs::write(dir.path().join("dst"), b"old").unwrap();
+    let id = BackendId("native-copy".into());
+    let adapter = LocalFsAdapter::new(dir.path().into(), id.clone());
+    let result = adapter
+        .copy_with_undo_guard(
+            &file_ref(&id, "src"),
+            &file_ref(&id, "dst"),
+            CopyOptions {
+                on_conflict: ConflictResolution::Overwrite,
+            },
+            Some(std::sync::Arc::new(CancelWhenStaged(dir.path().into()))),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(BackendError::Internal(error)) if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind()==std::io::ErrorKind::Interrupted))
+    );
+    assert_eq!(std::fs::read(dir.path().join("dst")).unwrap(), b"old");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[tokio::test]
 async fn cancelled_overwrite_preserves_existing_destination() {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;

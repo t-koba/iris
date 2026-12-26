@@ -215,7 +215,7 @@ impl BackendAdapter for LocalFsAdapter {
         mut reader: Pin<Box<dyn AsyncRead + Send>>,
         content_length: Option<u64>,
         on_conflict: ConflictResolution,
-        control: Option<std::sync::Arc<dyn iris_core_domain::backend_adapter::CopyControl + Send>>,
+        control: Option<std::sync::Arc<dyn iris_core_domain::backend_adapter::CopyControl>>,
     ) -> Result<WriteOutcome, BackendError> {
         reject_pinned_path_operation(dst)?;
         let dst_path = self.resolve(dst)?;
@@ -228,7 +228,6 @@ impl BackendAdapter for LocalFsAdapter {
         {
             self.check_conflict_support(&on_conflict)?;
         }
-        Self::early_conflict(&dst_path, &dst.display_path, &on_conflict)?;
         debug!(
             backend_id = %self.backend_id,
             path_hash = %iris_core_domain::observability::path_hash(&dst.display_path),
@@ -287,7 +286,7 @@ impl BackendAdapter for LocalFsAdapter {
         let network_mount = self.network_mount;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let verification = self.verification.clone();
-        let (installed_path, staged_id) = tokio::task::spawn_blocking(move || {
+        let (installed_path, stable_id) = tokio::task::spawn_blocking(move || {
             let mut target = target;
             if let Some(length) = uploaded {
                 target.refresh_upload(length)?;
@@ -311,21 +310,18 @@ impl BackendAdapter for LocalFsAdapter {
             if let Some(control) = control {
                 control.check_cancelled()?;
             }
-            target
-                .install_stream(&dst_path, &on_conflict, network_mount)
-                .map(|path| (path, staged_id))
+            let path = target.install_stream(&dst_path, &on_conflict, network_mount)?;
+            let id = if network_mount || !cfg!(any(unix, windows)) {
+                None
+            } else if overwrite {
+                Some(get_stable_id(&path)?)
+            } else {
+                staged_id
+            };
+            Ok::<_, BackendError>((path, id))
         })
         .await
         .map_err(|e| BackendError::Internal(Box::new(e)))??;
-        let stable_id = if !self.network_mount && cfg!(any(unix, windows)) {
-            if overwrite {
-                Some(get_stable_id(&installed_path)?)
-            } else {
-                staged_id
-            }
-        } else {
-            None
-        };
         let mut destination =
             self.make_object_ref(&installed_path, dst.parent_stable_id.clone())?;
         if let Some(id) = stable_id.as_ref() {
@@ -510,7 +506,7 @@ impl BackendAdapter for LocalFsAdapter {
         src: &ObjectRef,
         dst: &ObjectRef,
         options: CopyOptions,
-        _control: Option<&dyn iris_core_domain::backend_adapter::CopyControl>,
+        control: Option<std::sync::Arc<dyn iris_core_domain::backend_adapter::CopyControl>>,
     ) -> Result<iris_core_domain::types::operation::CopyOutcome, BackendError> {
         reject_pinned_path_operation(src)?;
         reject_pinned_path_operation(dst)?;
@@ -524,12 +520,14 @@ impl BackendAdapter for LocalFsAdapter {
         );
 
         self.check_conflict_support(&options.on_conflict)?;
-        Self::early_conflict(&dst_path, &dst.display_path, &options.on_conflict)?;
         let can_clone = self.can_clone;
         let copy_display = dst.display_path.clone();
         // The worker owns staging until copying and installation finish, even if the caller
         // cancels its future. No detached copy can outlive cleanup and recreate its paths.
         let (installed, id) = tokio::task::spawn_blocking(move || {
+            if let Some(control) = &control {
+                control.check_cancelled()?;
+            }
             Self::early_conflict(&dst_path, &copy_display, &options.on_conflict)?;
             if matches!(options.on_conflict, ConflictResolution::Overwrite) {
                 ensure_distinct_files(&src_path, &dst_path)
@@ -543,6 +541,11 @@ impl BackendAdapter for LocalFsAdapter {
                 Some((&mut source, can_clone)),
             )?;
             let id = target.install_id(&options.on_conflict);
+            // A clone can fall back to a long, blocking file copy. Only the
+            // private stage has changed, so cancellation is still reversible.
+            if let Some(control) = control {
+                control.check_cancelled()?;
+            }
             target
                 .install(&dst_path, &options.on_conflict)
                 .map(|path| (path, id))
@@ -581,11 +584,8 @@ impl BackendAdapter for LocalFsAdapter {
         );
 
         self.check_conflict_support(&options.on_conflict)?;
-        Self::early_conflict(&dst_path, &dst.display_path, &options.on_conflict)?;
         let move_display = dst.display_path.clone();
         tokio::task::spawn_blocking(move || {
-            // Re-check on the worker so a creator between the async check and this
-            // task still meets the atomic install below as the authority.
             Self::early_conflict(&dst_path, &move_display, &options.on_conflict)?;
             install_with_conflict(&src_path, &dst_path, &options.on_conflict)
         })
