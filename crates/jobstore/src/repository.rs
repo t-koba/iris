@@ -457,7 +457,7 @@ impl JobStoreRepository {
                 jobs.push(JobSummary {
                     id,
                     description: row.get(1)?,
-                    files_total: count.query_row([key], |r| r.get(0))?,
+                    files_total: count.query_row([key], |r| r.get::<_, i64>(0))? as u64,
                 });
             }
         }
