@@ -110,8 +110,7 @@ pub(crate) struct ChunkedRangeWriteRequest<'a> {
     pub(crate) requested_in_flight: usize,
     pub(crate) recorder: Option<ChunkStateRecorder>,
     pub(crate) progress_tx: &'a watch::Sender<ProgressInfo>,
-    pub(crate) pause_rx: watch::Receiver<bool>,
-    pub(crate) cancel_token: CancellationToken,
+    pub(crate) control: crate::executor::TransferControl,
     pub(crate) retry_policy: RetryPolicy,
 }
 

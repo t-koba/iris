@@ -128,7 +128,7 @@ async fn truncated_range_stage_is_neither_reextended_nor_installed() {
         .await
         .is_err());
     assert_eq!(std::fs::read(dir.join("data")).unwrap(), b"x");
-    assert!(session.complete().await.is_err());
+    assert!(session.complete(None).await.is_err());
     assert!(!root.path().join("final").exists());
 }
 
@@ -182,7 +182,20 @@ async fn persistent_range_installed_recovery_is_read_only_and_rechecks_identity(
         )
         .await
         .unwrap();
-    drop(session);
+    struct Canceled;
+    impl iris_core_domain::backend_adapter::CopyControl for Canceled {
+        fn check_cancelled(&self) -> Result<(), BackendError> {
+            Err(BackendError::Internal(Box::new(std::io::Error::from(
+                std::io::ErrorKind::Interrupted,
+            ))))
+        }
+    }
+    assert!(
+        matches!(session.complete(Some(std::sync::Arc::new(Canceled))).await,
+        Err(BackendError::Internal(error)) if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted))
+    );
+    assert!(!root.path().join("final").exists());
+    // Simulate a resumed installation interrupted before journal cleanup.
     std::fs::rename(dir.join("data"), root.path().join("final")).unwrap();
     assert!(adapter
         .open_range_write(&dst, 4, "a-1", "binding", None)
@@ -235,7 +248,7 @@ async fn persistent_range_installed_recovery_is_read_only_and_rechecks_identity(
     // Replace after verified reads: completion must reopen and compare identity.
     std::fs::rename(root.path().join("final"), root.path().join("original")).unwrap();
     std::fs::write(root.path().join("final"), b"data").unwrap();
-    assert!(session.complete().await.is_err());
+    assert!(session.complete(None).await.is_err());
     assert_eq!(std::fs::read(root.path().join("final")).unwrap(), b"data");
     // The completed session's lock release may reach another opener a moment
     // late, as above: retry within the same bound and fail if it never arrives.
@@ -351,7 +364,7 @@ async fn range_staging_preserves_existing_and_concurrent_destinations() {
                         .await
                         .unwrap();
                     assert!(matches!(
-                        staging.complete().await,
+                        staging.complete(None).await,
                         Err(BackendError::Conflict { .. })
                     ));
                 }

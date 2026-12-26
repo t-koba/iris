@@ -458,8 +458,7 @@ async fn local_range_relay_cleans_partial_staging_without_touching_final() {
             requested_in_flight: 1,
             recorder: None,
             progress_tx: &tx,
-            pause_rx: control.pause_receiver(),
-            cancel_token: control.cancel_token(),
+            control,
             retry_policy: RetryPolicy::default(),
         })
         .await;

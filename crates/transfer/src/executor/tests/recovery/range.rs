@@ -32,8 +32,7 @@ async fn owned_range_attempt(
             None,
         )),
         progress_tx: tx,
-        pause_rx: control.pause_receiver(),
-        cancel_token: control.cancel_token(),
+        control: control.clone(),
         retry_policy: RetryPolicy {
             max_retries: 0,
             ..RetryPolicy::default()

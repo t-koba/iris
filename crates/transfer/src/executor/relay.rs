@@ -218,8 +218,7 @@ pub(super) async fn relay_copy_data(
             requested_in_flight: max_in_flight,
             recorder,
             progress_tx,
-            pause_rx: control.pause_receiver(),
-            cancel_token: control.cancel_token(),
+            control,
             retry_policy,
         })
         .await?;

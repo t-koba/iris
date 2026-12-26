@@ -1,9 +1,8 @@
 use super::{
     jobstore_error_to_backend_error, plan_chunked_transfer, range_checksum, read_range_chunk,
-    request_budget, require_exact_chunked_destination, retry_backend_operation,
-    wait_for_resume_or_cancel, ChunkFuture, ChunkRetryControls, ChunkStateRecorder,
-    ChunkedRangeWriteRequest, ChunkedTransferPlan, CHUNKED_RANGE_CHUNK_BYTES,
-    TRANSFER_MEMORY_BUDGET_EXCEEDED_OPERATION,
+    request_budget, require_exact_chunked_destination, retry_backend_operation, ChunkFuture,
+    ChunkRetryControls, ChunkStateRecorder, ChunkedRangeWriteRequest, ChunkedTransferPlan,
+    CHUNKED_RANGE_CHUNK_BYTES, TRANSFER_MEMORY_BUDGET_EXCEEDED_OPERATION,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use iris_core_domain::backend_adapter::RangeWriteSession;
@@ -140,8 +139,7 @@ pub(crate) async fn copy_chunked_with_range_writes(
         mut recorder,
         source_identity,
         progress_tx,
-        pause_rx,
-        cancel_token,
+        control,
         retry_policy,
     } = request;
     require_exact_chunked_destination(&on_conflict)?;
@@ -149,10 +147,10 @@ pub(crate) async fn copy_chunked_with_range_writes(
     let _request_budget = request_budget(plan.max_in_flight).await?;
     let retry = ChunkRetryControls {
         policy: retry_policy,
-        pause_rx: pause_rx.clone(),
-        cancel_token: cancel_token.clone(),
+        pause_rx: control.pause_receiver(),
+        cancel_token: control.cancel_token(),
     };
-    wait_for_resume_or_cancel(pause_rx.clone(), cancel_token.clone()).await?;
+    control.wait_until_running().await?;
     // Persistent range sessions only support no-replace installation. Use a
     // fresh owned stage when the caller requests a different policy.
     if !matches!(on_conflict, ConflictResolution::Fail) {
@@ -349,7 +347,7 @@ pub(crate) async fn copy_chunked_with_range_writes(
         let mut next_to_schedule = 0usize;
         let mut in_flight = FuturesUnordered::<ChunkFuture<'_>>::new();
         loop {
-            wait_for_resume_or_cancel(pause_rx.clone(), cancel_token.clone()).await?;
+            control.wait_until_running().await?;
 
             while in_flight.len() < plan.max_in_flight && next_to_schedule < plan.ranges.len() {
                 let range = plan.ranges[next_to_schedule].clone();
@@ -371,7 +369,7 @@ pub(crate) async fn copy_chunked_with_range_writes(
                 break;
             };
             let chunk = chunk?;
-            wait_for_resume_or_cancel(pause_rx.clone(), cancel_token.clone()).await?;
+            control.wait_until_running().await?;
             let write_bytes: Arc<[u8]> = chunk.bytes.into();
             let write_result = retry_backend_operation(
                 &retry.policy,
@@ -428,7 +426,7 @@ pub(crate) async fn copy_chunked_with_range_writes(
             ))));
         }
 
-        wait_for_resume_or_cancel(pause_rx, cancel_token).await?;
+        control.wait_until_running().await?;
         let expected_ranges = plan
             .ranges
             .iter()
@@ -451,7 +449,8 @@ pub(crate) async fn copy_chunked_with_range_writes(
             }
         }
         let id = staging.install_id();
-        staging.complete().await?;
+        let (control, _guard) = control.for_install();
+        staging.complete(Some(control)).await?;
         Ok(id)
     }
     .await;

@@ -350,7 +350,13 @@ impl iris_core_domain::backend_adapter::RangeWriteSession for MockRangeWrite<'_>
         Ok(())
     }
 
-    async fn complete(self: Box<Self>) -> Result<(), BackendError> {
+    async fn complete(
+        self: Box<Self>,
+        control: Option<Arc<dyn CopyControl>>,
+    ) -> Result<(), BackendError> {
+        if let Some(control) = control {
+            control.check_cancelled()?;
+        }
         let mut files = self.backend.files.lock().unwrap();
         if files.contains_key(&self.dst.display_path) {
             return Err(BackendError::Conflict {

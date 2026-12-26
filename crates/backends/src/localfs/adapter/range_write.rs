@@ -1,6 +1,8 @@
 //! Range-write sessions over local files, staged or in place.
 
 use super::*;
+use iris_core_domain::backend_adapter::CopyControl;
+use std::sync::Arc;
 
 pub(super) enum PersistentRangeFile {
     Staged(iris_platform_integration::staging::OwnedStage),
@@ -17,7 +19,7 @@ impl PersistentRangeFile {
 }
 
 pub(super) struct PersistentLocalRangeWrite {
-    pub(super) stage: std::sync::Arc<PersistentRangeFile>,
+    pub(super) stage: Arc<PersistentRangeFile>,
     pub(super) dst_path: PathBuf,
     pub(super) final_size: u64,
 }
@@ -60,12 +62,12 @@ impl RangeWriteSession for PersistentLocalRangeWrite {
                 operation: "write installed range session",
             });
         }
-        let stage = std::sync::Arc::clone(&self.stage);
+        let stage = Arc::clone(&self.stage);
         let final_size = self.final_size;
         // The task retains the lock even if the caller's future is dropped while
         // Tokio has filesystem work in flight. No new owner can race that work.
         tokio::spawn(async move {
-            let open_stage = std::sync::Arc::clone(&stage);
+            let open_stage = Arc::clone(&stage);
             let file = tokio::task::spawn_blocking(move || open_stage.open_data())
                 .await
                 .map_err(|e| BackendError::Internal(Box::new(e)))?
@@ -81,7 +83,7 @@ impl RangeWriteSession for PersistentLocalRangeWrite {
     }
 
     async fn read_range(&self, range: ByteRange) -> Result<Vec<u8>, BackendError> {
-        let stage = std::sync::Arc::clone(&self.stage);
+        let stage = Arc::clone(&self.stage);
         let final_size = self.final_size;
         tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek};
@@ -102,29 +104,43 @@ impl RangeWriteSession for PersistentLocalRangeWrite {
         .map_err(|e| BackendError::Internal(Box::new(e)))
     }
 
-    async fn complete(self: Box<Self>) -> Result<(), BackendError> {
-        let stage = std::sync::Arc::try_unwrap(self.stage).map_err(|_| {
-            BackendError::Internal(Box::new(std::io::Error::other(
-                "staging IO is still active",
-            )))
-        })?;
-        match stage {
-            PersistentRangeFile::Staged(stage) => {
-                stage
-                    .data
-                    .sync_all()
-                    .and_then(|()| stage.validate(self.final_size))
-                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
-                install_with_conflict(&stage.path(), &self.dst_path, &ConflictResolution::Fail)?;
-                // Jobstore owns filesystem cleanup. Its durable identity survives
-                // every cleanup boundary until both session and chunks are removed.
-                Ok(())
+    async fn complete(
+        self: Box<Self>,
+        control: Option<Arc<dyn CopyControl>>,
+    ) -> Result<(), BackendError> {
+        tokio::task::spawn_blocking(move || {
+            let stage = Arc::try_unwrap(self.stage).map_err(|_| {
+                BackendError::Internal(Box::new(std::io::Error::other(
+                    "staging IO is still active",
+                )))
+            })?;
+            match stage {
+                PersistentRangeFile::Staged(stage) => {
+                    stage
+                        .data
+                        .sync_all()
+                        .and_then(|()| stage.validate(self.final_size))
+                        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+                    if let Some(control) = control {
+                        control.check_cancelled()?;
+                    }
+                    install_with_conflict(
+                        &stage.path(),
+                        &self.dst_path,
+                        &ConflictResolution::Fail,
+                    )?;
+                    // Jobstore owns filesystem cleanup. Its durable identity survives
+                    // every cleanup boundary until both session and chunks are removed.
+                    Ok(())
+                }
+                PersistentRangeFile::Installed(stage) => stage
+                    .open_data()
+                    .map(|_| ())
+                    .map_err(|e| BackendError::Internal(Box::new(e))),
             }
-            PersistentRangeFile::Installed(stage) => stage
-                .open_data()
-                .map(|_| ())
-                .map_err(|e| BackendError::Internal(Box::new(e))),
-        }
+        })
+        .await
+        .map_err(|e| BackendError::Internal(Box::new(e)))?
     }
 }
 
@@ -150,10 +166,16 @@ impl RangeWriteSession for LocalRangeWrite {
         write_range_to_file(file, reader, range, self.final_size).await
     }
 
-    async fn complete(self: Box<Self>) -> Result<(), BackendError> {
+    async fn complete(
+        self: Box<Self>,
+        control: Option<Arc<dyn CopyControl>>,
+    ) -> Result<(), BackendError> {
         tokio::task::spawn_blocking(move || {
             let mut target = self.target;
             target.refresh_size(self.final_size)?;
+            if let Some(control) = control {
+                control.check_cancelled()?;
+            }
             target.install(&self.dst_path, &self.on_conflict)
         })
         .await

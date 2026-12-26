@@ -311,7 +311,9 @@ pCloud の `listfolder` は全項目を含む `metadata.contents` を返し、�
 
 Local range copies size their private file once and check its length before each
 range write and installation. They never resize a truncated file to fill missing
-ranges with zeroes or write to the public destination before installation. For a
+ranges with zeroes or write to the public destination before installation. A blocking
+worker checks cancellation after stage preparation (including sync for persistent
+stages) before installation. Recovery of an existing install stays read-only. For a
 journaled transfer, the job store records a session before creating its private
 sibling staging directory. The session binds the job and entry, source backend,
 object and version (ETag or modification-time/size), destination backend and object,

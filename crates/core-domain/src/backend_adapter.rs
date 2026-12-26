@@ -63,7 +63,12 @@ pub trait RangeWriteSession: Send + Sync {
     }
 
     /// Install the completed staging object using the conflict policy selected at creation.
-    async fn complete(self: Box<Self>) -> Result<(), BackendError>;
+    /// Check cancellation after preparation, before publishing a new file. Do not
+    /// turn an already installed result into a cancellation.
+    async fn complete(
+        self: Box<Self>,
+        control: Option<Arc<dyn CopyControl>>,
+    ) -> Result<(), BackendError>;
 }
 
 /// Full-object SHA-256 plus exact byte length for one pinned revision.

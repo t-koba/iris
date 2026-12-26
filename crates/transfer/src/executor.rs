@@ -283,6 +283,14 @@ impl TransferControl {
         self.pause_tx.subscribe()
     }
 
+    /// A dropped range copy must also stop its blocking worker from publishing
+    /// after a slow sync. Never cancel the parent job when this file finishes.
+    pub(crate) fn for_install(mut self) -> (Arc<dyn CopyControl>, tokio_util::sync::DropGuard) {
+        self.cancel_token = self.cancel_token.child_token();
+        let guard = self.cancel_token().drop_guard();
+        (Arc::new(self), guard)
+    }
+
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel_token.clone()
     }
