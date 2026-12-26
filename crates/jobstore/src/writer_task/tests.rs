@@ -312,7 +312,7 @@ fn volatile_jobs_are_isolated() {
         assert_eq!(loaded.tasks[0].state, TaskState::Completed);
     }
     let other = JobStore::open_in_memory().unwrap();
-    assert!(other.load_all_incomplete_jobs().unwrap().is_empty());
+    assert!(other.incomplete_jobs().unwrap().is_empty());
 }
 
 #[test]

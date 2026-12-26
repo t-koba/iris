@@ -24,8 +24,8 @@ use iris_core_domain::types::list::ListEntry;
 use iris_core_domain::types::object::ObjectKey;
 use iris_core_domain::types::progress::ProgressInfo;
 use iris_core_domain::types::transfer::{JobId, JobState};
+use iris_jobstore::repository::JobSummary;
 use iris_platform_integration::mount::MountedVolume;
-use iris_transfer::job_manager::RestoredJob;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -98,7 +98,7 @@ pub enum DirectoryMessage {
     },
     MountedVolumesChanged(Vec<MountedVolume>),
     CloudBackendsLoaded(Vec<CloudSidebarLocation>),
-    RestoredJobsLoaded(Result<Vec<RestoredJob>, String>),
+    RestoredJobsLoaded(Result<Vec<JobSummary>, String>),
 }
 
 #[derive(Debug, Clone)]

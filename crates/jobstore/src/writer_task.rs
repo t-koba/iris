@@ -1,6 +1,6 @@
 use crate::repository::{
-    JobStoreError, JobStoreRepository, MoveRecovery, PersistedChunkStateRow, PersistedJob,
-    PersistedMultipartUpload, PersistedRangeSession, UploadCleanup,
+    JobStoreError, JobStoreRepository, JobSummary, MoveRecovery, PersistedChunkStateRow,
+    PersistedJob, PersistedMultipartUpload, PersistedRangeSession, UploadCleanup,
 };
 use iris_core_domain::types::transfer::{JobId, JobState, TaskId, TaskState};
 use std::collections::BTreeMap;
@@ -321,11 +321,12 @@ impl JobStore {
         self.with_reader(move |reader| reader.load_job(&job_id))
     }
 
-    pub fn load_all_incomplete_jobs(&self) -> Result<Vec<PersistedJob>, JobStoreError> {
+    pub fn incomplete_jobs(&self) -> Result<Vec<JobSummary>, JobStoreError> {
         match &self.reader_db_path {
-            Some(path) => JobStoreRepository::open_reader(path)?
-                .load_incomplete_jobs(|id| self.slots.owns(id)),
-            None => self.with_reader(JobStoreRepository::load_all_incomplete_jobs),
+            Some(path) => {
+                JobStoreRepository::open_reader(path)?.incomplete_jobs(|id| self.slots.owns(id))
+            }
+            None => self.with_reader(|reader| reader.incomplete_jobs(|_| true)),
         }
     }
 

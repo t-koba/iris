@@ -113,7 +113,7 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
                 state.jobs.push(JobDisplayInfo {
                     id: restored.id,
                     description: restored.description,
-                    state: restored.state.clone(),
+                    state: JobState::Paused,
                     progress: ProgressInfo {
                         bytes_completed: 0,
                         bytes_total: None,

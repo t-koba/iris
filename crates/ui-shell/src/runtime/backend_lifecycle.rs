@@ -114,7 +114,6 @@ impl AppRuntime {
                 ),
             };
         let job_manager = Arc::new(JobManager::new(
-            Arc::clone(&job_store),
             Arc::clone(&event_bus),
             ConcurrencyLimits::default(),
         ));

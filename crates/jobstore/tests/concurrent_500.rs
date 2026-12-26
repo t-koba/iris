@@ -57,11 +57,10 @@ fn concurrent_500_task_updates_keep_reads_responsive() {
     for _ in 0..50 {
         let started_at = Instant::now();
         let loaded = store
-            .load_all_incomplete_jobs()
+            .load_job(&JobId(1))
             .expect("load incomplete jobs concurrently");
         max_read_latency = max_read_latency.max(started_at.elapsed());
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].tasks.len(), 500);
+        assert_eq!(loaded.unwrap().tasks.len(), 500);
         thread::sleep(Duration::from_millis(2));
     }
 

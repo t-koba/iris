@@ -37,7 +37,7 @@ pub fn init() -> (AppState, Task<Message>) {
 
     let dir_task = navigate_to_target(&mut state, 0, path_str.into());
     let config_task = Task::perform(crate::config::load_config(), Message::LayoutConfigLoaded);
-    let restore_jobs_task = Task::perform(async move { app_runtime().restore_jobs() }, |jobs| {
+    let restore_jobs_task = Task::perform(app_runtime().restore_jobs(), |jobs| {
         DirectoryMessage::RestoredJobsLoaded(jobs).into()
     });
     let restore_cloud_task = Task::perform(

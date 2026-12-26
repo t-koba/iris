@@ -15,6 +15,14 @@ pub enum JobStoreError {
     Io(#[from] std::io::Error),
 }
 
+/// Startup only needs a count, not the paths and replay data for every task.
+#[derive(Clone, Debug)]
+pub struct JobSummary {
+    pub id: JobId,
+    pub description: String,
+    pub files_total: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct PersistedJob {
     pub id: JobId,
@@ -428,41 +436,30 @@ impl JobStoreRepository {
         Ok(ids.collect::<Result<_, _>>()?)
     }
 
-    pub fn load_all_incomplete_jobs(&self) -> Result<Vec<PersistedJob>, JobStoreError> {
-        self.load_incomplete_jobs(|_| true)
-    }
-
-    pub(crate) fn load_incomplete_jobs(
+    pub(crate) fn incomplete_jobs(
         &self,
         include: impl Fn(&JobId) -> bool,
-    ) -> Result<Vec<PersistedJob>, JobStoreError> {
+    ) -> Result<Vec<JobSummary>, JobStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, state, created_at, updated_at, description, retained_move
-             FROM persisted_jobs WHERE state NOT IN ('Completed','Canceled')",
+            "SELECT id, description FROM persisted_jobs WHERE state NOT IN ('Completed','Canceled')",
         )?;
-
-        let job_rows = stmt.query_map([], |row| {
-            let id: i64 = row.get(0)?;
-            let state_str: String = row.get(1)?;
-            Ok(PersistedJob {
-                id: JobId(id as u64),
-                state: str_to_job_state(&state_str),
-                created_at: row.get(2)?,
-                updated_at: row.get(3)?,
-                description: row.get(4)?,
-                retained_move: row.get::<_, i64>(5)? != 0,
-                tasks: Vec::new(),
-            })
-        })?;
-
+        // Keep the job cursor open for a consistent snapshot. Count through the
+        // job_id index only for this window's journals.
+        let mut count = self
+            .conn
+            .prepare("SELECT count(*) FROM persisted_tasks WHERE job_id = ?1")?;
+        let mut rows = stmt.query([])?;
         let mut jobs = Vec::new();
-        for row in job_rows {
-            let mut job = row?;
-            if !include(&job.id) {
-                continue;
+        while let Some(row) = rows.next()? {
+            let key: i64 = row.get(0)?;
+            let id = JobId(key as u64);
+            if include(&id) {
+                jobs.push(JobSummary {
+                    id,
+                    description: row.get(1)?,
+                    files_total: count.query_row([key], |r| r.get(0))?,
+                });
             }
-            job.tasks = self.load_tasks(&job.id)?;
-            jobs.push(job);
         }
         Ok(jobs)
     }

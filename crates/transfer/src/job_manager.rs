@@ -2,8 +2,6 @@ use crate::method_selector::recommended_workers_for_backend;
 use iris_core_domain::event::{DomainEvent, EventBus};
 use iris_core_domain::types::progress::ProgressInfo;
 use iris_core_domain::types::transfer::{JobId, JobState};
-use iris_jobstore::repository::PersistedTask;
-use iris_jobstore::writer_task::JobStore;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tracing::info;
@@ -30,31 +28,16 @@ struct ManagedJob {
     progress: ProgressInfo,
 }
 
-#[derive(Clone, Debug)]
-/// A job loaded from the job store after a restart.
-pub struct RestoredJob {
-    pub id: JobId,
-    pub description: String,
-    pub state: JobState,
-    pub files_total: u64,
-}
-
 pub struct JobManager {
     jobs: Mutex<HashMap<u64, ManagedJob>>,
-    job_store: Arc<JobStore>,
     event_bus: Arc<EventBus>,
     limits: ConcurrencyLimits,
 }
 
 impl JobManager {
-    pub fn new(
-        job_store: Arc<JobStore>,
-        event_bus: Arc<EventBus>,
-        limits: ConcurrencyLimits,
-    ) -> Self {
+    pub fn new(event_bus: Arc<EventBus>, limits: ConcurrencyLimits) -> Self {
         Self {
             jobs: Mutex::new(HashMap::new()),
-            job_store,
             event_bus,
             limits,
         }
@@ -145,37 +128,16 @@ impl JobManager {
         jobs.get(&job_id.0).map_or(0, |job| job.cancel_generation)
     }
 
-    /// Restores incomplete jobs after an app restart.
-    pub fn restore_jobs(
-        &self,
-    ) -> Result<Vec<RestoredJob>, iris_jobstore::repository::JobStoreError> {
-        let persisted = self.job_store.load_all_incomplete_jobs()?;
-        let mut restored = Vec::new();
-
-        for pj in persisted {
-            let id = pj.id.clone();
-            let total_files = pj.tasks.len() as u64;
-            let backend_types = collect_backend_types(&pj.tasks);
-            // Accounts and mounts can arrive after the journal. Check endpoints
-            // when the user asks to resume, not during startup.
-            self.track_job(
-                id.clone(),
-                JobState::Paused,
-                total_files,
-                None,
-                backend_types,
-            );
-
-            info!("restored job {}: {}", id.0, pj.description);
-            restored.push(RestoredJob {
-                id,
-                description: pj.description,
-                state: JobState::Paused,
-                files_total: total_files,
-            });
+    /// A paused job needs admission accounting only once its endpoints resolve.
+    pub fn set_backend_types(&self, id: &JobId, backend_types: Vec<String>) {
+        if let Some(job) = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&id.0)
+        {
+            job.backend_types = backend_types;
         }
-
-        Ok(restored)
     }
 
     pub fn can_start_job(&self, backend_type: &str) -> bool {
@@ -207,20 +169,4 @@ fn job_progress(total_files: u64, total_bytes: Option<u64>) -> ProgressInfo {
         files_completed: 0,
         files_total: Some(total_files),
     }
-}
-
-fn collect_backend_types(tasks: &[PersistedTask]) -> Vec<String> {
-    let mut backend_types = Vec::new();
-    for task in tasks {
-        for backend in [&task.src_backend, &task.dst_backend] {
-            let Some(backend) = backend else {
-                continue;
-            };
-            let backend_type = backend.split(':').next().unwrap_or(backend).to_string();
-            if !backend_types.contains(&backend_type) {
-                backend_types.push(backend_type);
-            }
-        }
-    }
-    backend_types
 }

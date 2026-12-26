@@ -326,42 +326,12 @@ fn test_save_and_load_job() {
 }
 
 #[test]
-fn retained_move_round_trips_and_legacy_rows_default_to_false() {
+fn retained_move_round_trips() {
     let repo = JobStoreRepository::open_in_memory().unwrap();
     let mut job = make_test_job();
     job.retained_move = true;
     repo.save_job(&job).unwrap();
     assert!(repo.load_job(&job.id).unwrap().unwrap().retained_move);
-
-    // A writer predating the column inserts without it; the default keeps
-    // the job an ordinary operation on both load paths.
-    let legacy_id = JobId(2);
-    repo.conn
-        .execute(
-            "INSERT INTO persisted_jobs (id, state, created_at, updated_at, description)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![
-                legacy_id.0 as i64,
-                job_state_to_str(&JobState::Running),
-                "2026-03-20T10:00:00Z",
-                "2026-03-20T10:01:00Z",
-                "legacy job",
-            ],
-        )
-        .unwrap();
-    assert!(!repo.load_job(&legacy_id).unwrap().unwrap().retained_move);
-    let incomplete = repo.load_all_incomplete_jobs().unwrap();
-    assert_eq!(incomplete.len(), 2);
-    let retained = incomplete
-        .iter()
-        .find(|loaded| loaded.id == job.id)
-        .expect("retained job");
-    assert!(retained.retained_move);
-    let legacy = incomplete
-        .iter()
-        .find(|loaded| loaded.id == legacy_id)
-        .expect("legacy job");
-    assert!(!legacy.retained_move);
 }
 
 #[test]
@@ -382,9 +352,11 @@ fn test_load_incomplete_jobs() {
         .unwrap();
     assert_eq!(repo.job_ids().unwrap(), vec![(job.id.clone(), false)]);
 
-    let incomplete = repo.load_all_incomplete_jobs().unwrap();
+    let incomplete = repo.incomplete_jobs(|_| true).unwrap();
     assert_eq!(incomplete.len(), 1);
     assert_eq!(incomplete[0].id, JobId(1));
+    assert_eq!(incomplete[0].files_total, 2);
+    assert_eq!(incomplete[0].description, job.description);
 }
 
 #[test]
@@ -714,7 +686,7 @@ fn test_multipart_upload_round_trip_and_cleanup() {
         repo.load_multipart_upload(&JobId(1), 3).unwrap(),
         Some(upload)
     );
-    assert!(repo.load_all_incomplete_jobs().unwrap().is_empty());
+    assert!(repo.incomplete_jobs(|_| true).unwrap().is_empty());
     repo.remove_multipart_upload(&JobId(1), 3, "upload-17")
         .unwrap();
     assert!(repo.job_ids().unwrap().is_empty());

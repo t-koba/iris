@@ -1,5 +1,5 @@
 use super::*;
-use iris_jobstore::repository::PersistedMultipartUpload;
+use iris_jobstore::repository::{JobSummary, PersistedMultipartUpload};
 use std::collections::BTreeSet;
 
 pub(super) enum ItemProgress {
@@ -105,18 +105,36 @@ impl AppRuntime {
         }
     }
 
-    pub fn restore_jobs(&self) -> Result<Vec<iris_transfer::job_manager::RestoredJob>, String> {
+    pub(crate) async fn restore_jobs(self: &Arc<Self>) -> Result<Vec<JobSummary>, String> {
+        let runtime = self.clone();
+        tokio::task::spawn_blocking(move || runtime.load_paused_jobs())
+            .await
+            .map_err(|error| {
+                let message = error.to_string();
+                self.note_job_store_error(message.clone());
+                message
+            })?
+    }
+
+    fn load_paused_jobs(&self) -> Result<Vec<JobSummary>, String> {
         if let Some(error) = self.job_store_error() {
             return Err(error);
         }
-        match self.job_manager.restore_jobs() {
-            Ok(jobs) => Ok(jobs),
-            Err(error) => {
-                let error = error.to_string();
-                self.note_job_store_error(error.clone());
-                Err(error)
-            }
+        let jobs = self.job_store.incomplete_jobs().map_err(|error| {
+            let message = error.to_string();
+            self.note_job_store_error(message.clone());
+            message
+        })?;
+        for job in &jobs {
+            self.job_manager.track_job(
+                job.id.clone(),
+                JobState::Paused,
+                job.files_total,
+                None,
+                vec![],
+            );
         }
+        Ok(jobs)
     }
 
     pub(crate) fn next_job_id<'a>(&self, jobs: impl Iterator<Item = &'a JobId>) -> Option<JobId> {
@@ -288,6 +306,8 @@ impl AppRuntime {
             }
         }
 
+        self.job_manager
+            .set_backend_types(job_id, self.backend_types_for_items(&items));
         Ok(Some((
             items,
             current_index,
@@ -625,7 +645,7 @@ mod tests {
         std::fs::write(&database, original).unwrap();
 
         let runtime = AppRuntime::initialize_in(temp.path());
-        assert!(runtime.restore_jobs().is_err());
+        assert!(runtime.load_paused_jobs().is_err());
         assert!(runtime
             .persist_pending_job(&JobId(7), "Copy files", &[], false, false)
             .is_err());
@@ -633,7 +653,7 @@ mod tests {
 
         let healthy_dir = tempfile::tempdir().unwrap();
         let healthy = AppRuntime::initialize_in(healthy_dir.path());
-        assert!(healthy.restore_jobs().unwrap().is_empty());
+        assert!(healthy.load_paused_jobs().unwrap().is_empty());
     }
 
     #[test]
@@ -701,7 +721,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert!(second.restore_jobs().unwrap().is_empty());
+        assert!(second.load_paused_jobs().unwrap().is_empty());
         second
             .persist_pending_job(
                 &b,
@@ -713,7 +733,7 @@ mod tests {
             .unwrap();
         drop(second);
         let third = AppRuntime::initialize_in(temp.path());
-        let recovered = third.restore_jobs().unwrap();
+        let recovered = third.load_paused_jobs().unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].id, b);
         assert_ne!(
@@ -725,7 +745,7 @@ mod tests {
         drop(first);
         drop(third);
         let restarted = AppRuntime::initialize_in(temp.path());
-        let mut jobs = restarted.restore_jobs().unwrap();
+        let mut jobs = restarted.load_paused_jobs().unwrap();
         jobs.sort_by_key(|job| job.id.0);
         assert_eq!(jobs.len(), 2);
         assert_eq!((&jobs[0].id, jobs[0].description.as_str()), (&a, "first"));
@@ -757,7 +777,8 @@ mod tests {
         let path = Path::new(&item_path);
         runtime.unregister_mount(&virtual_root_path(&id));
         assert!(runtime.object_ref_for_drop_path(path).is_err());
-        assert_eq!(runtime.restore_jobs().unwrap()[0].state, JobState::Paused);
+        assert_eq!(runtime.load_paused_jobs().unwrap()[0].id, job);
+        assert_eq!(runtime.job_manager.get_state(&job), Some(JobState::Paused));
         assert!(runtime.restore_pending_operation(&job).unwrap().is_none());
         register();
         assert!(runtime.restore_pending_operation(&job).unwrap().is_some());
@@ -776,7 +797,7 @@ mod tests {
             .persist_pending_job(&job_id, "interrupted copy", &items, false, false)
             .unwrap();
         std::fs::remove_file(&items[0].source.display_path).unwrap();
-        assert_eq!(runtime.restore_jobs().unwrap()[0].state, JobState::Paused);
+        assert_eq!(runtime.load_paused_jobs().unwrap()[0].files_total, 2);
         assert!(runtime
             .restore_pending_operation(&job_id)
             .unwrap()
@@ -791,7 +812,7 @@ mod tests {
             Some(TaskState::Completed)
         );
 
-        assert_eq!(runtime.restore_jobs().unwrap()[0].state, JobState::Paused);
+        assert_eq!(runtime.load_paused_jobs().unwrap()[0].id, job_id);
         let (items, current_index, is_move, skipped, retained_move) = runtime
             .restore_pending_operation(&job_id)
             .unwrap()
@@ -854,7 +875,7 @@ mod tests {
             .restore_pending_operation(&old_id)
             .unwrap()
             .is_none());
-        let restored = runtime.restore_jobs().unwrap();
+        let restored = runtime.load_paused_jobs().unwrap();
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].id, new_id);
     }
