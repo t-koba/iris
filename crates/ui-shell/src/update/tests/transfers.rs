@@ -149,7 +149,7 @@ async fn cancel_after_install_before_ui_delivery_keeps_the_receipt() {
     let source = dir.path().join("source");
     let destination = dir.path().join("copy");
     std::fs::write(&source, b"payload").unwrap();
-    let mut state = AppState::default();
+    let mut state = transfer_state();
     let (id, completion) = start_one_item_copy(
         &mut state,
         &source,
@@ -158,14 +158,22 @@ async fn cancel_after_install_before_ui_delivery_keeps_the_receipt() {
         Some(PendingUndoAction::RecordTransfer),
     )
     .await;
-    let cancel = update(&mut state, JobMessage::Cancel(id).into());
+    assert!(
+        matches!(&completion, Message::PendingItemCompleted(_, _, _, Ok(result))
+        if result.applied && result.undoable && result.install_receipt.is_some()),
+        "expected a guarded install before cancel: {completion:?}"
+    );
+    let cancel = update(&mut state, JobMessage::Cancel(id.clone()).into());
     drain_completion_tasks(cancel, &mut state).await;
     assert!(!state.undo_journal.can_undo());
     drain_completion_tasks(update(&mut state, completion), &mut state).await;
     let undo = state.undo_journal.peek_undo().unwrap();
     assert_eq!(undo.items[0].destination_path, destination);
     assert!(undo.items[0].install_receipt.is_some());
-    assert_eq!(state.jobs[0].state, JobState::Canceled);
+    assert_eq!(
+        state.jobs.iter().find(|j| j.id == id).unwrap().state,
+        JobState::Canceled
+    );
 }
 
 #[tokio::test]
@@ -508,7 +516,7 @@ async fn absent_conflict_check_cannot_authorize_a_later_overwrite() {
     let src = dir.path().join("source");
     let dst = dir.path().join("destination");
     std::fs::write(&src, b"new").unwrap();
-    let mut state = AppState::default();
+    let mut state = transfer_state();
     let (job, checked) = check_one_item_copy(&mut state, &src, &dst, None).await;
     assert!(matches!(
         checked,
@@ -529,7 +537,7 @@ async fn resume_rechecks_the_destination_before_dispatch() {
     let src = dir.path().join("source");
     let dst = dir.path().join("destination");
     std::fs::write(&src, b"new").unwrap();
-    let mut state = AppState::default();
+    let mut state = transfer_state();
     let (job, old) = check_one_item_copy(&mut state, &src, &dst, None).await;
     drop(update(&mut state, JobMessage::Pause(job.clone()).into()));
     std::fs::write(&dst, b"winner").unwrap();
@@ -1061,8 +1069,7 @@ async fn local_copy_overwrite_is_not_journaled_for_path_deletion() {
 
 #[tokio::test]
 async fn renamed_conflict_destination_is_journaled_and_undone() {
-    let mut state = AppState::default();
-    let _ = next_job(&mut state, 6_000_000);
+    let mut state = transfer_state();
     let temp = tempfile::tempdir().expect("temp directory");
     let src = temp.path().join("src");
     let dst = temp.path().join("dst");
@@ -1308,8 +1315,7 @@ async fn directory_copy_undo_does_not_remove_unrelated_children() {
     std::fs::write(source.join("nested/new.txt"), b"new payload").unwrap();
 
     let created = temp.path().join("created");
-    let mut state = AppState::default();
-    let _ = next_job(&mut state, 1_000_000);
+    let mut state = transfer_state();
     copy_one_item(&mut state, &source, &created, false).await;
 
     assert!(created.join("nested/new.txt").exists());
@@ -1335,8 +1341,7 @@ async fn merged_directory_copy_stays_out_of_undo() {
     std::fs::write(source.join("new.txt"), b"new payload").unwrap();
     std::fs::write(merged.join("sentinel.txt"), b"keep this file").unwrap();
 
-    let mut state = AppState::default();
-    let _ = next_job(&mut state, 2_000_000);
+    let mut state = transfer_state();
     copy_one_item(&mut state, &source, &merged, true).await;
 
     assert!(state.pending_operation.is_none(), "the copy completed");
@@ -1363,8 +1368,7 @@ async fn restarted_merged_directory_copy_stays_out_of_undo() {
     std::fs::write(source.join("new.txt"), b"new payload").unwrap();
     std::fs::write(merged.join("sentinel.txt"), b"keep this file").unwrap();
 
-    let mut state = AppState::default();
-    let _ = next_job(&mut state, 2_000_000);
+    let mut state = transfer_state();
     let (job_id, completion) = start_one_item_copy(
         &mut state,
         &source,

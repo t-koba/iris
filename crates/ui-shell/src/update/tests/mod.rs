@@ -162,21 +162,13 @@ async fn check_one_item_copy(
     (job_id, checked)
 }
 
-fn next_job(state: &mut AppState, base: u64) -> JobId {
+/// Parallel UI tests share the runtime's job store and cancellation state.
+/// Reserve distinct IDs for the transfer and its possible Undo by seeding
+/// the displayed job history before the UI allocates the next ID.
+fn transfer_state() -> AppState {
     static NEXT_TEST_JOB: AtomicU64 = AtomicU64::new(9_600_000);
-    let job_id = JobId(NEXT_TEST_JOB.fetch_add(1, Ordering::Relaxed) + base);
-    state.jobs.push(JobDisplayInfo {
-        id: job_id.clone(),
-        description: String::new(),
-        state: JobState::Running,
-        progress: ProgressInfo {
-            bytes_completed: 0,
-            bytes_total: None,
-            files_completed: 0,
-            files_total: Some(1),
-        },
-        speed_samples: std::collections::VecDeque::new(),
-        speed_bps: None,
-    });
-    job_id
+    let mut state = AppState::default();
+    let seed = JobId(NEXT_TEST_JOB.fetch_add(2, Ordering::Relaxed));
+    crate::test_support::push_test_job(&mut state, seed, JobState::Completed, Some(1));
+    state
 }

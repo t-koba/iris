@@ -698,8 +698,7 @@ async fn applied_transfer_completion_withheld_until_abort_leaves_replay_stacks_e
     let destination = temp.path().join("destination.txt");
     std::fs::write(&source, b"real payload").unwrap();
 
-    let mut state = AppState::default();
-    let _ = next_job(&mut state, 3_000_000);
+    let mut state = transfer_state();
     let (job_id, completion) = start_one_item_copy(
         &mut state,
         &source,
@@ -728,8 +727,7 @@ async fn cancellation_after_destination_write_does_not_restore_replay() {
     let destination = temp.path().join("destination.txt");
     std::fs::write(&source, b"real payload").unwrap();
 
-    let mut state = AppState::default();
-    let _ = next_job(&mut state, 4_000_000);
+    let mut state = transfer_state();
     let planned_job_id = file_ops::next_job_id(&state).unwrap();
     install_cancel_after_destination_write(&planned_job_id);
     let (job_id, completion) = start_one_item_copy(
@@ -774,8 +772,7 @@ async fn may_have_written_at_destination_resolution_clears_replay() {
     let destination = temp.path().join("destination.txt");
     std::fs::write(&source, b"real payload").unwrap();
 
-    let mut state = AppState::default();
-    let _ = next_job(&mut state, 5_000_000);
+    let mut state = transfer_state();
     let planned_job_id = file_ops::next_job_id(&state).unwrap();
     let hook = install_post_resolution_pause(&planned_job_id);
 
