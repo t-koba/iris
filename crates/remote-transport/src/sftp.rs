@@ -16,6 +16,7 @@ use tokio::runtime::Handle as RuntimeHandle;
 mod adapter;
 mod connection;
 mod upload;
+pub use upload::StageUpload;
 
 pub use adapter::SftpAdapter;
 pub use connection::SftpConnectionOptions;
@@ -46,6 +47,7 @@ fn validate_sftp_path(path: &str) -> Result<(), SftpError> {
 struct SftpSession {
     raw: RawSftpSession,
     limits: Limits,
+    fsync: bool,
     read_size: usize,
     ssh: Option<SshHandle>,
     runtime: RuntimeHandle,
@@ -109,11 +111,8 @@ impl SftpClient {
                 "unsupported SFTP version {version}"
             )));
         }
-        let limits = if hello
-            .extensions
-            .get(russh_sftp::extensions::LIMITS)
-            .is_some_and(|v| v == "1")
-        {
+        let supports_v1 = |name: &str| hello.extensions.get(name).is_some_and(|v| v == "1");
+        let limits = if supports_v1(russh_sftp::extensions::LIMITS) {
             let limits = Limits::from(raw.limits().await?);
             raw.set_limits(limits);
             limits
@@ -126,6 +125,7 @@ impl SftpClient {
         Ok(Self(Arc::new(SftpSession {
             raw,
             limits,
+            fsync: supports_v1(russh_sftp::extensions::FSYNC),
             read_size,
             ssh,
             runtime: RuntimeHandle::current(),

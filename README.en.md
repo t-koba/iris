@@ -17,7 +17,8 @@ of photos, RAW images, video, and PDFs.
 - **Mapped transfers:** enable an SFTP mapping to copy regular files between a mounted
   SMB/NFS share and a separate local disk over SSH. Verify that the SSH folder
   points to the same files: size and modification time are checked, not content identity.
-  Uploads use a checked sibling stage. If SSH setup fails, Iris uses the mount instead.
+  Uploads use a checked sibling stage. Iris uses the mount if SSH setup fails or, for moves to a share,
+  the server lacks `fsync@openssh.com` v1.
   On Linux and macOS, moving to a new name verifies the staged file before sending the original
   to Trash. For moves from a share, Iris uses the mount instead of SSH if it cannot bind
   the SSH reader to the original with a temporary hard link.

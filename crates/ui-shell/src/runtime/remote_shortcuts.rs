@@ -1,5 +1,7 @@
 use super::*;
-use crate::remote_transport::{RemoteTransportMapping, SftpClient, SftpConnectionOptions};
+use crate::remote_transport::{
+    RemoteTransportMapping, SftpClient, SftpConnectionOptions, StageUpload,
+};
 
 pub(super) struct MappedSession {
     options: SftpConnectionOptions,
@@ -31,6 +33,7 @@ impl AppRuntime {
 }
 
 pub(super) struct Upload {
+    retained_move: bool,
     mapping: RemoteTransportMapping,
     client: SftpClient,
     cancel: CancellationToken,
@@ -61,10 +64,15 @@ impl iris_backends::localfs::adapter::StageTransport for Upload {
         let Some(remote) = self.mapping.remote_path_for(path) else {
             return Ok(false);
         };
+        let upload = if self.retained_move || readback.is_some() {
+            StageUpload::Move { readback }
+        } else {
+            StageUpload::Copy
+        };
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(std::io::ErrorKind::Interrupted.into()),
-            result = self.client.try_upload_stage(&remote, stage, reader, length, readback) => {
+            result = self.client.try_upload_stage(&remote, stage, reader, length, upload) => {
                 #[cfg(all(test, target_os = "linux"))]
                 if matches!(result, Ok(true)) {
                     let _ = tests::STAGE_READY.try_with(|hook| hook(tests::Route::Upload));
@@ -117,6 +125,7 @@ impl AppRuntime {
             (
                 None,
                 Some(Upload {
+                    retained_move: false,
                     mapping,
                     client: client?,
                     cancel: cancel.clone(),
@@ -187,6 +196,7 @@ impl AppRuntime {
         mapping.local_mount_path = physical_parent.to_owned();
         mapping.remote_base_path = remote_parent;
         Some(Upload {
+            retained_move: true,
             mapping,
             client,
             cancel,

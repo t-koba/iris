@@ -2,6 +2,14 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+pub enum StageUpload<'a> {
+    Copy,
+    /// Windows verifies the held installation instead of the private stage.
+    Move {
+        readback: Option<&'a mut dyn iris_core_domain::types::read_handle::StageReadback>,
+    },
+}
+
 impl SftpClient {
     /// Open without create or truncate. Bind the SSH handle to the mounted
     /// writer with a fresh challenge written *after* opening both handles.
@@ -12,8 +20,13 @@ impl SftpClient {
         stage: &mut tokio::fs::File,
         reader: Pin<&mut (dyn AsyncRead + Send)>,
         length: u64,
-        readback: Option<&mut dyn iris_core_domain::types::read_handle::StageReadback>,
+        upload: StageUpload<'_>,
     ) -> io::Result<bool> {
+        // Flushing the mounted descriptor need not commit another server's
+        // writes. Fall back before touching the input if we cannot sync them.
+        if matches!(upload, StageUpload::Move { .. }) && !self.0.fsync {
+            return Ok(false);
+        }
         if !matches!(self.lstat(path).await, Ok(attrs) if attrs.file_type().is_file() && attrs.size == Some(0))
         {
             return Ok(false);
@@ -97,7 +110,13 @@ impl SftpClient {
         if raw.fstat(id).await?.attrs.size != Some(length) {
             return Err(io::Error::other("SFTP stage length changed"));
         }
-        if let Some(observe) = readback {
+        if matches!(upload, StageUpload::Move { .. }) {
+            raw.fsync(id).await?;
+        }
+        if let StageUpload::Move {
+            readback: Some(observe),
+        } = upload
+        {
             // Verify only after every WRITE was acknowledged. A fresh path
             // open could read a different file than the challenge-bound one.
             let chunks = Arc::clone(&handle)

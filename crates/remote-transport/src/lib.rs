@@ -10,7 +10,7 @@ mod sftp;
 
 pub use sftp::{
     SftpAdapter, SftpClient, SftpConnectionOptions, SftpDirCursor, SftpDirEntry, SftpError,
-    SftpMetadata, SftpStatusCode,
+    SftpMetadata, SftpStatusCode, StageUpload,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -1,7 +1,7 @@
 //! Round-trip fixtures through an SSH server sharing the mounted stage directory.
 use blake3::Hasher;
 use iris_core_domain::types::read_handle::StageReadback;
-use iris_remote_transport::{SftpClient, SftpConnectionOptions, SshAuthKind};
+use iris_remote_transport::{SftpClient, SftpConnectionOptions, SshAuthKind, StageUpload};
 use std::{
     env,
     path::Path,
@@ -84,7 +84,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &mut writer,
                     std::pin::Pin::<&mut tokio::fs::File>::new(&mut input),
                     length,
-                    readback.as_mut().map(|r| r as &mut dyn StageReadback),
+                    match readback.as_mut() {
+                        Some(r) => StageUpload::Move { readback: Some(r) },
+                        None => StageUpload::Copy,
+                    },
                 )
                 .await?
             {
