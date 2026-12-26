@@ -30,12 +30,7 @@ async fn cancel_then_resume_rejects_a_stale_dispatched_item() {
         Arc::clone(runtime).apply_pending_item(
             job_id.clone(),
             0,
-            PendingFileItem {
-                source: local_ref(&source),
-                destination_path: destination.to_str().unwrap().to_owned(),
-                installed_path: None,
-                undoable: true,
-            },
+            PendingFileItem::new(local_ref(&source), destination.to_str().unwrap().to_owned()),
             false,
             ConflictResolution::Overwrite,
             0,
@@ -97,12 +92,7 @@ async fn resume_after_preflight_admission_makes_stale_cancellation_benign() {
     let pending = tokio::spawn(Arc::clone(runtime).apply_pending_item(
         job_id.clone(),
         0,
-        PendingFileItem {
-            source: local_ref(&source),
-            destination_path: destination.to_str().unwrap().to_owned(),
-            installed_path: None,
-            undoable: true,
-        },
+        PendingFileItem::new(local_ref(&source), destination.to_str().unwrap().to_owned()),
         true,
         ConflictResolution::Overwrite,
         0,
@@ -176,12 +166,10 @@ async fn transfer_admission_scopes_controls_and_preserves_pause_and_fresh_resume
         .apply_pending_item(
             job_id.clone(),
             0,
-            PendingFileItem {
-                source: local_ref(temp.path()),
-                destination_path: temp.path().join("child").to_str().unwrap().to_owned(),
-                installed_path: None,
-                undoable: true,
-            },
+            PendingFileItem::new(
+                local_ref(temp.path()),
+                temp.path().join("child").to_str().unwrap().to_owned(),
+            ),
             true,
             ConflictResolution::Overwrite,
             0,

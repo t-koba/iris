@@ -29,6 +29,7 @@ pub(crate) async fn seed_legacy_drive_move(
     let overwrites = Mutex::default();
     let (progress_tx, _rx) = watch::channel(ProgressInfo::single_file(0, None, false));
     let context = TransferExecutionContext {
+        replay_source: None,
         job_id: &JobId(0),
         task_index: 0,
         record_chunk_state: false,
@@ -199,12 +200,7 @@ async fn assert_canceled_admission(stage: AdmissionStage, first_job_id: u64) {
             let pending = tokio::spawn(Arc::clone(runtime).apply_pending_item(
                 job_id.clone(),
                 0,
-                PendingFileItem {
-                    source: local_ref(&source),
-                    destination_path: destination.to_str().unwrap().to_owned(),
-                    installed_path: None,
-                    undoable: true,
-                },
+                PendingFileItem::new(local_ref(&source), destination.to_str().unwrap().to_owned()),
                 is_move,
                 ConflictResolution::Overwrite,
                 0,
@@ -634,12 +630,10 @@ async fn assert_rejected_without_writes(source: &Path, destination: &Path) {
                 .apply_pending_item(
                     JobId(9_000_002),
                     0,
-                    PendingFileItem {
-                        source: local_ref(source),
-                        destination_path: destination.to_string_lossy().into_owned(),
-                        installed_path: None,
-                        undoable: true,
-                    },
+                    PendingFileItem::new(
+                        local_ref(source),
+                        destination.to_string_lossy().into_owned(),
+                    ),
                     is_move,
                     resolution,
                     0,

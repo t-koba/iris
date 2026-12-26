@@ -5,47 +5,44 @@ use std::time::SystemTime;
 
 const DEFAULT_UNDO_LIMIT: usize = 100;
 
+/// Rename-stable local evidence. Unix ctime changes even when undoing a later
+/// rename, so it belongs only to the stricter Copy deletion check.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MoveSource {
+    pub id: StableId,
+    kind: LocalKind,
+    pub size: u64,
+    modified_ns: i128,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum LocalKind {
+    File,
+    Link,
+    Directory,
+}
+
+impl MoveSource {
+    pub(crate) fn validate(&self, path: &std::path::Path) -> Result<(), String> {
+        match InstallReceipt::snapshot(path) {
+            Some(InstallReceipt::Local { source, .. }) if &source == self => Ok(()),
+            _ => Err(format!("{} changed since the operation", path.display())),
+        }
+    }
+}
+
 /// Evidence from the individual install. A persisted path alone is not a receipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InstallReceipt {
     Remote(iris_core_domain::types::operation::CopyUndoGuard),
     Local {
-        id: StableId,
-        kind: std::fs::FileType,
-        size: u64,
-        modified: SystemTime,
+        source: MoveSource,
         #[cfg(unix)]
         changed: (i64, i64),
     },
 }
 
 impl InstallReceipt {
-    // Undoing a later rename restores the file but not its Unix ctime. Compare
-    // rename-stable evidence for Move only; Copy deletion needs the full snapshot.
-    pub(crate) fn validate_move(&self, path: &std::path::Path) -> Result<(), String> {
-        match self.move_key() {
-            Some(expected)
-                if Self::snapshot(path).as_ref().and_then(Self::move_key) == Some(expected) =>
-            {
-                Ok(())
-            }
-            _ => Err(format!("{} changed since the operation", path.display())),
-        }
-    }
-
-    fn move_key(&self) -> Option<(&StableId, std::fs::FileType, u64, SystemTime)> {
-        match self {
-            Self::Local {
-                id,
-                kind,
-                size,
-                modified,
-                ..
-            } => Some((id, *kind, *size, *modified)),
-            Self::Remote(_) => None,
-        }
-    }
-
     pub(crate) fn validate_local(&self, path: &std::path::Path) -> Result<(), String> {
         match self {
             Self::Local { .. } if Self::snapshot(path).as_ref() == Some(self) => Ok(()),
@@ -56,8 +53,9 @@ impl InstallReceipt {
     pub(crate) fn local(path: &std::path::Path, link: bool) -> Option<Self> {
         let receipt = Self::snapshot(path)?;
         match &receipt {
-            Self::Local { kind, .. }
-                if (link && kind.is_symlink()) || (!link && kind.is_file()) =>
+            Self::Local { source, .. }
+                if (link && source.kind == LocalKind::Link)
+                    || (!link && source.kind == LocalKind::File) =>
             {
                 Some(receipt)
             }
@@ -66,7 +64,8 @@ impl InstallReceipt {
     }
 
     pub(crate) fn moved(path: &std::path::Path, expected: &StableId) -> Option<Self> {
-        Self::snapshot(path).filter(|r| matches!(r, Self::Local{id,..} if id == expected))
+        Self::snapshot(path)
+            .filter(|r| matches!(r, Self::Local{source,..} if &source.id == expected))
     }
 
     fn snapshot(path: &std::path::Path) -> Option<Self> {
@@ -74,14 +73,27 @@ impl InstallReceipt {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(path).ok()?;
         // Windows native ID lookup follows links; never take the target's ID.
-        if !(meta.is_file() || meta.is_dir() || (cfg!(unix) && meta.is_symlink())) {
+        let kind = if meta.is_file() {
+            LocalKind::File
+        } else if meta.is_dir() {
+            LocalKind::Directory
+        } else if cfg!(unix) && meta.is_symlink() {
+            LocalKind::Link
+        } else {
             return None;
-        }
+        };
+        let modified_ns = match meta.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(d) => d.as_nanos() as i128,
+            Err(e) => -(e.duration().as_nanos() as i128),
+        };
         Some(Self::Local {
-            id: iris_backends::localfs::stable_id::get_stable_id_from_metadata(path, &meta).ok()?,
-            kind: meta.file_type(),
-            size: meta.len(),
-            modified: meta.modified().ok()?,
+            source: MoveSource {
+                id: iris_backends::localfs::stable_id::get_stable_id_from_metadata(path, &meta)
+                    .ok()?,
+                kind,
+                size: meta.len(),
+                modified_ns,
+            },
             #[cfg(unix)]
             changed: (meta.ctime(), meta.ctime_nsec()),
         })

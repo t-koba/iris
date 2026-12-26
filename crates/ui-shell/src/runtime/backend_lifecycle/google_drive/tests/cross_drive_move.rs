@@ -151,6 +151,7 @@ impl Pair {
 
     fn item(&self) -> PendingFileItem {
         PendingFileItem {
+            replay_source: None,
             source: ObjectRef {
                 key: ObjectKey {
                     backend_id: BackendId(self.src.backend.into()),

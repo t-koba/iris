@@ -117,12 +117,7 @@ async fn transfer(
         .apply_pending_item(
             JobId(42),
             0,
-            PendingFileItem {
-                source,
-                destination_path: destination.to_str().unwrap().into(),
-                installed_path: None,
-                undoable: true,
-            },
+            PendingFileItem::new(source, destination.to_str().unwrap().into()),
             is_move,
             resolution,
             0,

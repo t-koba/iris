@@ -20,12 +20,7 @@ async fn retained_move_without_proposal_fails_closed_without_writes() {
             job_id.clone(),
             0,
             (
-                PendingFileItem {
-                    source: local_ref(&source),
-                    destination_path: destination.to_str().unwrap().to_owned(),
-                    installed_path: None,
-                    undoable: true,
-                },
+                PendingFileItem::new(local_ref(&source), destination.to_str().unwrap().to_owned()),
                 None,
                 None,
             ),
@@ -92,12 +87,10 @@ async fn directory_copy_to_sibling_succeeds() {
         .apply_pending_item(
             JobId(9_000_003),
             0,
-            PendingFileItem {
-                source: local_ref(&source),
-                destination_path: destination.to_string_lossy().into_owned(),
-                installed_path: None,
-                undoable: true,
-            },
+            PendingFileItem::new(
+                local_ref(&source),
+                destination.to_string_lossy().into_owned(),
+            ),
             false,
             ConflictResolution::Fail,
             0,
@@ -117,11 +110,11 @@ async fn directory_source_batch_declines_before_validation_without_writes() {
     let source = temp.path().join("source");
     let sibling = temp.path().join("sibling");
     std::fs::create_dir(&source).unwrap();
-    let items = [sibling.clone(), source.join("copy")].map(|destination| PendingFileItem {
-        source: local_ref(&source),
-        destination_path: destination.to_string_lossy().into_owned(),
-        installed_path: None,
-        undoable: true,
+    let items = [sibling.clone(), source.join("copy")].map(|destination| {
+        PendingFileItem::new(
+            local_ref(&source),
+            destination.to_string_lossy().into_owned(),
+        )
     });
     // The recursive destination would fail validation, but an aggregate batch cannot
     // own directory creation: it must be declined before validation or any transfer.
@@ -142,12 +135,10 @@ async fn file_source_batch_still_reaches_preflight_validation() {
     let mut source_ref = local_ref(&source);
     source_ref.local_path_is_lossy = true;
     let destination = temp.path().join("out").join("photo.jpg");
-    let items = vec![PendingFileItem {
-        source: source_ref,
-        destination_path: destination.to_string_lossy().into_owned(),
-        installed_path: None,
-        undoable: true,
-    }];
+    let items = vec![PendingFileItem::new(
+        source_ref,
+        destination.to_string_lossy().into_owned(),
+    )];
 
     let error = runtime_with_rsync_mapping(destination.parent().expect("destination parent"))
         .try_rsync_batch(&items, false, &ConflictResolution::Overwrite)
@@ -200,12 +191,10 @@ async fn copying_a_folder_keeps_symlinks_and_does_not_follow_a_link_to_an_ancest
         Arc::clone(app_runtime()).apply_pending_item(
             JobId(9_000_001),
             0,
-            PendingFileItem {
-                source: local_ref(&prefix),
-                destination_path: destination.to_string_lossy().into_owned(),
-                installed_path: None,
-                undoable: true,
-            },
+            PendingFileItem::new(
+                local_ref(&prefix),
+                destination.to_string_lossy().into_owned(),
+            ),
             false,
             ConflictResolution::Fail,
             0,

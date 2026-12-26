@@ -195,6 +195,7 @@ pub struct JobDisplayInfo {
 
 #[derive(Clone, Debug)]
 pub struct PendingFileItem {
+    pub(crate) replay_source: Option<crate::undo::MoveSource>,
     pub source: ObjectRef,
     pub destination_path: String,
     /// The authoritative installed path after completion. `None` means there is no proof of
@@ -202,6 +203,18 @@ pub struct PendingFileItem {
     pub installed_path: Option<String>,
     /// Whether the completed item is owned by this operation and can be undone as a whole.
     pub undoable: bool,
+}
+
+impl PendingFileItem {
+    pub(crate) fn new(source: ObjectRef, destination_path: String) -> Self {
+        Self {
+            source,
+            destination_path,
+            replay_source: None,
+            installed_path: None,
+            undoable: true,
+        }
+    }
 }
 
 /// File operation in progress (paste or drag and drop).

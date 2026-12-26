@@ -97,6 +97,9 @@ impl AppRuntime {
                 // destination, fail rather than replacing a file created after this check.
                 resolution = ConflictResolution::Fail;
             }
+            if let Some(expected) = context.replay_source {
+                expected.validate(Path::new(&source.display_path))?;
+            }
             let mut source_is_directory = remote_is_directory;
             if matches!(resolution, ConflictResolution::Overwrite) {
                 let dst = self.resolve_backend(&final_dst);
@@ -278,9 +281,9 @@ impl AppRuntime {
                         }
                         let receipt = InstallReceipt::local(&final_dst, false)?;
                         match &receipt {
-                            InstallReceipt::Local { id, size, .. }
-                                if *id == installed.key.stable_id
-                                    && *size == result.bytes_transferred =>
+                            InstallReceipt::Local { source, .. }
+                                if source.id == installed.key.stable_id
+                                    && source.size == result.bytes_transferred =>
                             {
                                 Some(receipt)
                             }
@@ -324,6 +327,9 @@ impl AppRuntime {
                 .await?;
             wait_if_paused_or_canceled(control).await?;
             let src_path = Path::new(&source.display_path);
+            if let Some(expected) = context.replay_source {
+                expected.validate(src_path)?;
+            }
             let src_resolved = self.resolve_backend(src_path);
             let dst_resolved = self.resolve_backend(destination);
             let same_backend =
@@ -433,6 +439,7 @@ impl AppRuntime {
             let new_journal = Mutex::default();
             let created_drive_objects = context.created_drive_objects.unwrap_or(&new_journal);
             let child_context = TransferExecutionContext {
+                replay_source: None,
                 job_id: context.job_id,
                 task_index: context.task_index,
                 record_chunk_state: false,

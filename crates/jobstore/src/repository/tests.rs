@@ -10,6 +10,7 @@ fn make_test_job() -> PersistedJob {
         retained_move: false,
         tasks: vec![
             PersistedTask {
+                replay_source: None,
                 id: TaskId(1),
                 job_id: JobId(1),
                 kind: TaskKind::Copy,
@@ -26,6 +27,7 @@ fn make_test_job() -> PersistedJob {
                 error_message: None,
             },
             PersistedTask {
+                replay_source: None,
                 id: TaskId(2),
                 job_id: JobId(1),
                 kind: TaskKind::VerifyLight,

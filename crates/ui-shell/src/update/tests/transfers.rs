@@ -5,12 +5,10 @@ use crate::test_support::push_test_job;
 fn job_persistence_failure_does_not_start_the_pending_transfer() {
     let mut state = AppState::default();
     let job_id = JobId(7_600_001);
-    let item = PendingFileItem {
-        source: local_entry("/src/file", false).object_ref,
-        destination_path: "/dst/file".into(),
-        installed_path: None,
-        undoable: true,
-    };
+    let item = PendingFileItem::new(
+        local_entry("/src/file", false).object_ref,
+        "/dst/file".into(),
+    );
     state.pending_operation = Some(PendingFileOperation::new(
         job_id.clone(),
         vec![item],
@@ -679,12 +677,10 @@ async fn exact_drive_completions_journal_verified_paths_and_parents() {
             let job_id = JobId(802_443);
             let mut pending = PendingFileOperation::new(
                 job_id.clone(),
-                vec![PendingFileItem {
-                    source: receipt.before.object.clone(),
-                    destination_path: "/requested".into(),
-                    installed_path: None,
-                    undoable: true,
-                }],
+                vec![PendingFileItem::new(
+                    receipt.before.object.clone(),
+                    "/requested".into(),
+                )],
                 true,
                 Some(PendingUndoAction::RecordTransfer),
                 1,
@@ -760,6 +756,7 @@ async fn fresh_directory_batch_falls_back_to_per_item_transfers() {
     let source = local_entry(&source_dir.to_string_lossy(), true).object_ref;
     let items = (0..2)
         .map(|index| PendingFileItem {
+            replay_source: None,
             source: source.clone(),
             destination_path: destination_dir
                 .join(format!("copy-{index}"))
@@ -818,12 +815,10 @@ async fn stale_rsync_batch_completion_does_not_credit_a_resumed_job() {
         .map(|name| {
             let source = source_dir.join(name);
             std::fs::write(&source, name.as_bytes()).unwrap();
-            PendingFileItem {
-                source: local_entry(source.to_str().unwrap(), false).object_ref,
-                destination_path: destination_dir.join(name).to_str().unwrap().to_owned(),
-                installed_path: None,
-                undoable: true,
-            }
+            PendingFileItem::new(
+                local_entry(source.to_str().unwrap(), false).object_ref,
+                destination_dir.join(name).to_str().unwrap().to_owned(),
+            )
         })
         .collect();
     let mut pending = PendingFileOperation::new(job_id.clone(), items, false, None, 2);
@@ -901,11 +896,11 @@ async fn local_rsync_copy_overwrite_batch_is_not_journaled() {
     let items = sources
         .iter()
         .zip(&destinations)
-        .map(|(source, destination)| PendingFileItem {
-            source: local_entry(source.to_str().unwrap(), false).object_ref,
-            destination_path: destination.to_str().unwrap().to_owned(),
-            installed_path: None,
-            undoable: true,
+        .map(|(source, destination)| {
+            PendingFileItem::new(
+                local_entry(source.to_str().unwrap(), false).object_ref,
+                destination.to_str().unwrap().to_owned(),
+            )
         })
         .collect();
     let mut pending = PendingFileOperation::new(
@@ -983,11 +978,11 @@ async fn skipped_conflict_destination_stays_out_of_undo() {
         (&colliding_source, &colliding_destination),
     ]
     .into_iter()
-    .map(|(source, destination)| PendingFileItem {
-        source: local_entry(source.to_str().unwrap(), false).object_ref,
-        destination_path: destination.to_str().unwrap().to_owned(),
-        installed_path: None,
-        undoable: true,
+    .map(|(source, destination)| {
+        PendingFileItem::new(
+            local_entry(source.to_str().unwrap(), false).object_ref,
+            destination.to_str().unwrap().to_owned(),
+        )
     })
     .collect();
     let start = start_pending_file_operation_with_undo_action(
@@ -1042,12 +1037,10 @@ async fn local_copy_overwrite_is_not_journaled_for_path_deletion() {
 
     let task = start_pending_file_operation_with_undo_action(
         &mut state,
-        vec![PendingFileItem {
-            source: local_entry(source.to_str().unwrap(), false).object_ref,
-            destination_path: destination.to_string_lossy().into_owned(),
-            installed_path: None,
-            undoable: true,
-        }],
+        vec![PendingFileItem::new(
+            local_entry(source.to_str().unwrap(), false).object_ref,
+            destination.to_string_lossy().into_owned(),
+        )],
         false,
         Some(PendingUndoAction::RecordTransfer),
     );
@@ -1070,6 +1063,7 @@ async fn local_copy_overwrite_is_not_journaled_for_path_deletion() {
 #[tokio::test]
 async fn renamed_conflict_destination_is_journaled_and_undone() {
     let mut state = AppState::default();
+    let _ = next_job(&mut state, 6_000_000);
     let temp = tempfile::tempdir().expect("temp directory");
     let src = temp.path().join("src");
     let dst = temp.path().join("dst");
@@ -1085,12 +1079,10 @@ async fn renamed_conflict_destination_is_journaled_and_undone() {
 
     let start = start_pending_file_operation_with_undo_action(
         &mut state,
-        vec![PendingFileItem {
-            source: local_entry(source.to_str().unwrap(), false).object_ref,
-            destination_path: requested.to_str().unwrap().to_owned(),
-            installed_path: None,
-            undoable: true,
-        }],
+        vec![PendingFileItem::new(
+            local_entry(source.to_str().unwrap(), false).object_ref,
+            requested.to_str().unwrap().to_owned(),
+        )],
         true,
         Some(PendingUndoAction::RecordTransfer),
     );
@@ -1143,6 +1135,27 @@ async fn renamed_conflict_destination_is_journaled_and_undone() {
     assert_eq!(std::fs::read(&source).unwrap(), payload.to_vec());
     assert_eq!(std::fs::read(&requested).unwrap(), sentinel.to_vec());
     assert!(!renamed.exists(), "the renamed sibling was moved back");
+
+    // Stop after Redo preflight and persistence. A replacement while Iris is
+    // closed must not be moved by the restored job.
+    let start = update(&mut state, Message::Redo);
+    let job_id = state.pending_operation.as_ref().unwrap().job_id.clone();
+    let _ = collect_task_messages(start).await;
+    std::fs::rename(&source, src.join("saved")).unwrap();
+    std::fs::write(&source, b"replacement").unwrap();
+    let mut restarted = AppState::default();
+    push_test_job(&mut restarted, job_id.clone(), JobState::Paused, Some(1));
+    let resumed = update(
+        &mut restarted,
+        Message::Job(crate::messages::JobMessage::Resume(job_id.clone())),
+    );
+    drain_completion_tasks(resumed, &mut restarted).await;
+    assert_eq!(
+        app_runtime().persisted_task_state(&job_id, 0),
+        Some(TaskState::Failed)
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), b"replacement");
+    assert!(!renamed.exists());
 }
 
 #[tokio::test]
@@ -1177,18 +1190,14 @@ async fn check_restarted_transfer(is_move: bool) {
     let start = start_pending_file_operation_with_undo_action(
         &mut state,
         vec![
-            PendingFileItem {
-                source: local_entry(first_source.to_str().unwrap(), false).object_ref,
-                destination_path: requested.to_str().unwrap().to_owned(),
-                installed_path: None,
-                undoable: true,
-            },
-            PendingFileItem {
-                source: local_entry(second_source.to_str().unwrap(), false).object_ref,
-                destination_path: second_destination.to_str().unwrap().to_owned(),
-                installed_path: None,
-                undoable: true,
-            },
+            PendingFileItem::new(
+                local_entry(first_source.to_str().unwrap(), false).object_ref,
+                requested.to_str().unwrap().to_owned(),
+            ),
+            PendingFileItem::new(
+                local_entry(second_source.to_str().unwrap(), false).object_ref,
+                second_destination.to_str().unwrap().to_owned(),
+            ),
         ],
         is_move,
         Some(PendingUndoAction::RecordTransfer),

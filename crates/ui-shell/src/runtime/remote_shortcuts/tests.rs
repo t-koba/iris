@@ -127,12 +127,10 @@ fn builds_sftp_upload_plan() {
     std::fs::create_dir_all(destination.parent().expect("destination parent"))
         .expect("destination parent");
 
-    let items = vec![PendingFileItem {
-        source: object_ref(&source),
-        destination_path: destination.to_string_lossy().to_string(),
-        installed_path: None,
-        undoable: true,
-    }];
+    let items = vec![PendingFileItem::new(
+        object_ref(&source),
+        destination.to_string_lossy().to_string(),
+    )];
     let map = mapping(&mount_root);
 
     let plan = build_sftp_batch_plan(
@@ -172,12 +170,10 @@ fn builds_sftp_download_plan() {
     std::fs::write(&mounted_source, b"jpeg").expect("mounted source");
     let destination = local_root.join("photo.jpg");
 
-    let items = vec![PendingFileItem {
-        source: object_ref(&mounted_source),
-        destination_path: destination.to_string_lossy().to_string(),
-        installed_path: None,
-        undoable: true,
-    }];
+    let items = vec![PendingFileItem::new(
+        object_ref(&mounted_source),
+        destination.to_string_lossy().to_string(),
+    )];
     let map = mapping(&mount_root);
 
     let plan = build_sftp_batch_plan(
@@ -211,13 +207,12 @@ fn batch_detects_directory_sources() {
     std::fs::create_dir(&directory).expect("directory");
     std::fs::write(&file, b"jpeg").expect("file");
 
-    let directory_item = PendingFileItem {
-        source: object_ref(&directory),
-        destination_path: temp.path().join("out-album").to_string_lossy().into_owned(),
-        installed_path: None,
-        undoable: true,
-    };
+    let directory_item = PendingFileItem::new(
+        object_ref(&directory),
+        temp.path().join("out-album").to_string_lossy().into_owned(),
+    );
     let file_item = PendingFileItem {
+        replay_source: None,
         source: object_ref(&file),
         destination_path: temp
             .path()
@@ -282,12 +277,10 @@ fn sftp_batch_plan_keeps_numbered_replay_destination() {
     let destination = mount_root.join("album").join("photo (1).jpg");
     std::fs::create_dir_all(destination.parent().expect("destination parent"))
         .expect("destination parent");
-    let items = [PendingFileItem {
-        source: object_ref(&source),
-        destination_path: destination.to_string_lossy().into_owned(),
-        installed_path: None,
-        undoable: true,
-    }];
+    let items = [PendingFileItem::new(
+        object_ref(&source),
+        destination.to_string_lossy().into_owned(),
+    )];
 
     let plan = build_sftp_batch_plan(
         &items,
@@ -318,12 +311,8 @@ async fn renamed_replay_batch_declines_rsync_but_reaches_sftp_validation() {
     let sentinel = destination_dir.join("photo.jpg");
     std::fs::write(&sentinel, b"untouched").expect("sentinel");
     let renamed = destination_dir.join("photo (1).jpg");
-    let item = |source_ref| PendingFileItem {
-        source: source_ref,
-        destination_path: renamed.to_string_lossy().into_owned(),
-        installed_path: None,
-        undoable: true,
-    };
+    let item =
+        |source_ref| PendingFileItem::new(source_ref, renamed.to_string_lossy().into_owned());
 
     // rsync would write the sentinel's name rather than the numbered replay name.
     // A lossy source would fail preflight, so returning None proves the rsync-only
@@ -399,12 +388,10 @@ async fn numbered_replay_reaches_native_sftp_batch_dispatch() {
         let sibling = destination_dir.join("photo.jpg");
         std::fs::write(&sibling, b"untouched").expect("sibling");
         let numbered = destination_dir.join("photo (1).jpg");
-        let items = vec![PendingFileItem {
-            source: object_ref(&source),
-            destination_path: numbered.to_string_lossy().into_owned(),
-            installed_path: None,
-            undoable: true,
-        }];
+        let items = vec![PendingFileItem::new(
+            object_ref(&source),
+            numbered.to_string_lossy().into_owned(),
+        )];
 
         let runtime = runtime_with_mapping(&destination_dir, transport);
         let job_id = JobId(job_id);
@@ -469,6 +456,7 @@ async fn transferred_bytes_are_captured_before_move_removes_sources() {
             let source = temp.path().join(name);
             std::fs::write(&source, vec![1u8; size]).expect("source file");
             PendingFileItem {
+                replay_source: None,
                 source: object_ref(&source),
                 destination_path: temp
                     .path()
@@ -500,12 +488,10 @@ async fn directory_source_batch_declines_before_transfer() {
     // the source would be rejected by validation, so reaching that error would prove
     // the batch was not declined up front. The directory must instead go to the
     // per-item path that records creation ownership.
-    let items = vec![PendingFileItem {
-        source: object_ref(&directory),
-        destination_path: directory.join("nested").to_string_lossy().into_owned(),
-        installed_path: None,
-        undoable: true,
-    }];
+    let items = vec![PendingFileItem::new(
+        object_ref(&directory),
+        directory.join("nested").to_string_lossy().into_owned(),
+    )];
 
     let declined = app_runtime()
         .try_rsync_batch(&items, false, &ConflictResolution::Overwrite)
@@ -543,12 +529,10 @@ fn batch_fixture(job_id: u64, is_move: bool) -> BatchFixture {
         let source = source_dir.join(&name);
         let destination = dest_dir.join(&name);
         std::fs::write(&source, content).expect("source file");
-        items.push(PendingFileItem {
-            source: object_ref(&source),
-            destination_path: destination.to_string_lossy().into_owned(),
-            installed_path: None,
-            undoable: true,
-        });
+        items.push(PendingFileItem::new(
+            object_ref(&source),
+            destination.to_string_lossy().into_owned(),
+        ));
         sources.push(source);
         destinations.push(destination);
     }

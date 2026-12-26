@@ -83,12 +83,7 @@ impl DriveRelayFixture {
                 JobId(job),
                 0,
                 (
-                    PendingFileItem {
-                        source,
-                        destination_path: self.destination.clone(),
-                        installed_path: None,
-                        undoable: true,
-                    },
+                    PendingFileItem::new(source, self.destination.clone()),
                     None,
                     None,
                 ),
@@ -186,12 +181,7 @@ async fn copy_drive_export(is_shortcut: bool) {
         // Use the same destination basename as the Paste handler, from the listed ObjectRef.
         let destination = drive.runtime.transfer_destination_for_source(drive._temp.path(), &source).unwrap();
         assert_eq!(destination, drive._temp.path().join(basename));
-        let item = PendingFileItem {
-            source,
-            destination_path: destination.to_string_lossy().into_owned(),
-            installed_path: None,
-            undoable: true,
-        };
+        let item = PendingFileItem::new(source, destination.to_string_lossy().into_owned());
         let (result, ()) = tokio::join!(
             Arc::clone(&drive.runtime).apply_pending_item(
                 JobId(1), 0, item, false, ConflictResolution::Fail, 0,
@@ -308,12 +298,7 @@ async fn directory_copy_into_a_folder_shortcut_preserves_escaped_child_names() {
 
         let mut source = runtime.object_ref_for_drop_path(&source_dir).unwrap();
         source.display_path = source_dir.to_string_lossy().into_owned();
-        let item = PendingFileItem {
-            source,
-            destination_path: directory_string.clone(),
-            installed_path: None,
-            undoable: true,
-        };
+        let item = PendingFileItem::new(source, directory_string.clone());
         let (result, ()) = tokio::join!(
             Arc::clone(runtime).apply_pending_item(
                 JobId(9_001_004),
@@ -672,6 +657,7 @@ async fn exact_drive_rename_move_and_replay_preserve_the_alias_id_and_encoded_na
         let parent = Path::new(&drive.root).join("Destination");
         let destination = drive.runtime.transfer_destination_for_source(&parent, &renamed.after.object).unwrap();
         let item = PendingFileItem {
+ replay_source: None,
             source: renamed.after.object.clone(), destination_path: destination.to_string_lossy().into_owned(),
             installed_path: None, undoable: true,
         };

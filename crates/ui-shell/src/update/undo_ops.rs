@@ -145,8 +145,8 @@ fn validate_undo_op(op: &UndoableOp, target: UndoValidationTarget) -> Result<(),
         };
         if op.kind == UndoOpKind::Move {
             match &item.install_receipt {
-                Some(receipt @ InstallReceipt::Local { .. }) if !is_remote_undo_path(path) => {
-                    receipt.validate_move(path)?
+                Some(InstallReceipt::Local { source, .. }) if !is_remote_undo_path(path) => {
+                    source.validate(path)?
                 }
                 None if is_remote_undo_path(path) => (),
                 _ => return Err(format!("{} lacks a matching move receipt", path.display())),
@@ -222,26 +222,27 @@ fn validate_undo_item_metadata(
     Ok(())
 }
 
-fn undo_transfer_items(op: &UndoableOp) -> Vec<PendingFileItem> {
+fn replay_items(op: &UndoableOp, undo: bool) -> Vec<PendingFileItem> {
     op.items
         .iter()
-        .map(|item| PendingFileItem {
-            source: pending_object_ref(&item.destination_path),
-            destination_path: item.source_path.to_string_lossy().to_string(),
-            installed_path: None,
-            undoable: true,
-        })
-        .collect()
-}
-
-fn redo_transfer_items(op: &UndoableOp) -> Vec<PendingFileItem> {
-    op.items
-        .iter()
-        .map(|item| PendingFileItem {
-            source: pending_object_ref(&item.source_path),
-            destination_path: item.destination_path.to_string_lossy().to_string(),
-            installed_path: None,
-            undoable: true,
+        .map(|item| {
+            let (from, to) = if undo {
+                (&item.destination_path, &item.source_path)
+            } else {
+                (&item.source_path, &item.destination_path)
+            };
+            PendingFileItem {
+                replay_source: match &item.install_receipt {
+                    Some(InstallReceipt::Local { source, .. }) if op.kind == UndoOpKind::Move => {
+                        Some(source.clone())
+                    }
+                    _ => None,
+                },
+                source: pending_object_ref(from),
+                destination_path: to.to_string_lossy().into_owned(),
+                installed_path: None,
+                undoable: true,
+            }
         })
         .collect()
 }

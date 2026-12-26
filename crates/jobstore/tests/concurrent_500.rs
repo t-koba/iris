@@ -15,6 +15,7 @@ fn sample_job(task_count: u64) -> PersistedJob {
         retained_move: false,
         tasks: (0..task_count)
             .map(|index| PersistedTask {
+                replay_source: None,
                 id: TaskId(index + 1),
                 job_id: JobId(1),
                 kind: TaskKind::Copy,

@@ -68,12 +68,10 @@ async fn dangling_destination_symlink_honors_copy_conflict_policies() {
             .apply_pending_item(
                 JobId(9_000_010 + index as u64),
                 0,
-                PendingFileItem {
-                    source: local_ref(&source),
-                    destination_path: destination.to_string_lossy().into_owned(),
-                    installed_path: None,
-                    undoable: true,
-                },
+                PendingFileItem::new(
+                    local_ref(&source),
+                    destination.to_string_lossy().into_owned(),
+                ),
                 false,
                 resolution.clone(),
                 0,
@@ -170,12 +168,10 @@ async fn destination_probe_errors_are_not_absence() {
             .apply_pending_item(
                 JobId(9_000_020),
                 0,
-                PendingFileItem {
-                    source: local_ref(&source),
-                    destination_path: destination.to_string_lossy().into_owned(),
-                    installed_path: None,
-                    undoable: true,
-                },
+                PendingFileItem::new(
+                    local_ref(&source),
+                    destination.to_string_lossy().into_owned()
+                ),
                 false,
                 resolution,
                 0,

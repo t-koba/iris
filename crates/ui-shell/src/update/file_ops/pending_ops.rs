@@ -770,12 +770,10 @@ mod tests {
         let job_id = JobId(9_700_000);
         let mut pending = PendingFileOperation::new(
             job_id.clone(),
-            vec![PendingFileItem {
-                source: local_entry("/src/file.txt", false).object_ref,
-                destination_path: "/dst/file.txt".to_owned(),
-                installed_path: None,
-                undoable: true,
-            }],
+            vec![PendingFileItem::new(
+                local_entry("/src/file.txt", false).object_ref,
+                "/dst/file.txt".to_owned(),
+            )],
             false,
             Some(PendingUndoAction::RecordTransfer),
             1,

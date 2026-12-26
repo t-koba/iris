@@ -38,12 +38,7 @@ pub(crate) fn next_job_id(state: &AppState) -> Option<JobId> {
 }
 
 fn pending_transfer_item(source: ObjectRef, destination: PathBuf) -> PendingFileItem {
-    PendingFileItem {
-        source,
-        destination_path: destination.to_string_lossy().into_owned(),
-        installed_path: None,
-        undoable: true,
-    }
+    PendingFileItem::new(source, destination.to_string_lossy().into_owned())
 }
 
 pub(super) fn pending_transfer_items(

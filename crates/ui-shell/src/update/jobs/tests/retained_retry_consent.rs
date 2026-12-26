@@ -78,6 +78,7 @@ async fn retained_retry_consent_proposal_parts() -> (
         recovery_physical.to_string_lossy().into_owned(),
     );
     let item = crate::state::PendingFileItem {
+        replay_source: None,
         source: unpinned,
         destination_path: destination_root
             .path()
@@ -251,12 +252,10 @@ async fn retained_retry_consent_confirm_replaces_superseded_pending() {
     let mut state = AppState::default();
     // The live operation still carries the old failed item; the dialog carries the
     // fresh consent item, so the test proves the replacement is installed.
-    let stale_item = PendingFileItem {
-        source: local_entry("/src/retained.txt", false).object_ref,
-        destination_path: "/dst/retained.txt".to_owned(),
-        installed_path: None,
-        undoable: true,
-    };
+    let stale_item = PendingFileItem::new(
+        local_entry("/src/retained.txt", false).object_ref,
+        "/dst/retained.txt".to_owned(),
+    );
     state.pending_operation = Some(retained_retry_consent_failed_pending(&old_id, stale_item));
     retained_retry_consent_seed_failed_job(&mut state, &old_id);
     state.active_dialog = Some(DialogState::RetainedMoveConfirm {
@@ -514,12 +513,7 @@ fn eligible_retained_fixture() -> (
         parent_stable_id: None,
         display_path: source_path.to_string_lossy().into_owned(),
     };
-    let item = crate::state::PendingFileItem {
-        source,
-        destination_path: destination,
-        installed_path: None,
-        undoable: true,
-    };
+    let item = crate::state::PendingFileItem::new(source, destination);
     (dir, drive, item)
 }
 

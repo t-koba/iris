@@ -88,12 +88,10 @@ async fn native_name_ui_listing_cache_and_operations_refuse_lossy_alias() {
                 .apply_pending_item(
                     JobId(9_900_002),
                     0,
-                    PendingFileItem {
-                        source: object.clone(),
-                        destination_path: temp.path().join("copy.txt").to_str().unwrap().into(),
-                        installed_path: None,
-                        undoable: true,
-                    },
+                    PendingFileItem::new(
+                        object.clone(),
+                        temp.path().join("copy.txt").to_str().unwrap().into(),
+                    ),
                     is_move,
                     ConflictResolution::Overwrite,
                     0,
@@ -107,12 +105,10 @@ async fn native_name_ui_listing_cache_and_operations_refuse_lossy_alias() {
             .persist_pending_job(
                 &id,
                 "native path refusal",
-                &[PendingFileItem {
-                    source: object,
-                    destination_path: temp.path().join("copy.txt").to_str().unwrap().into(),
-                    installed_path: None,
-                    undoable: true,
-                }],
+                &[PendingFileItem::new(
+                    object,
+                    temp.path().join("copy.txt").to_str().unwrap().into()
+                )],
                 false,
                 false,
             )

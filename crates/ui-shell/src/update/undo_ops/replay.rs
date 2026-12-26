@@ -142,7 +142,7 @@ pub(crate) fn perform_undo(state: &mut AppState, op: UndoableOp) -> Task<Message
             if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Destination) {
                 return undo_failure_task(op, error);
             }
-            let items = undo_transfer_items(&op);
+            let items = replay_items(&op, true);
             if items.is_empty() {
                 return undo_failure_task(op, "nothing to undo".to_string());
             }
@@ -224,7 +224,7 @@ pub(crate) fn perform_redo(state: &mut AppState, op: UndoableOp) -> Task<Message
             if let Err(error) = validate_undo_op(&op, UndoValidationTarget::Source) {
                 return redo_failure_task(op, error);
             }
-            let items = redo_transfer_items(&op);
+            let items = replay_items(&op, false);
             if items.is_empty() {
                 return redo_failure_task(op, "nothing to redo".to_string());
             }

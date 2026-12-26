@@ -48,6 +48,7 @@ async fn ordinary_server_side_copy_cancellation_stops_after_delayed_part() {
         job_id.clone(),
         0,
         PendingFileItem {
+            replay_source: None,
             source,
             destination_path,
             installed_path: None,
@@ -185,6 +186,7 @@ async fn read_only_sftp_source_copies_out_but_refuses_moves() {
             JobId(job),
             0,
             PendingFileItem {
+                replay_source: None,
                 source: ObjectRef {
                     key: ObjectKey {
                         backend_id: backend_id.clone(),
@@ -287,6 +289,7 @@ async fn versioned_move_requires_pin_before_copy_and_verifies_before_exact_remov
             JobId(job),
             0,
             PendingFileItem {
+                replay_source: None,
                 source: ObjectRef {
                     key: ObjectKey {
                         backend_id: backend_id.clone(),
@@ -373,12 +376,7 @@ async fn smb_directory_copy_remains_available_but_untagged_move_is_refused() {
         .apply_pending_item(
             JobId(9_100_001),
             0,
-            PendingFileItem {
-                source: photos.clone(),
-                destination_path: copied.to_string_lossy().into_owned(),
-                installed_path: None,
-                undoable: true,
-            },
+            PendingFileItem::new(photos.clone(), copied.to_string_lossy().into_owned()),
             false,
             ConflictResolution::Overwrite,
             0,
@@ -395,12 +393,7 @@ async fn smb_directory_copy_remains_available_but_untagged_move_is_refused() {
         .apply_pending_item(
             JobId(9_100_002),
             0,
-            PendingFileItem {
-                source: photos,
-                destination_path: moved.to_string_lossy().into_owned(),
-                installed_path: None,
-                undoable: true,
-            },
+            PendingFileItem::new(photos, moved.to_string_lossy().into_owned()),
             true,
             ConflictResolution::Overwrite,
             0,
@@ -451,12 +444,10 @@ async fn unknown_sftp_directory_link_cannot_enter_copy_recursion() {
         .apply_pending_item(
             JobId(9_100_003),
             0,
-            PendingFileItem {
-                source: entries[0].object_ref.clone(),
-                destination_path: destination.to_string_lossy().into_owned(),
-                installed_path: None,
-                undoable: true,
-            },
+            PendingFileItem::new(
+                entries[0].object_ref.clone(),
+                destination.to_string_lossy().into_owned(),
+            ),
             false,
             ConflictResolution::Overwrite,
             0,

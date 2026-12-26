@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS persisted_tasks (
     dst_stable_id   TEXT,
     dst_display_path TEXT,
     installed_path  TEXT,
+    replay_source TEXT,
     bytes_total     INTEGER NOT NULL DEFAULT 0,
     bytes_completed INTEGER NOT NULL DEFAULT 0,
     error_message   TEXT,
@@ -103,6 +104,12 @@ pub fn open(path: Option<&Path>, mmap_bytes: u64) -> rusqlite::Result<Connection
     )?;
     // Additive migrations: rebuilding the store would orphan resumable uploads
     // and retained originals.
+    ensure_column(
+        &conn,
+        "persisted_tasks",
+        "replay_source",
+        "ALTER TABLE persisted_tasks ADD COLUMN replay_source TEXT;",
+    )?;
     ensure_column(
         &conn,
         "persisted_tasks",

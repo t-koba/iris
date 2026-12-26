@@ -5,6 +5,7 @@ const DRIVE_LOCAL_SOURCE: &str = "/drive/v3/files/download-id";
 impl DriveRelayFixture {
     fn download_source(&self) -> PendingFileItem {
         PendingFileItem {
+            replay_source: None,
             source: ObjectRef {
                 key: ObjectKey {
                     backend_id: BackendId(ID.into()),

@@ -137,7 +137,13 @@ impl AppRuntime {
             .map(|(index, item)| {
                 let destination_backend =
                     self.backend_id_for_path(Path::new(&item.destination_path));
-                PersistedTask {
+                Ok(PersistedTask {
+                    replay_source: item
+                        .replay_source
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .map_err(|e| e.to_string())?,
                     id: persisted_task_id(job_id, index),
                     job_id: job_id.clone(),
                     kind: if is_move {
@@ -159,9 +165,9 @@ impl AppRuntime {
                         .unwrap_or(0),
                     bytes_completed: 0,
                     error_message: None,
-                }
+                })
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, String>>()?;
 
         let persisted_job = PersistedJob {
             id: job_id.clone(),
@@ -227,6 +233,12 @@ impl AppRuntime {
             );
 
             items.push(PendingFileItem {
+                replay_source: task
+                    .replay_source
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|e| e.to_string())?,
                 source: ObjectRef {
                     context: None,
                     local_path_is_lossy: false,
@@ -747,12 +759,7 @@ mod tests {
         let mut object =
             crate::test_support::local_entry(source.to_str().unwrap(), false).object_ref;
         object.local_path_is_lossy = lossy;
-        PendingFileItem {
-            source: object,
-            destination_path: destination.to_str().unwrap().to_owned(),
-            installed_path: None,
-            undoable: true,
-        }
+        PendingFileItem::new(object, destination.to_str().unwrap().to_owned())
     }
 
     #[test]

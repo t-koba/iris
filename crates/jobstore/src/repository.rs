@@ -30,6 +30,8 @@ pub struct PersistedJob {
 
 #[derive(Clone, Debug)]
 pub struct PersistedTask {
+    /// Serialized local source evidence for a replay, independent of job progress.
+    pub replay_source: Option<String>,
     pub id: TaskId,
     pub job_id: JobId,
     pub kind: TaskKind,
@@ -360,8 +362,8 @@ impl JobStoreRepository {
 
         for task in &job.tasks {
             tx.execute(
-                "INSERT INTO persisted_tasks (id, job_id, kind, state, src_backend, src_stable_id, src_display_path, dst_backend, dst_stable_id, dst_display_path, installed_path, bytes_total, bytes_completed, error_message)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                "INSERT INTO persisted_tasks (id, job_id, kind, state, src_backend, src_stable_id, src_display_path, dst_backend, dst_stable_id, dst_display_path, installed_path, bytes_total, bytes_completed, error_message, replay_source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT (id) DO UPDATE SET
                     state = excluded.state,
                     bytes_completed = excluded.bytes_completed,
@@ -382,6 +384,7 @@ impl JobStoreRepository {
                     task.bytes_total as i64,
                     task.bytes_completed as i64,
                     task.error_message,
+                    task.replay_source,
                 ],
             )?;
         }
@@ -689,7 +692,7 @@ impl JobStoreRepository {
 
     fn load_tasks(&self, job_id: &JobId) -> Result<Vec<PersistedTask>, JobStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, state, src_backend, src_stable_id, src_display_path, dst_backend, dst_stable_id, dst_display_path, bytes_total, bytes_completed, error_message, installed_path
+            "SELECT id, kind, state, src_backend, src_stable_id, src_display_path, dst_backend, dst_stable_id, dst_display_path, bytes_total, bytes_completed, error_message, installed_path, replay_source
              FROM persisted_tasks WHERE job_id = ?1",
         )?;
 
@@ -701,6 +704,7 @@ impl JobStoreRepository {
             let bytes_completed: i64 = row.get(10)?;
 
             Ok(PersistedTask {
+                replay_source: row.get(13)?,
                 id: TaskId(id as u64),
                 job_id: job_id.clone(),
                 kind: str_to_task_kind(&kind_str),

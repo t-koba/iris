@@ -49,6 +49,7 @@ impl Drop for TransferAdmission<'_> {
 }
 
 pub(super) struct TransferExecutionContext<'a> {
+    replay_source: Option<&'a crate::undo::MoveSource>,
     job_id: &'a JobId,
     task_index: usize,
     record_chunk_state: bool,
@@ -615,6 +616,7 @@ impl AppRuntime {
         });
 
         let context = TransferExecutionContext {
+            replay_source: item.replay_source.as_ref(),
             job_id: &job_id,
             task_index,
             record_chunk_state: true,
@@ -699,6 +701,9 @@ impl AppRuntime {
         let control = context.control;
         wait_if_paused_or_canceled(control).await?;
         let src_path = Path::new(&src.display_path);
+        if let Some(expected) = context.replay_source {
+            expected.validate(src_path)?;
+        }
 
         let src_resolved = self.resolve_backend(src_path);
         let dst_resolved = self.resolve_backend(dst);

@@ -388,12 +388,8 @@ async fn webdav_transfer_native_skip_and_rename_never_replace_a_destination() {
         })
         .await
         .unwrap();
-        let item = PendingFileItem {
-            source,
-            destination_path: root.join(requested).to_string_lossy().into_owned(),
-            installed_path: None,
-            undoable: true,
-        };
+        let item =
+            PendingFileItem::new(source, root.join(requested).to_string_lossy().into_owned());
         let id = JobId(9_901_101);
         runtime
             .persist_pending_job(
@@ -481,6 +477,7 @@ async fn webdav_local_moves_fail_closed_and_copies_keep_source_on_late_conflict(
         };
         std::fs::write(&contents, b"source content").unwrap();
         let item = PendingFileItem {
+            replay_source: None,
             source: ObjectRef {
                 display_path: source.to_string_lossy().into_owned(),
                 ..runtime.object_ref_for_display_path(&source, false).unwrap()

@@ -11,6 +11,7 @@ fn sample_job() -> PersistedJob {
         description: "sample".into(),
         retained_move: false,
         tasks: vec![PersistedTask {
+            replay_source: None,
             id: TaskId(7),
             job_id: JobId(1),
             kind: TaskKind::Copy,

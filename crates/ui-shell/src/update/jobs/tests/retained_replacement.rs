@@ -5,12 +5,10 @@ use iris_core_domain::types::progress::ProgressInfo;
 use iris_core_domain::types::transfer::JobState;
 
 fn retained_item() -> PendingFileItem {
-    PendingFileItem {
-        source: local_entry("/src/retained.txt", false).object_ref,
-        destination_path: "/dst/retained.txt".to_owned(),
-        installed_path: None,
-        undoable: true,
-    }
+    PendingFileItem::new(
+        local_entry("/src/retained.txt", false).object_ref,
+        "/dst/retained.txt".to_owned(),
+    )
 }
 
 fn retained_pending(job_id: JobId, items: Vec<PendingFileItem>) -> PendingFileOperation {

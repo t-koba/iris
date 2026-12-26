@@ -334,6 +334,7 @@ impl Fixture {
 /// One directory transfer item, as the driver receives it.
 fn directory_item(source: ObjectRef, destination: &std::path::Path) -> PendingFileItem {
     PendingFileItem {
+        replay_source: None,
         source,
         destination_path: destination.to_string_lossy().into_owned(),
         installed_path: None,

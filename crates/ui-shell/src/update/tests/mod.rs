@@ -54,11 +54,11 @@ fn running_transfer(state: &mut AppState, item_count: usize, max_in_flight: usiz
     static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(8_000_000);
     let job_id = JobId(NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed));
     let items = (0..item_count)
-        .map(|index| PendingFileItem {
-            source: local_entry(&format!("/src/{index}"), false).object_ref,
-            destination_path: format!("/dst/{index}"),
-            installed_path: None,
-            undoable: true,
+        .map(|index| {
+            PendingFileItem::new(
+                local_entry(&format!("/src/{index}"), false).object_ref,
+                format!("/dst/{index}"),
+            )
         })
         .collect();
     let mut pending = PendingFileOperation::new(job_id.clone(), items, false, None, max_in_flight);
@@ -110,12 +110,10 @@ async fn start_one_item_copy(
 ) -> (JobId, Message) {
     let start = start_pending_file_operation_with_undo_action(
         state,
-        vec![PendingFileItem {
-            source: local_entry(source.to_str().unwrap(), true).object_ref,
-            destination_path: destination.to_str().unwrap().to_owned(),
-            installed_path: None,
-            undoable: true,
-        }],
+        vec![PendingFileItem::new(
+            local_entry(source.to_str().unwrap(), true).object_ref,
+            destination.to_str().unwrap().to_owned(),
+        )],
         false,
         undo_action,
     );

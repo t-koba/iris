@@ -224,12 +224,10 @@ fn retained_retry_in_session_preserves_pending_and_notifies_unavailable() {
 
     let mut state = AppState::default();
     let job_id = JobId(9_800_100);
-    let item = PendingFileItem {
-        source: local_entry("/src/retained.txt", false).object_ref,
-        destination_path: "/dst/retained.txt".to_owned(),
-        installed_path: None,
-        undoable: true,
-    };
+    let item = PendingFileItem::new(
+        local_entry("/src/retained.txt", false).object_ref,
+        "/dst/retained.txt".to_owned(),
+    );
     let mut pending = PendingFileOperation::new(
         job_id.clone(),
         vec![item],
@@ -312,12 +310,10 @@ fn restored_retained_move_needs_new_consent_before_resume_or_retry() {
     let destination = temp.path().join("destination.txt");
     std::fs::write(&source, b"retained payload").unwrap();
     let job_id = JobId(9_800_200);
-    let item = PendingFileItem {
-        source: crate::test_support::local_entry(source.to_str().unwrap(), false).object_ref,
-        destination_path: destination.to_str().unwrap().to_owned(),
-        installed_path: None,
-        undoable: true,
-    };
+    let item = PendingFileItem::new(
+        crate::test_support::local_entry(source.to_str().unwrap(), false).object_ref,
+        destination.to_str().unwrap().to_owned(),
+    );
     // Seed the earlier-session persisted job as retained.
     app_runtime()
         .persist_pending_job(
@@ -374,12 +370,10 @@ fn retained_retry_restored_busy_with_running_operation_preserves_job() {
     std::fs::write(&source, b"retained payload").unwrap();
     let job_id = JobId(9_800_300);
     let running_id = JobId(9_800_301);
-    let item = PendingFileItem {
-        source: crate::test_support::local_entry(source.to_str().unwrap(), false).object_ref,
-        destination_path: destination.to_str().unwrap().to_owned(),
-        installed_path: None,
-        undoable: true,
-    };
+    let item = PendingFileItem::new(
+        crate::test_support::local_entry(source.to_str().unwrap(), false).object_ref,
+        destination.to_str().unwrap().to_owned(),
+    );
     // Seed the earlier-session persisted job as retained.
     app_runtime()
         .persist_pending_job(
@@ -476,12 +470,10 @@ fn retained_retry_in_session_busy_while_preparing_preserves_pending() {
 
     let mut state = AppState::default();
     let job_id = JobId(9_800_400);
-    let item = PendingFileItem {
-        source: local_entry("/src/retained.txt", false).object_ref,
-        destination_path: "/dst/retained.txt".to_owned(),
-        installed_path: None,
-        undoable: true,
-    };
+    let item = PendingFileItem::new(
+        local_entry("/src/retained.txt", false).object_ref,
+        "/dst/retained.txt".to_owned(),
+    );
     let mut pending = PendingFileOperation::new(
         job_id.clone(),
         vec![item],

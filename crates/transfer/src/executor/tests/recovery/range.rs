@@ -638,6 +638,7 @@ async fn completed_range_copy_cleans_journal_and_refuses_final_path_resume() {
             description: "resumable copy".into(),
             retained_move: false,
             tasks: vec![PersistedTask {
+                replay_source: None,
                 id: TaskId(7),
                 job_id: job_id.clone(),
                 kind: TaskKind::Copy,

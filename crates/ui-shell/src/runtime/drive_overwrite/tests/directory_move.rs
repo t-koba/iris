@@ -505,6 +505,7 @@ async fn local_directory_move_to_drive_fails_closed_before_overwrite() {
                 0,
                 (
                     PendingFileItem {
+                        replay_source: None,
                         source: source_ref,
                         destination_path: virtual_root_path(&fixture.target.key.backend_id)
                             .to_string_lossy()
