@@ -260,7 +260,9 @@ impl TrashSource {
         )?);
         let name = self.path.file_name().expect("opened entry");
         let prepare = || -> io::Result<()> {
-            let mut encoded = Vec::new();
+            // Submit one complete record, even on an uncached network mount.
+            let mut encoded = Vec::with_capacity(original.as_os_str().len() + 64);
+            encoded.extend_from_slice(b"[Trash Info]\nPath=");
             for &byte in original.as_os_str().as_bytes() {
                 if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
                     encoded.push(byte);
@@ -268,13 +270,12 @@ impl TrashSource {
                     write!(encoded, "%{byte:02X}")?;
                 }
             }
-            write!(out, "[Trash Info]\nPath=")?;
-            out.write_all(&encoded)?;
             writeln!(
-                out,
+                encoded,
                 "\nDeletionDate={}",
                 chrono::Local::now().format("%Y-%m-%dT%H:%M:%S")
             )?;
+            out.write_all(&encoded)?;
             out.sync_all()?;
             // Linux NFS rejects rename flags. Only use an ordinary rename
             // into our private namespace, for a fresh 128-bit name reserved
@@ -327,11 +328,17 @@ impl TrashSource {
 
 #[cfg(target_os = "linux")]
 fn owned_dir(parent: &File, name: &str) -> io::Result<File> {
-    match fs::mkdirat(parent, name, Mode::RWXU) {
-        Ok(()) | Err(Errno::EXIST) => (),
-        Err(e) => return Err(e.into()),
-    }
-    let dir = File::from(fs::openat(parent, name, DIRECTORY, Mode::empty())?);
+    let open = || fs::openat(parent, name, DIRECTORY, Mode::empty());
+    let dir = File::from(match open() {
+        Err(Errno::NOENT) => {
+            match fs::mkdirat(parent, name, Mode::RWXU) {
+                Ok(()) | Err(Errno::EXIST) => (),
+                Err(e) => return Err(e.into()),
+            }
+            open()?
+        }
+        result => result?,
+    });
     let m = dir.metadata()?;
     if m.uid() != rustix::process::geteuid().as_raw() || m.mode() & 0o022 != 0 {
         return Err(io::Error::other("untrusted Trash directory"));
@@ -360,6 +367,15 @@ fn trash_root(path: &Path, dev: u64) -> io::Result<(File, PathBuf)> {
         .max_by_key(|p| p.components().count())
         .ok_or_else(|| io::Error::other("missing source mount"))?;
     let dir = File::from(fs::open(&top, DIRECTORY, Mode::empty())?);
+    if dir.metadata()?.dev() != dev {
+        return Err(io::Error::other("source mount changed"));
+    }
+    let relative = path.strip_prefix(&top).expect("mount prefix").to_owned();
+    Ok((volume_trash(&dir)?, relative))
+}
+
+#[cfg(target_os = "linux")]
+fn volume_trash(dir: &File) -> io::Result<File> {
     let uid = rustix::process::geteuid().as_raw();
     // A per-volume Trash can be at a publicly searchable mount root.
     // Home Trash and subdirectories created by other clients may be 0755.
@@ -370,14 +386,36 @@ fn trash_root(path: &Path, dev: u64) -> io::Result<(File, PathBuf)> {
         }
         Ok(trash)
     };
-    let relative = path.strip_prefix(&top).expect("mount prefix").to_owned();
-    if let Ok(shared) = fs::openat(&dir, ".Trash", DIRECTORY, Mode::empty()) {
+    if let Ok(shared) = fs::openat(dir, ".Trash", DIRECTORY, Mode::empty()) {
         let shared = File::from(shared);
         if shared.metadata()?.mode() & 0o1000 != 0 {
-            return Ok((private(&shared, &uid.to_string())?, relative));
+            if let Ok(user) = private(&shared, &uid.to_string()) {
+                return Ok(user);
+            }
         }
     }
-    Ok((private(&dir, &format!(".Trash-{uid}"))?, relative))
+    private(dir, &format!(".Trash-{uid}"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn volume_trash_skips_redirected_user_directories() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let top = tempfile::tempdir().unwrap();
+    let root = File::open(top.path()).unwrap();
+    let shared = top.path().join(".Trash");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let uid = rustix::process::geteuid().as_raw();
+    symlink(top.path(), shared.join(uid.to_string())).unwrap();
+    let fallback = top.path().join(format!(".Trash-{uid}"));
+    assert!(same(
+        &volume_trash(&root).unwrap().metadata().unwrap(),
+        &fallback.metadata().unwrap()
+    ));
+    std::fs::remove_dir(&fallback).unwrap();
+    symlink(top.path(), fallback).unwrap();
+    assert!(volume_trash(&root).is_err());
 }
 
 #[cfg(all(test, target_os = "linux"))]
