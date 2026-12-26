@@ -135,8 +135,16 @@ async fn transfer_admission_scopes_controls_and_preserves_pause_and_fresh_resume
     assert!(has_active_transfer(&job_id));
     runtime.resume_job(&job_id);
     assert!(!*concurrent.control().pause_receiver().borrow());
-    runtime.cancel_job(&job_id);
-    assert!(concurrent.control().cancel_token().is_cancelled());
+    runtime.pause_job(&job_id);
+    {
+        let mut checkpoint = std::pin::pin!(wait_if_paused_or_canceled(concurrent.control()));
+        assert!(iced::futures::poll!(&mut checkpoint).is_pending());
+        runtime.cancel_job(&job_id);
+        assert_eq!(
+            iced::futures::poll!(&mut checkpoint),
+            std::task::Poll::Ready(Err("transfer canceled".into()))
+        );
+    }
     runtime.pause_job(&job_id);
     runtime.fail_job(&job_id);
     runtime.complete_job(&job_id);

@@ -680,22 +680,11 @@ fn relay_transfer_error(error: BackendError, guidance: &BackendErrorGuidance) ->
 }
 
 async fn wait_if_paused_or_canceled(control: &TransferControl) -> Result<(), String> {
-    let mut pause_rx = control.pause_receiver();
-    while *pause_rx.borrow() {
-        if control.cancel_token().is_cancelled() {
-            return Err("transfer canceled".to_string());
-        }
-        pause_rx
-            .changed()
-            .await
-            .map_err(|_| "pause control channel closed".to_string())?;
-    }
-
-    if control.cancel_token().is_cancelled() {
-        return Err("transfer canceled".to_string());
-    }
-
-    Ok(())
+    // The control owns the pause sender, so only cancellation can end this wait in error.
+    control
+        .wait_until_running()
+        .await
+        .map_err(|_| "transfer canceled".to_string())
 }
 
 /// Interpret a no-follow local metadata probe: only NotFound establishes absence.

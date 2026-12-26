@@ -295,6 +295,11 @@ impl TransferControl {
         self.cancel_token.cancel();
     }
 
+    /// Checkpoint between operations. Cancellation also wakes a paused job.
+    pub async fn wait_until_running(&self) -> Result<(), BackendError> {
+        crate::chunked::wait_for_resume_or_cancel(self.pause_receiver(), self.cancel_token()).await
+    }
+
     pub fn pause_receiver(&self) -> watch::Receiver<bool> {
         self.pause_tx.subscribe()
     }
@@ -700,11 +705,7 @@ async fn execute_copy_delete_move(
         let mut copy_result = if server_side {
             let size = src_backend.stat(source).await?.size.unwrap_or(0);
             if let Some(control) = control {
-                crate::chunked::wait_for_resume_or_cancel(
-                    control.pause_receiver(),
-                    control.cancel_token(),
-                )
-                .await?;
+                control.wait_until_running().await?;
             }
             // Pinned server-side copies may return the exact committed destination
             // revision; otherwise fall back to the ordinary copy path. Await the
