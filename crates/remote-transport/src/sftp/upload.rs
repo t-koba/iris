@@ -10,6 +10,20 @@ pub enum StageUpload<'a> {
     },
 }
 
+// Each phase is a barrier. Drain both replies even on error, but don't
+// charge an extra network round trip for the verification channel.
+async fn both<T, F: Future<Output = io::Result<()>>>(
+    writer: T,
+    verifier: Option<T>,
+    request: impl Fn(T) -> F,
+) -> io::Result<()> {
+    let Some(verifier) = verifier else {
+        return request(writer).await;
+    };
+    let (write, read) = tokio::join!(request(writer), request(verifier));
+    write.and(read)
+}
+
 impl SftpClient {
     // OpenSSH runs requests on one subsystem serially: a READ behind
     // FSYNC waits for disk. Try one more subsystem per login, not per file.
@@ -97,24 +111,29 @@ impl SftpClient {
         stage.flush().await?;
         stage.sync_all().await?;
         // Both handles must see the same fresh challenge before either is trusted.
-        let mut matched = true;
-        for opened in std::iter::once(&handle).chain(&verifier) {
-            matched &= matches!(opened.read(0, challenge.len() as u32).await, Ok(data) if data == challenge);
-        }
+        let matched = both(&handle, verifier.as_ref(), |opened| async move {
+            if opened.read(0, challenge.len() as u32).await? != challenge {
+                return Err(io::Error::other("SFTP stage challenge mismatch"));
+            }
+            Ok(())
+        })
+        .await;
         // Truncate through the mount to discard cached challenge bytes.
         // We need the server to see the reset, not a durable empty file.
         stage.set_len(0).await?;
-        if !matched {
+        if matched.is_err() {
             stage.rewind().await?;
             return Ok(false);
         }
-        for opened in std::iter::once(&handle).chain(&verifier) {
+        both(&handle, verifier.as_ref(), |opened| async move {
             let session = &opened.session;
             let bound = opened.id.as_ref().ok_or(SftpError::UnexpectedPacket)?;
             if session.reply(session.raw.fstat(bound).await)?.attrs.size != Some(0) {
                 return Err(io::Error::other("SFTP stage reset not visible"));
             }
-        }
+            Ok(())
+        })
+        .await?;
 
         // Bounded parallel requests, all acknowledged before CLOSE. No retry
         // through the mount once the source has been consumed.
@@ -179,11 +198,8 @@ impl SftpClient {
                 sync.await?;
                 verify.await?;
             }
-            if let Some(verifier) = verifier {
-                verifier.finish_transfer().await?;
-            }
         }
-        handle.finish_transfer().await?;
+        both(handle, verifier, SftpHandle::finish_transfer).await?;
         Ok(true)
     }
 }
