@@ -280,6 +280,35 @@ pub fn native_file_id(object: &ObjectRef) -> Option<&StableId> {
         .map(LocalNativeFileId::id)
 }
 
+pub(super) fn selected_entry(root: &Path, source: &ObjectRef) -> Result<PathBuf, BackendError> {
+    source.ensure_operable()?;
+    // Bind the opaque native file id to the exact directory entry selected
+    // by this ref. A hardlink shares a native id with another name, but a
+    // path-key mismatch must never let the pin/delete target that other
+    // link instead. Rebuild component-wise so a forward-slash display
+    // path encodes to the same native key produced by listings.
+    let entry_path = join_validated_relative(root, std::path::Path::new(&source.display_path))
+        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+    let expected_entry_key = StableId(iris_platform_integration::staging::encode_path(&entry_path));
+    if source.key.stable_id != expected_entry_key {
+        return Err(BackendError::Unsupported {
+            operation: "local move source entry key does not match its path",
+        });
+    }
+    Ok(entry_path)
+}
+
+// A name-only reference captures identity at open. Never silently downgrade
+// a supplied context to a name-only reference.
+pub(super) fn expected_file_id(source: &ObjectRef) -> Result<Option<&StableId>, BackendError> {
+    match native_file_id(source) {
+        None if source.context.is_some() => Err(BackendError::Unsupported {
+            operation: "pin immutable move source with foreign context",
+        }),
+        id => Ok(id),
+    }
+}
+
 /// Path operations on a pinned ref must never resolve by name.
 pub fn reject_pinned_path_operation(object: &ObjectRef) -> Result<(), BackendError> {
     if local_move_pin(object).is_some() {

@@ -1052,16 +1052,18 @@ pub(crate) async fn local_list_entry(
             let size = if is_dir { None } else { Some(metadata.len()) };
             let mtime = metadata.modified().ok();
             let ctime = metadata.created().ok();
-            let stable_id = if full_path.to_str().is_none() {
-                // Even hard-linked native names with the same display label stay distinct.
-                StableId(iris_platform_integration::staging::encode_path(&full_path))
+            // Key by name like L0, including hard links. A regular file's
+            // native identity is a separate precondition for Move.
+            let stable_id = StableId(iris_platform_integration::staging::encode_path(&full_path));
+            let context = if !is_symlink && metadata.is_file() {
+                get_stable_id_from_metadata(&full_path, &metadata)
+                    .ok()
+                    .map(iris_backends::localfs::move_pin::native_file_context)
             } else {
-                get_stable_id_from_metadata(&full_path, &metadata).unwrap_or_else(|_| {
-                    StableId(iris_platform_integration::staging::encode_path(&full_path))
-                })
+                None
             };
             let object_ref = ObjectRef {
-                context: None,
+                context,
                 local_path_is_lossy: full_path.to_str().is_none(),
                 key: ObjectKey {
                     backend_id: backend_id.clone(),

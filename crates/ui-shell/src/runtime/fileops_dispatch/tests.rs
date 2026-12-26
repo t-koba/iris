@@ -523,3 +523,29 @@ mod delete_folder_trash_contract {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn verified_move_refuses_a_replaced_recursive_result() {
+    use iris_backends::localfs::verified_move::VerifiedMove;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("selected");
+    fs::write(&path, b"original").unwrap();
+    let runtime = app_runtime();
+    let entry = local_list_entry(
+        path.clone(),
+        "selected".into(),
+        &runtime.backend_id_for_path(&path),
+        &runtime.stable_id_for_path(temp.path()),
+    )
+    .await;
+    let resolved = runtime.resolve_backend(&path);
+    let selected = runtime
+        .source_object_ref(&entry.object_ref, &resolved)
+        .unwrap();
+    let open = || VerifiedMove::open(&resolved.root_path, &selected, Default::default());
+    open().unwrap();
+    fs::rename(&path, temp.path().join("other")).unwrap();
+    fs::write(&path, b"replaced").unwrap();
+    assert!(open().is_err());
+}

@@ -259,10 +259,13 @@ fn pending_object_ref(path: &Path) -> ObjectRef {
         local_path_is_lossy: path.to_str().is_none(),
         key: iris_core_domain::types::object::ObjectKey {
             backend_id: app_runtime().backend_id_for_path(path),
-            stable_id: iris_core_domain::types::object::StableId(format!(
-                "pending:{}",
-                path.to_string_lossy()
-            )),
+            stable_id: iris_core_domain::types::object::StableId(
+                if app_runtime().is_virtual_display_path(&path.to_string_lossy()) {
+                    format!("pending:{}", path.to_string_lossy())
+                } else {
+                    iris_platform_integration::staging::encode_path(path)
+                },
+            ),
         },
         parent_stable_id: None,
         display_path: path.to_string_lossy().to_string(),

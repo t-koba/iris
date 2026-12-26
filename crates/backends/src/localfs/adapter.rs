@@ -11,8 +11,8 @@ use crate::common::rename_no_replace;
 use crate::common::{open_file_for_read, write_range_to_file, write_stream_to_open_file};
 use crate::localfs::capabilities::localfs_capabilities;
 use crate::localfs::move_pin::{
-    self, local_move_pin, native_file_id, pinned_context, reject_pinned_path_operation,
-    require_move_source_pin, LocalMoveSourcePin,
+    self, local_move_pin, pinned_context, reject_pinned_path_operation, require_move_source_pin,
+    LocalMoveSourcePin,
 };
 use crate::localfs::stable_id::get_stable_id;
 use async_trait::async_trait;

@@ -1,8 +1,9 @@
 //! Linux cross-filesystem regular-file move. Never trust a mapping's size and
 //! time match as authorization to remove a source. Keep both inodes open.
+use super::move_pin::{expected_file_id, selected_entry};
 use super::stable_id::get_stable_id_from_metadata;
 use super::staged_write::WriteDestination;
-use iris_core_domain::types::object::StableId;
+use iris_core_domain::types::object::{ObjectRef, StableId};
 use iris_core_domain::types::read_handle::ReadHandle;
 use iris_platform_integration::trash::TrashSource;
 use std::fs::Metadata;
@@ -28,8 +29,17 @@ fn check_cancel(cancel: &CancellationToken) -> io::Result<()> {
 }
 
 impl VerifiedMove {
-    pub fn open(path: &Path, cancel: CancellationToken) -> io::Result<Self> {
-        let source = TrashSource::open(path)?;
+    pub fn open(root: &Path, selected: &ObjectRef, cancel: CancellationToken) -> io::Result<Self> {
+        let path = selected_entry(root, selected).map_err(io::Error::other)?;
+        let expected = expected_file_id(selected).map_err(io::Error::other)?;
+        let source = TrashSource::open(&path)?;
+        if let Some(expected) = expected {
+            let actual =
+                get_stable_id_from_metadata(&path, source.metadata()).map_err(io::Error::other)?;
+            if &actual != expected {
+                return Err(io::Error::other("selected move source was replaced"));
+            }
+        }
         if !source.metadata().is_file() {
             return Err(io::Error::other("move requires a regular file"));
         }

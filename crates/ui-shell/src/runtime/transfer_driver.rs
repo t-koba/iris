@@ -816,11 +816,13 @@ impl AppRuntime {
         let verification = if verified_move {
             use iris_backends::localfs::verified_move::VerifiedMove;
             let cancel = control.cancel_token();
-            let path = src_path.to_owned();
-            let guard = tokio::task::spawn_blocking(move || VerifiedMove::open(&path, cancel))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
+            let root = src_resolved.root_path.clone();
+            let selected = src_ref.clone();
+            let guard =
+                tokio::task::spawn_blocking(move || VerifiedMove::open(&root, &selected, cancel))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
             if let Some(expected) = context.replay_source {
                 if !matches!(crate::undo::InstallReceipt::from_metadata(src_path,guard.metadata()),
                     Some(crate::undo::InstallReceipt::Local {source,..}) if &source == expected)
