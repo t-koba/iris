@@ -17,7 +17,7 @@ pub(in crate::sftp) enum Request {
     Lstat(String),
     ReadDir,
     Read(u64, u32),
-    Close(String),
+    Close(HandleId),
 }
 
 const SPARSE_PAGE: usize = 20;
@@ -26,12 +26,18 @@ const OFFLINE_PAGE: usize = 40;
 const OFFLINE_DIR_PAGE: usize = 41;
 const BADMSG_PAGE: usize = 42;
 
+fn opaque(id: usize) -> HandleId {
+    let mut bytes = vec![0xff];
+    bytes.extend(id.to_be_bytes());
+    bytes.into()
+}
+
 struct ReadServer {
     requests: mpsc::UnboundedSender<Request>,
     pause: Option<Request>,
     resume: Arc<Notify>,
-    handles: HashMap<String, Option<usize>>,
-    opened: HashMap<String, FileAttributes>,
+    handles: HashMap<HandleId, Option<usize>>,
+    opened: HashMap<HandleId, FileAttributes>,
     next_handle: usize,
 }
 
@@ -47,7 +53,7 @@ impl ReadServer {
 
     fn allocate(&mut self, id: u32, page: Option<usize>) -> Handle {
         self.next_handle += 1;
-        let handle = format!("opaque-{}", self.next_handle);
+        let handle = opaque(self.next_handle);
         self.handles.insert(handle.clone(), page);
         Handle { id, handle }
     }
@@ -185,7 +191,7 @@ impl russh_sftp::server::Handler for ReadServer {
         Ok(self.allocate(id, Some(page?)))
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: HandleId) -> Result<Name, Self::Error> {
         self.record(Request::ReadDir).await;
         let page = self.handles.get_mut(&handle).unwrap().as_mut().unwrap();
         let names: &[&str] = match *page {
@@ -267,7 +273,7 @@ impl russh_sftp::server::Handler for ReadServer {
         Ok(reply)
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+    async fn fstat(&mut self, id: u32, handle: HandleId) -> Result<Attrs, Self::Error> {
         Ok(Attrs {
             id,
             attrs: self.opened[&handle].clone(),
@@ -277,7 +283,7 @@ impl russh_sftp::server::Handler for ReadServer {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: HandleId,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
@@ -295,7 +301,7 @@ impl russh_sftp::server::Handler for ReadServer {
         })
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, handle: HandleId) -> Result<Status, Self::Error> {
         self.opened.remove(&handle);
         let page = self
             .handles
@@ -323,7 +329,7 @@ impl Wire {
     }
 
     pub(in crate::sftp) async fn closed(&mut self, id: usize) {
-        assert_eq!(self.next().await, Request::Close(format!("opaque-{id}")));
+        assert_eq!(self.next().await, Request::Close(opaque(id)));
     }
 }
 

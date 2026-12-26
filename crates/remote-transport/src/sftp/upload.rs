@@ -25,7 +25,7 @@ impl SftpClient {
             return Ok(false);
         };
         let handle = Arc::new(handle);
-        let id = handle.id.as_deref().ok_or(SftpError::UnexpectedPacket)?;
+        let id = handle.id.as_ref().ok_or(SftpError::UnexpectedPacket)?;
         let raw = &self.0.raw;
         if !matches!(raw.fstat(id).await, Ok(reply) if reply.attrs.file_type().is_file() && reply.attrs.size == Some(0))
         {
@@ -48,20 +48,18 @@ impl SftpClient {
 
         // Bounded parallel requests, all acknowledged before CLOSE. No retry
         // through the mount once the source has been consumed.
-        let mut writes = tokio::task::JoinSet::new();
+        let mut writes = stream::FuturesUnordered::new();
+        let mut data = vec![0; length.min(connection::SSH_MAX_PACKET_BYTES as u64) as usize];
         let mut reader = reader;
         for offset in (0..length).step_by(connection::SSH_MAX_PACKET_BYTES) {
             if writes.len() == TRANSFER_WINDOW {
-                writes.join_next().await.expect("full write window")??;
+                writes.next().await.expect("full write window")?;
             }
             let count = (length - offset).min(connection::SSH_MAX_PACKET_BYTES as u64) as usize;
-            let mut data = vec![0; count];
-            reader.read_exact(&mut data).await?;
-            let handle = Arc::clone(&handle);
-            writes.spawn(async move {
-                let id = handle.id.as_deref().ok_or(SftpError::UnexpectedPacket)?;
-                handle.session.raw.write(id, offset, data).await.map(|_| ())
-            });
+            reader.read_exact(&mut data[..count]).await?;
+            // The session frames the borrowed bytes immediately. Only the
+            // acknowledgements remain in flight, not a task per packet.
+            writes.push(raw.write_nowait(id, offset, &data[..count])?);
         }
         if reader.read(&mut [0]).await? != 0 {
             return Err(io::Error::new(
@@ -69,8 +67,8 @@ impl SftpClient {
                 "upload source grew",
             ));
         }
-        while let Some(result) = writes.join_next().await {
-            result??;
+        while let Some(result) = writes.next().await {
+            result?;
         }
         if raw.fstat(id).await?.attrs.size != Some(length) {
             return Err(io::Error::other("SFTP stage length changed"));

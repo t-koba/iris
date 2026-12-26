@@ -9,6 +9,7 @@ use futures_util::{stream, StreamExt};
 use tokio_util::io::StreamReader;
 
 use russh_sftp::client::RawSftpSession;
+use russh_sftp::protocol::SftpHandle as HandleId;
 use russh_sftp::protocol::{FileAttributes, Name, OpenFlags, StatusCode, VERSION};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::Handle as RuntimeHandle;
@@ -147,7 +148,7 @@ impl SftpClient {
         }
         let handle = Arc::new(self.open_handle(path, Some(OpenFlags::READ)).await.ok()?);
         // LSTAT rejects links, but the path may have changed before OPEN.
-        let opened = self.0.raw.fstat(handle.id.as_deref()?).await.ok()?;
+        let opened = self.0.raw.fstat(handle.id.as_ref()?).await.ok()?;
         if !matches_mount(&opened.attrs) {
             return None;
         }
@@ -239,7 +240,7 @@ impl SftpClient {
 }
 
 struct SftpHandle {
-    id: Option<String>,
+    id: Option<HandleId>,
     session: Arc<SftpSession>,
 }
 
@@ -343,7 +344,7 @@ impl SftpDirCursor {
 impl SftpHandle {
     async fn read(&self, offset: u64, length: u32) -> Result<Vec<u8>, SftpError> {
         let id = self.id.as_ref().ok_or(SftpError::UnexpectedPacket)?;
-        match self.session.raw.read(id.clone(), offset, length).await {
+        match self.session.raw.read(id, offset, length).await {
             Ok(data) if !data.data.is_empty() && data.data.len() <= length as usize => {
                 Ok(data.data)
             }

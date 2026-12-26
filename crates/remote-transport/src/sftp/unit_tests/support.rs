@@ -38,14 +38,21 @@ impl russh_sftp::server::Handler for MemorySftpServer {
     }
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         self.listed = false;
-        Ok(Handle { id, handle: path })
+        Ok(Handle {
+            id,
+            handle: path.into(),
+        })
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    async fn readdir(
+        &mut self,
+        id: u32,
+        handle: russh_sftp::protocol::SftpHandle,
+    ) -> Result<Name, Self::Error> {
         if std::mem::replace(&mut self.listed, true) {
             return Err(StatusCode::Eof.into());
         }
-        let prefix = format!("{handle}/");
+        let prefix = format!("{}/", std::str::from_utf8(handle.as_bytes()).unwrap());
         let mut children = BTreeMap::new();
         for (path, data) in self.files.lock().await.iter() {
             if let Some(relative) = path.strip_prefix(&prefix) {
@@ -86,21 +93,27 @@ impl russh_sftp::server::Handler for MemorySftpServer {
     ) -> Result<Handle, Self::Error> {
         Ok(Handle {
             id,
-            handle: filename,
+            handle: filename.into(),
         })
     }
-    async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+    async fn close(
+        &mut self,
+        id: u32,
+        _handle: russh_sftp::protocol::SftpHandle,
+    ) -> Result<Status, Self::Error> {
         Ok(memory_ok(id))
     }
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: russh_sftp::protocol::SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
         let files = self.files.lock().await;
-        let file = files.get(&handle).ok_or(StatusCode::NoSuchFile)?;
+        let file = files
+            .get(std::str::from_utf8(handle.as_bytes()).unwrap())
+            .ok_or(StatusCode::NoSuchFile)?;
         let start = offset as usize;
         if start >= file.len() {
             return Err(StatusCode::Eof.into());
