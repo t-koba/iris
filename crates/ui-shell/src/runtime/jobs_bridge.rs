@@ -2,6 +2,11 @@ use super::*;
 use iris_jobstore::repository::PersistedMultipartUpload;
 use std::collections::BTreeSet;
 
+pub(super) enum ItemProgress {
+    Transferring(u64),
+    Finished { committed: u64 },
+}
+
 pub(super) async fn abort_upload(
     store: &JobStore,
     adapter: &dyn BackendAdapter,
@@ -494,39 +499,35 @@ impl AppRuntime {
         &self,
         job_id: &JobId,
         task_id: &TaskId,
+        cancel: &CancellationToken,
         base_bytes_completed: u64,
-        task_bytes_completed: u64,
-    ) -> u64 {
+        progress: ItemProgress,
+    ) {
         let mut guard = self
             .transfer_jobs
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let tracker = guard.entry(job_id.0).or_default();
-        tracker.committed_bytes = tracker.committed_bytes.max(base_bytes_completed);
-        tracker
-            .task_bytes
-            .insert(task_id.clone(), task_bytes_completed);
-        tracker.committed_bytes + tracker.task_bytes.values().copied().sum::<u64>()
-    }
-
-    pub(super) fn finalize_active_job_progress(
-        &self,
-        job_id: &JobId,
-        task_id: &TaskId,
-        base_bytes_completed: u64,
-        committed_delta: Option<u64>,
-    ) -> u64 {
-        let mut guard = self
-            .transfer_jobs
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let tracker = guard.entry(job_id.0).or_default();
-        tracker.committed_bytes = tracker.committed_bytes.max(base_bytes_completed);
-        tracker.task_bytes.remove(task_id);
-        if let Some(delta) = committed_delta {
-            tracker.committed_bytes = tracker.committed_bytes.saturating_add(delta);
+        // Cancel signals the old control before clearing this map. A buffered
+        // update or finalizer must not recreate the tracker or touch a retry.
+        if cancel.is_cancelled() {
+            return;
         }
-        tracker.committed_bytes + tracker.task_bytes.values().copied().sum::<u64>()
+        let tracker = guard.entry(job_id.0).or_default();
+        tracker.committed_bytes = tracker.committed_bytes.max(base_bytes_completed);
+        match progress {
+            ItemProgress::Transferring(bytes) => {
+                tracker.task_bytes.insert(task_id.clone(), bytes);
+                let _ = self.job_store.update_task_progress(task_id, bytes);
+            }
+            ItemProgress::Finished { committed } => {
+                tracker.task_bytes.remove(task_id);
+                tracker.committed_bytes = tracker.committed_bytes.saturating_add(committed);
+            }
+        }
+        self.job_manager.update_progress(
+            job_id,
+            tracker.committed_bytes + tracker.task_bytes.values().sum::<u64>(),
+        );
     }
 
     pub(super) fn clear_transfer_job(&self, job_id: &JobId) {
@@ -539,17 +540,6 @@ impl AppRuntime {
     pub(super) fn persist_job_state(&self, job_id: &JobId, state: JobState) {
         let updated_at = chrono::Utc::now().to_rfc3339();
         let _ = self.job_store.update_job_state(job_id, &state, &updated_at);
-    }
-
-    pub(super) fn update_task_progress(
-        &self,
-        _job_id: &JobId,
-        task_id: &TaskId,
-        bytes_completed: u64,
-    ) {
-        let _ = self
-            .job_store
-            .update_task_progress(task_id, bytes_completed);
     }
 
     pub(super) fn update_task_state(

@@ -1,5 +1,6 @@
 use super::drive_transfer_move::{drive_adapter, DriveTransferMove};
 use super::fileops_dispatch::drive_directory_transfer_error;
+use super::jobs_bridge::ItemProgress;
 use super::transfer_verify::{require_exact_drive_creation, verify_object_copy};
 use super::*;
 use iris_backends::google_drive::GoogleDriveAdapter;
@@ -554,22 +555,16 @@ impl AppRuntime {
         let progress_runtime = Arc::clone(&self);
         let progress_job_id = job_id.clone();
         let progress_task_id = task_id.clone();
+        let cancel = control.cancel_token();
         let progress_forwarder = tokio::spawn(async move {
             while progress_rx.changed().await.is_ok() {
-                let progress = progress_rx.borrow().clone();
-                let aggregate_bytes = progress_runtime.update_active_job_progress(
+                let bytes = progress_rx.borrow_and_update().bytes_completed;
+                progress_runtime.update_active_job_progress(
                     &progress_job_id,
                     &progress_task_id,
+                    &cancel,
                     base_bytes_completed,
-                    progress.bytes_completed,
-                );
-                progress_runtime
-                    .job_manager
-                    .update_progress(&progress_job_id, aggregate_bytes);
-                progress_runtime.update_task_progress(
-                    &progress_job_id,
-                    &progress_task_id,
-                    progress.bytes_completed,
+                    ItemProgress::Transferring(bytes),
                 );
             }
         });
@@ -608,18 +603,17 @@ impl AppRuntime {
         drop(progress_tx);
         let _ = progress_forwarder.await;
 
-        let aggregate_bytes = match &transfer_result {
-            Ok(outcome) => self.finalize_active_job_progress(
-                &job_id,
-                &task_id,
-                base_bytes_completed,
-                Some(outcome.bytes_completed),
-            ),
-            Err(_) => {
-                self.finalize_active_job_progress(&job_id, &task_id, base_bytes_completed, None)
-            }
-        };
-        self.job_manager.update_progress(&job_id, aggregate_bytes);
+        self.update_active_job_progress(
+            &job_id,
+            &task_id,
+            &control.cancel_token(),
+            base_bytes_completed,
+            ItemProgress::Finished {
+                committed: transfer_result
+                    .as_ref()
+                    .map_or(0, |outcome| outcome.bytes_completed),
+            },
+        );
 
         match transfer_result {
             Ok(outcome) => {
