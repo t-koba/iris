@@ -472,6 +472,10 @@ pub enum Message {
     PreviewLoaded(u64, ObjectKey, Option<PreviewData>),
     /// A ready image for the same request, before Properties metadata arrives.
     PreviewImageLoaded(u64, ObjectKey, Option<iced_image::Handle>),
+    /// A ready video thumbnail for the same request, before its duration probe.
+    PreviewVideoLoaded(u64, ObjectKey, Option<iced_image::Handle>),
+    /// A ready PDF first page for the same request, before its page-count probe.
+    PreviewPdfLoaded(u64, ObjectKey, Option<iced_image::Handle>),
     SetPreviewPosition(PreviewPosition),
     SetPropertiesPosition(crate::state::PropertiesPosition),
     ConfigFileChanged,

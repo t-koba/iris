@@ -345,6 +345,8 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         | Message::PreviewDebounced(..)
         | Message::PreviewLoaded(..)
         | Message::PreviewImageLoaded(..)
+        | Message::PreviewVideoLoaded(..)
+        | Message::PreviewPdfLoaded(..)
         | Message::DismissNotification(..)
         | Message::PruneExpiredNotifications
         | Message::NotificationChoice(..)

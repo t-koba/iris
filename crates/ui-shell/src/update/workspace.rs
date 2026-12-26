@@ -322,6 +322,42 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 }
             }
         }
+        Message::PreviewVideoLoaded(version, key, thumbnail) => {
+            if state.preview_request_version == version
+                && state.preview_target_key.as_ref() == Some(&key)
+                && state.preview_loading
+            {
+                match &mut state.preview_data {
+                    Some(crate::state::PreviewData::Video {
+                        thumbnail: current, ..
+                    }) => *current = thumbnail,
+                    _ => {
+                        state.preview_data = Some(crate::state::PreviewData::Video {
+                            thumbnail,
+                            duration_secs: None,
+                        });
+                    }
+                }
+            }
+        }
+        Message::PreviewPdfLoaded(version, key, thumbnail) => {
+            if state.preview_request_version == version
+                && state.preview_target_key.as_ref() == Some(&key)
+                && state.preview_loading
+            {
+                match &mut state.preview_data {
+                    Some(crate::state::PreviewData::Pdf {
+                        thumbnail: current, ..
+                    }) => *current = thumbnail,
+                    _ => {
+                        state.preview_data = Some(crate::state::PreviewData::Pdf {
+                            thumbnail,
+                            page_count: None,
+                        });
+                    }
+                }
+            }
+        }
         Message::DismissNotification(id) => {
             state.remove_notification(id);
         }

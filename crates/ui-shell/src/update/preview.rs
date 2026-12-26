@@ -224,6 +224,7 @@ async fn load_video_preview(
     object: &ObjectRef,
     mode: PreviewLoadMode,
     cached_thumbnail: Option<iced_image::Handle>,
+    progress: Option<(u64, ObjectKey, mpsc::Sender<Message>)>,
 ) -> Option<PreviewData> {
     let (thumbnail, mut duration_secs, can_probe_duration) =
         match (mode.wants_visual, cached_thumbnail) {
@@ -242,6 +243,17 @@ async fn load_video_preview(
                 None => (None, None, true),
             },
         };
+    if mode.wants_visual && mode.wants_metadata && can_probe_duration && duration_secs.is_none() {
+        if let Some((progress_version, progress_key, mut progress)) = progress.clone() {
+            let _ = progress
+                .send(Message::PreviewVideoLoaded(
+                    progress_version,
+                    progress_key,
+                    thumbnail.clone(),
+                ))
+                .await;
+        }
+    }
     // A newly decoded video has already been probed, even if its duration is unknown.
     if mode.wants_metadata && can_probe_duration && duration_secs.is_none() {
         let token = CancellationToken::new();
@@ -262,6 +274,7 @@ async fn load_pdf_preview(
     object: &ObjectRef,
     mode: PreviewLoadMode,
     cached_thumbnail: Option<iced_image::Handle>,
+    progress: Option<(u64, ObjectKey, mpsc::Sender<Message>)>,
 ) -> Option<PreviewData> {
     let (thumbnail, mut page_count, probe_count) = match (mode.wants_visual, cached_thumbnail) {
         (false, _) => (None, None, mode.wants_metadata),
@@ -278,6 +291,17 @@ async fn load_pdf_preview(
             None => (None, None, mode.wants_metadata),
         },
     };
+    if mode.wants_visual && probe_count && page_count.is_none() {
+        if let Some((progress_version, progress_key, mut progress)) = progress.clone() {
+            let _ = progress
+                .send(Message::PreviewPdfLoaded(
+                    progress_version,
+                    progress_key,
+                    thumbnail.clone(),
+                ))
+                .await;
+        }
+    }
     if probe_count && page_count.is_none() {
         let token = CancellationToken::new();
         let _cancel_on_drop = token.clone().drop_guard();
@@ -298,7 +322,7 @@ async fn load_preview_data(
     cached_thumbnail: Option<iced_image::Handle>,
     unknown_file_type: String,
     size: Option<u64>,
-    image_progress: Option<(u64, ObjectKey, mpsc::Sender<Message>)>,
+    progress: Option<(u64, ObjectKey, mpsc::Sender<Message>)>,
 ) -> Option<PreviewData> {
     object_ref.ensure_operable().ok()?;
     let path = object_ref.display_path.clone();
@@ -317,7 +341,7 @@ async fn load_preview_data(
             None
         };
         if mode.wants_visual && mode.wants_metadata {
-            if let Some((progress_version, progress_key, mut progress)) = image_progress {
+            if let Some((progress_version, progress_key, mut progress)) = progress {
                 let _ = progress
                     .send(Message::PreviewImageLoaded(
                         progress_version,
@@ -358,11 +382,25 @@ async fn load_preview_data(
     }
 
     if format == Some(MediaFormat::Pdf) {
-        return load_pdf_preview(app_runtime(), &object_ref, mode, cached_thumbnail).await;
+        return load_pdf_preview(
+            app_runtime(),
+            &object_ref,
+            mode,
+            cached_thumbnail,
+            progress.clone(),
+        )
+        .await;
     }
 
     if format == Some(MediaFormat::Video) {
-        return load_video_preview(app_runtime(), &object_ref, mode, cached_thumbnail).await;
+        return load_video_preview(
+            app_runtime(),
+            &object_ref,
+            mode,
+            cached_thumbnail,
+            progress.clone(),
+        )
+        .await;
     }
 
     if is_text_extension(&ext) {
@@ -504,6 +542,7 @@ mod tests {
                 wants_metadata: false,
             },
             None,
+            None,
         )
         .await;
         assert!(matches!(
@@ -520,7 +559,8 @@ mod tests {
                 wants_visual: true,
                 wants_metadata,
             };
-            let preview = load_video_preview(runtime, &object, mode, Some(cached.clone())).await;
+            let preview =
+                load_video_preview(runtime, &object, mode, Some(cached.clone()), None).await;
             assert!(matches!(
                 preview,
                 Some(PreviewData::Video { thumbnail: Some(handle), duration_secs })
@@ -535,6 +575,7 @@ mod tests {
                 wants_visual: false,
                 wants_metadata: true,
             },
+            None,
             None,
         )
         .await;
@@ -574,6 +615,7 @@ mod tests {
                 wants_visual: true,
                 wants_metadata: true,
             },
+            None,
             None,
         )
         .await;
@@ -629,6 +671,7 @@ mod tests {
                 wants_metadata: true,
             },
             Some(cached.clone()),
+            None,
         )
         .await;
         assert!(matches!(

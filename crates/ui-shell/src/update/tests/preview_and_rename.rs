@@ -237,6 +237,22 @@ async fn preview_loads_exact_same_name_object_and_ignores_stale_results() {
         Some(crate::state::PreviewData::Image { handle: Some(ref handle), .. }) if handle == &second_thumb
     ));
 
+    let _ = update(
+        &mut state,
+        Message::PreviewVideoLoaded(version, second_key.clone(), Some(second_thumb.clone())),
+    );
+    assert!(state.preview_loading);
+    assert!(matches!(state.preview_data,
+        Some(crate::state::PreviewData::Video { thumbnail: Some(ref handle), duration_secs: None }) if handle == &second_thumb
+    ));
+    let _ = update(
+        &mut state,
+        Message::PreviewPdfLoaded(version, second_key.clone(), Some(second_thumb.clone())),
+    );
+    assert!(matches!(state.preview_data,
+        Some(crate::state::PreviewData::Pdf { thumbnail: Some(ref handle), page_count: None }) if handle == &second_thumb
+    ));
+
     // The real load uses the cache for video, so no backend or IO is needed.
     let load = update(&mut state, Message::PreviewDebounced(version));
     let mut messages = collect_task_messages(load).await;
