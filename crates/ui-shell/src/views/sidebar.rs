@@ -616,16 +616,19 @@ fn job_activity(job: &JobDisplayInfo) -> Option<String> {
         return None;
     }
     let bytes = format_size(p.bytes_completed);
+    // The relay counts source bytes, not installation or Move verification.
+    if job.state == JobState::Running
+        && p.bytes_total == Some(p.bytes_completed)
+        && p.bytes_completed > 0
+    {
+        return Some(format!("{bytes} · {}", tr("sidebar-job-finishing")));
+    }
     let mut info = match (p.bytes_total, p.files_total) {
         (Some(total), _) if total > 0 => format!("{bytes} / {}", format_size(total)),
         (_, Some(count)) if count > 1 => format!("{}/{} · {bytes}", p.files_completed, count),
         _ => bytes,
     };
     if job.state == JobState::Running {
-        // The relay counts source bytes, not installation or Move verification.
-        if p.bytes_total == Some(p.bytes_completed) && p.bytes_completed > 0 {
-            return Some(format!("{bytes} · {}", tr("sidebar-job-finishing")));
-        }
         if let Some(speed) = job.speed_bps().filter(|speed| *speed > 0) {
             info.push_str(&format!(" · {}/s", format_size(speed)));
         }
