@@ -40,6 +40,7 @@ fn preview_load_mode(state: &AppState) -> Option<PreviewLoadMode> {
 }
 
 pub fn clear_preview_state(state: &mut AppState) {
+    state.preview_task = None;
     state.preview_data = None;
     state.preview_target_key = None;
     state.preview_target_stamp = None;
@@ -101,22 +102,32 @@ pub fn refresh_preview_for_selection(state: &mut AppState) -> Task<Message> {
     state.preview_data = None;
     state.preview_failed = false;
 
-    Task::perform(
+    let timer = Task::perform(
         async move {
             tokio::time::sleep(std::time::Duration::from_millis(PREVIEW_DEBOUNCE_MS)).await;
             version
         },
         Message::PreviewDebounced,
-    )
+    );
+    replace_preview_task(state, timer)
+}
+
+// Aborting drops the previous future and signals its media cancellation
+// guards. Version and key checks still reject results already in the UI queue.
+fn replace_preview_task(state: &mut AppState, task: Task<Message>) -> Task<Message> {
+    let (task, handle) = task.abortable();
+    state.preview_task = Some(handle.abort_on_drop());
+    task
 }
 
 /// Starts the load after the debounce if the version still matches.
 pub fn start_preview_load(state: &mut AppState, version: u64) -> Task<Message> {
-    if state.preview_request_version != version {
+    if state.preview_request_version != version || !state.preview_loading {
         return Task::none();
     }
 
     let Some(mode) = preview_load_mode(state) else {
+        clear_preview_state(state);
         return Task::none();
     };
 
@@ -129,6 +140,7 @@ pub fn start_preview_load(state: &mut AppState, version: u64) -> Task<Message> {
         state.pane(other).entry_by_object_key(&key)
     });
     let Some(preview_entry) = preview_entry else {
+        clear_preview_state(state);
         return Task::none();
     };
 
@@ -138,7 +150,7 @@ pub fn start_preview_load(state: &mut AppState, version: u64) -> Task<Message> {
         .map(|thumbnail| thumbnail.handle.clone());
 
     let guidance = app_runtime().backend_error_guidance();
-    Task::perform(
+    let load = Task::perform(
         preview_load_future(
             preview_entry.object_ref.clone(),
             mode,
@@ -146,7 +158,8 @@ pub fn start_preview_load(state: &mut AppState, version: u64) -> Task<Message> {
             move |object_ref| async move { app_runtime().stat_object(&object_ref, &guidance).await },
         ),
         move |data| Message::PreviewLoaded(version, key, data),
-    )
+    );
+    replace_preview_task(state, load)
 }
 
 fn preview_load_future<F>(

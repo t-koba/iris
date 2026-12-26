@@ -292,6 +292,7 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             if state.preview_request_version == version
                 && state.preview_target_key.as_ref() == Some(&key)
             {
+                state.preview_task = None;
                 state.preview_loading = false;
                 state.preview_failed = data.is_none();
                 state.preview_data = data;

@@ -195,9 +195,14 @@ async fn preview_loads_exact_same_name_object_and_ignores_stale_results() {
     state.pane_mut(0).replace_entries(vec![first, second]);
     let _ = update(&mut state, Message::Pane(0, PaneMessage::SelectItem(0)));
     let old_version = state.preview_request_version;
+    let old_load = update(&mut state, Message::PreviewDebounced(old_version));
     let _ = update(&mut state, Message::Pane(0, PaneMessage::SelectItem(1)));
     let version = state.preview_request_version;
     assert_ne!(version, old_version);
+    assert!(
+        collect_task_messages(old_load).await.is_empty(),
+        "obsolete load still produced a result"
+    );
     assert_eq!(state.preview_target_key.as_ref(), Some(&second_key));
 
     // The version and full key independently guard completion.
