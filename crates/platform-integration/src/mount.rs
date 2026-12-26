@@ -36,7 +36,6 @@ pub enum VolumeKind {
     Smb,
     Nfs,
     OtherNetwork,
-    Other,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,11 +118,19 @@ pub fn is_local_filesystem(path: &Path) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        let Ok(output) = command_output(&mut Command::new("mount"), "mount", LOCAL_COMMAND_TIMEOUT)
-        else {
+        let Ok(table) = macos_mount_table() else {
             return false;
         };
-        is_local_macos_mount(path, &String::from_utf8_lossy(&output.stdout))
+        let mut candidates = Vec::new();
+        for entry in &table {
+            let Some(root) = macos_mount_path(entry) else {
+                return false;
+            };
+            if path.starts_with(root) {
+                candidates.push((root.to_owned(), entry.f_flags & libc::MNT_LOCAL as u32 != 0));
+            }
+        }
+        is_longest_mount_allowed(candidates)
     }
     #[cfg(target_os = "windows")]
     {
@@ -142,20 +149,6 @@ pub fn is_local_filesystem(path: &Path) -> bool {
         let _ = path;
         false
     }
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn is_local_macos_mount(path: &Path, table: &str) -> bool {
-    let candidates = table
-        .lines()
-        .filter_map(|line| {
-            let (mount, opts) = macos_mount_fields(line)?;
-            let mount = PathBuf::from(mount);
-            let local = opts.split([',', ')']).any(|flag| flag.trim() == "local");
-            path.starts_with(&mount).then_some((mount, local))
-        })
-        .collect();
-    is_longest_mount_allowed(candidates)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -655,69 +648,92 @@ fn read_pipe_in_background(pipe: Option<impl Read + Send + 'static>) -> mpsc::Re
 
 #[cfg(target_os = "macos")]
 fn list_mounted_volumes_macos() -> Result<Vec<MountedVolume>, PlatformError> {
-    let boot_volume_path = std::fs::canonicalize("/").unwrap_or_else(|_| PathBuf::from("/"));
-    let mount_table = macos_mount_table();
     let mut volumes = Vec::new();
-
-    let entries = std::fs::read_dir("/Volumes").map_err(|error| PlatformError::Mount {
-        message: format!("failed to read /Volumes: {}", error),
-    })?;
-
-    for entry in entries.flatten() {
-        let mount_path = entry.path();
-        if !mount_path.is_dir() {
+    let directory = Path::new("/Volumes");
+    for entry in &macos_mount_table()? {
+        let Some(root) = macos_mount_path(entry).filter(|path| path.parent() == Some(directory))
+        else {
             continue;
-        }
-
-        let resolved = std::fs::canonicalize(&mount_path).unwrap_or_else(|_| mount_path.clone());
-        let kind = mount_table
-            .iter()
-            .find(|(path, _)| *path == mount_path)
-            .map(|(_, kind)| *kind)
-            .unwrap_or(VolumeKind::Other);
+        };
         volumes.push(MountedVolume {
-            name: entry.file_name().to_string_lossy().to_string(),
-            ejectable: resolved != boot_volume_path,
-            mount_path,
-            kind,
+            name: root.file_name().unwrap().to_string_lossy().into_owned(),
+            mount_path: root.to_owned(),
+            ejectable: true,
+            kind: macos_volume_kind(entry),
         });
     }
-
+    // The startup disk appears here as a symlink to /, not a separate mount.
+    // Inspect only the link itself; never follow entries into offline shares.
+    let entries = std::fs::read_dir(directory).map_err(|error| PlatformError::Mount {
+        message: format!("failed to read /Volumes: {error}"),
+    })?;
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_symlink())
+            && std::fs::read_link(entry.path()).is_ok_and(|target| target == Path::new("/"))
+        {
+            volumes.push(MountedVolume {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                mount_path: entry.path(),
+                ejectable: false,
+                kind: VolumeKind::Local,
+            });
+        }
+    }
     sort_mounted_volumes(&mut volumes);
     Ok(volumes)
 }
 
-/// Mount points and their kinds from one run of `mount` (not one run per volume).
+/// Read cached kernel records, without asking each filesystem for fresh statistics.
 #[cfg(target_os = "macos")]
-fn macos_mount_table() -> Vec<(PathBuf, VolumeKind)> {
-    let Ok(output) = command_output(&mut Command::new("mount"), "mount", LOCAL_COMMAND_TIMEOUT)
-    else {
-        return Vec::new();
+fn macos_mount_table() -> Result<Vec<libc::statfs>, PlatformError> {
+    let failed = || PlatformError::Mount {
+        message: format!("getfsstat: {}", std::io::Error::last_os_error()),
     };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(parse_macos_mount_line)
-        .collect()
+    // SAFETY: a null buffer requests just the count.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    let mut capacity = usize::try_from(count).map_err(|_| failed())? + 1;
+    loop {
+        let bytes = i32::try_from(capacity.saturating_mul(std::mem::size_of::<libc::statfs>()))
+            .map_err(|_| PlatformError::Mount {
+                message: "mount table exceeds getfsstat buffer size".into(),
+            })?;
+        // SAFETY: statfs consists of integers and arrays of integers. Initialize even
+        // unused field tails, then provide exactly the allocated byte count.
+        let mut table = vec![unsafe { std::mem::zeroed::<libc::statfs>() }; capacity];
+        let filled = unsafe { libc::getfsstat(table.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+        let filled = usize::try_from(filled).map_err(|_| failed())?;
+        if filled < capacity {
+            table.truncate(filled);
+            return Ok(table);
+        }
+        // A full table may have been truncated by concurrent mounts.
+        capacity *= 2;
+    }
 }
 
-/// `//user@server/share on /Volumes/share (smbfs, nodev, ...)`
-#[cfg(any(target_os = "macos", test))]
-fn parse_macos_mount_line(line: &str) -> Option<(PathBuf, VolumeKind)> {
-    let (mount_point, options) = macos_mount_fields(line)?;
-    let fs_type = options.split([',', ')']).next()?.trim();
-    let kind = match fs_type {
-        "smbfs" => VolumeKind::Smb,
-        "nfs" => VolumeKind::Nfs,
-        "afpfs" | "webdav" => VolumeKind::OtherNetwork,
-        _ => VolumeKind::Local,
-    };
-    Some((PathBuf::from(mount_point), kind))
+#[cfg(target_os = "macos")]
+fn macos_field(field: &[libc::c_char]) -> Option<&std::ffi::OsStr> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: c_char and u8 have the same size and alignment. Stay inside the field.
+    let bytes = unsafe { std::slice::from_raw_parts(field.as_ptr().cast::<u8>(), field.len()) };
+    let value = std::ffi::CStr::from_bytes_until_nul(bytes).ok()?;
+    Some(std::ffi::OsStr::from_bytes(value.to_bytes()))
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn macos_mount_fields(line: &str) -> Option<(&str, &str)> {
-    let (_, rest) = line.split_once(" on ")?;
-    rest.rsplit_once(" (")
+#[cfg(target_os = "macos")]
+fn macos_mount_path(entry: &libc::statfs) -> Option<&Path> {
+    let root = Path::new(macos_field(&entry.f_mntonname)?);
+    root.is_absolute().then_some(root)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_volume_kind(entry: &libc::statfs) -> VolumeKind {
+    match macos_field(&entry.f_fstypename).and_then(std::ffi::OsStr::to_str) {
+        Some("smbfs") => VolumeKind::Smb,
+        Some("nfs") => VolumeKind::Nfs,
+        _ if entry.f_flags & libc::MNT_LOCAL as u32 != 0 => VolumeKind::Local,
+        _ => VolumeKind::OtherNetwork,
+    }
 }
 
 /// `server/share[/subdir]`, the source of an SMB mount without its leading `//`.
@@ -745,37 +761,29 @@ fn nfs_mount_info(source: &str) -> Option<RemoteMountInfo> {
     })
 }
 
-/// Parses the output of `mount` on macOS:
-/// SMB: `//user@server/share on /Volumes/share (smbfs, ...)`
-/// NFS: `server:/export on /Volumes/nfs (nfs, ...)`
 #[cfg(target_os = "macos")]
 fn resolve_remote_mount_info_macos(mount_path: &Path) -> Option<RemoteMountInfo> {
-    let output = command_output(&mut Command::new("mount"), "mount", LOCAL_COMMAND_TIMEOUT).ok()?;
-    let mount_output = String::from_utf8_lossy(&output.stdout);
-    let mount_str = mount_path.to_string_lossy();
-
-    for line in mount_output.lines() {
-        if !line.contains(&format!(" on {} ", mount_str)) {
-            continue;
-        }
-
-        if line.contains("(smbfs,") || line.contains("(smbfs)") {
-            // //user@server/share on /Volumes/... (smbfs, ...) or //server/share on ...
-            let source = line.split(" on ").next()?;
-            let source = source.trim_start_matches("//");
-            // user@server/share or server/share
-            let (username, rest) = match source.split_once('@') {
-                Some((user, rest)) => (Some(user.to_string()), rest),
-                None => (None, source),
-            };
-            return smb_mount_info(rest, username);
-        }
-
-        if line.contains("(nfs,") || line.contains("(nfs)") {
-            return nfs_mount_info(line.split(" on ").next()?);
-        }
+    let table = macos_mount_table().ok()?;
+    let mut matching = table
+        .iter()
+        .filter(|entry| macos_mount_path(entry) == Some(mount_path));
+    let entry = matching.next()?;
+    if matching.next().is_some() {
+        return None;
     }
-    None
+    let source = macos_field(&entry.f_mntfromname)?.to_str()?;
+    match macos_volume_kind(entry) {
+        VolumeKind::Smb => {
+            let source = source.strip_prefix("//")?;
+            let (username, rest) = match source.split_once('@') {
+                Some((user, rest)) if !user.contains('/') => (Some(user.to_string()), rest),
+                _ => (None, source),
+            };
+            smb_mount_info(rest, username)
+        }
+        VolumeKind::Nfs => nfs_mount_info(source),
+        _ => None,
+    }
 }
 
 /// Parses `/proc/mounts` on Linux:
@@ -1188,30 +1196,17 @@ mod tests {
         assert_eq!(percent_decode("%zz"), "%zz");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn drive_move_classifies_macos_mounts_by_longest_match() {
-        // Deliberately out of nesting order, with a mount point containing a space.
-        let table = concat!(
-            "/dev/disk2s1 on /Volumes/My Share/cache (apfs, local)\n",
-            "//nas/share on /Volumes/My Share (smbfs, nodev, mounted by localuser)\n",
-            "/dev/disk1s1 on / (apfs, local, read-only)\n",
-        );
-        assert!(is_local_macos_mount(Path::new("/Users/test/file"), table));
-        assert!(is_local_macos_mount(
-            Path::new("/Volumes/My Shared/file"),
-            table
+    fn macos_kernel_table_identifies_local_startup_disk() {
+        assert!(is_local_filesystem(Path::new("/")));
+        assert!(is_local_filesystem(
+            &std::env::temp_dir().canonicalize().unwrap()
         ));
-        assert!(!is_local_macos_mount(
-            Path::new("/Volumes/My Share/file"),
-            table
-        ));
-        let cached = Path::new("/Volumes/My Share/cache/file");
-        assert!(is_local_macos_mount(cached, table));
-
-        let ambiguous = format!("{table}nas:/cache on /Volumes/My Share/cache (nfs, nodev)\n");
-        assert!(!is_local_macos_mount(cached, &ambiguous));
-        assert!(!is_local_macos_mount(cached, "unrecognized mount output"));
-        assert!(!is_local_macos_mount(cached, "disk on / (unknown, nodev)"));
+        assert!(list_mounted_volumes()
+            .unwrap()
+            .iter()
+            .all(|volume| volume.mount_path.parent() == Some(Path::new("/Volumes"))));
     }
 
     #[test]
@@ -1224,25 +1219,6 @@ mod tests {
             // Unknown, no root, remote, optical, unrecognized.
             assert!(!is_local_windows_drive_type(other), "drive type {other}");
         }
-    }
-
-    #[test]
-    fn macos_mount_lines_yield_mount_point_and_kind() {
-        assert_eq!(
-            parse_macos_mount_line(
-                "//me@nas._smb._tcp.local/Photos on /Volumes/Photos (smbfs, nodev, nosuid, mounted by me)"
-            ),
-            Some((PathBuf::from("/Volumes/Photos"), VolumeKind::Smb))
-        );
-        assert_eq!(
-            parse_macos_mount_line("nas:/export on /Volumes/My Export (nfs, nodev)"),
-            Some((PathBuf::from("/Volumes/My Export"), VolumeKind::Nfs))
-        );
-        assert_eq!(
-            parse_macos_mount_line("/dev/disk4s1 on /Volumes/USB (msdos, local, nodev)"),
-            Some((PathBuf::from("/Volumes/USB"), VolumeKind::Local))
-        );
-        assert_eq!(parse_macos_mount_line("garbage"), None);
     }
 
     #[cfg(unix)]
