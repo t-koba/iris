@@ -24,6 +24,7 @@ use_native_smb=0
 smb_user=iris
 smb_port="${IRIS_PERF_SMB_PORT:-1445}"
 smb_mount="${IRIS_PERF_SMB_MOUNT:-}"
+cifs_stages="${IRIS_PERF_CIFS_STAGES:-0}"
 smb_paging_files="${IRIS_PERF_SMB_PAGING_FILES:-0}"
 skip_smb="${IRIS_PERF_SKIP_SMB:-0}"
 skip_sftp="${IRIS_PERF_SKIP_SFTP:-0}"
@@ -72,6 +73,8 @@ Environment:
   IRIS_PERF_DEBIAN_KEYRING   Host archive keyring for that build (default:
                              /usr/share/keyrings/debian-archive-keyring.gpg).
   IRIS_PERF_SMB_PORT         Loopback SMB port (default: 1445).
+  IRIS_PERF_CIFS_STAGES=1    Also test SFTP over a Linux SMB3 mount (both Docker servers,
+                             cifs-utils and noninteractive sudo required).
   IRIS_PERF_SMB_MOUNT        Existing SMB mount path to benchmark. If unset,
                              macOS is auto-mounted; Linux prints mount guidance.
   IRIS_PERF_SFTP_BASELINE    Compare to a trusted dev sftp_perf_transfer binary.
@@ -141,7 +144,7 @@ make_payloads() {
 }
 
 start_sftp() {
-  mkdir "$work_root/stages"
+  mkdir "$stage_root"
   local fixture_uid
   fixture_uid=$(id -u)
   if [[ "$fixture_uid" == 0 ]]; then fixture_uid=1000; fi
@@ -149,7 +152,7 @@ start_sftp() {
   docker run -d \
     --name "$sftp_container" \
     -p "127.0.0.1:$sftp_port:22" \
-    -v "$work_root/stages:/home/iris/stages" \
+    -v "$stage_root:/home/iris/stages" \
     "$sftp_image" \
     "iris:iris:${fixture_uid}:1000:upload" >/dev/null
   wait_for_port 127.0.0.1 "$sftp_port" "SFTP container"
@@ -314,7 +317,7 @@ roundtrip_sftp_fixture() {
     cd "$repo_root"
     IRIS_FIXTURE_USER=iris IRIS_FIXTURE_PASSWORD=iris \
       cargo run -p iris-remote-transport --release --example sftp_perf_transfer -- \
-        "$sftp_port" "$source" "$work_root/stages" "$output"
+        "$sftp_port" "$source" "${3:-$stage_root}" "$output"
   )
 }
 
@@ -324,7 +327,7 @@ run_sftp_benchmarks() {
     (
       cd "$repo_root"
       export IRIS_FIXTURE_USER=iris IRIS_FIXTURE_PASSWORD=iris
-      export IRIS_FIXTURE_PORT="$sftp_port" IRIS_FIXTURE_MOUNT="$work_root/stages"
+      export IRIS_FIXTURE_PORT="$sftp_port" IRIS_FIXTURE_MOUNT="$stage_root"
       export XDG_DATA_HOME="$HOME/.local/share" XDG_CONFIG_HOME="$HOME/.config"
       mkdir -p "$XDG_DATA_HOME"
       cargo test --locked -p iris-ui-shell --lib mapped_ssh_container -- --ignored --nocapture | tee "$work_root/app-copy.log"
@@ -541,6 +544,24 @@ EOF
   esac
 }
 
+# Run the same SSH client against a second view of the stage directory.
+# Keep the mount outside the recursively cleaned fixture tree, even on error.
+roundtrip_cifs_stages() (
+  local share
+  share=$(mktemp -d /tmp/iris-cifs.XXXXXXXX)
+  trap 'if mountpoint -q "$share"; then sudo -n umount "$share" || exit 1; fi; rmdir "$share"' EXIT
+  # Samba does not observe writes through the separate SSH server. Request
+  # fresh attributes and uncached data rather than depending on SMB leases.
+  sudo -n mount -t cifs //127.0.0.1/bench "$share" \
+    -o "port=$smb_port,username=$smb_user,password=iris,vers=3.1.1,seal,uid=$(id -u),dir_mode=0700,file_mode=0600,actimeo=0,cache=none,nolease,nosuid,nodev,noexec"
+  local source="$payload_root/cifs.bin" output="$work_root/sftp-download/cifs.bin"
+  head -c 1048576 /dev/urandom >"$source"
+  roundtrip_sftp_fixture "$source" "$output" "$share/stages"
+  cmp "$source" "$share/stages/cifs.bin"
+  cmp "$source" "$output"
+  cmp "$source" "$work_root/sftp-download/cifs.moved"
+)
+
 run_smb_benchmarks() {
   start_samba
   (
@@ -555,6 +576,10 @@ run_smb_benchmarks() {
       IRIS_SMB_PAGING_FILES="$smb_paging_files" \
       cargo run -p iris-backends --release --example smb_native_smoke
   )
+  if [[ "$cifs_stages" == 1 ]]; then
+    roundtrip_cifs_stages
+    return
+  fi
   local mount_dir
   if ! mount_smb_if_possible; then
     return 0
@@ -738,6 +763,15 @@ if [[ "$skip_sftp" != "1" ]]; then
   require_cmd python3
 fi
 
+if [[ "$cifs_stages" == 1 ]]; then
+  if [[ "$(uname -s)" != Linux || "$skip_sftp" != 0 || "$skip_smb" != 0 || -n "$work_root$smb_mount${IRIS_PERF_SFTP_BASELINE:-}" || "${IRIS_PERF_APP_COPY:-0}" == 1 ]]; then
+    echo "CIFS stage testing requires both Linux containers and a fresh work root" >&2
+    exit 2
+  fi
+  require_cmd mountpoint
+  require_cmd mount.cifs
+fi
+
 if [[ -z "$work_root" ]]; then
   # macOS TMPDIR is often too long for Samba's Unix-domain socket paths.
   temp_root="${TMPDIR:-/tmp}"
@@ -762,6 +796,11 @@ if [[ "$skip_smb" != 1 || ( "${IRIS_PERF_APP_COPY:-0}" != 1 && -z "${IRIS_PERF_S
   make_payloads
 fi
 if [[ "$skip_sftp" != "1" ]]; then
+  stage_root="$work_root/stages"
+  if [[ "$cifs_stages" == 1 ]]; then
+    mkdir "$work_root/samba-share"
+    stage_root="$work_root/samba-share/stages"
+  fi
   start_sftp
   run_sftp_benchmarks
 fi

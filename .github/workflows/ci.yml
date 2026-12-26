@@ -529,7 +529,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*
           sudo apt-get update
-          sudo apt-get install -y pkg-config clang ffmpeg netcat-openbsd openssh-client ripgrep zsh dpkg-dev build-essential nasm patchelf curl gnupg debootstrap debian-archive-keyring gpgv ca-certificates zlib1g-dev libbz2-dev liblzma-dev \
+          sudo apt-get install -y pkg-config clang ffmpeg netcat-openbsd openssh-client ripgrep zsh dpkg-dev build-essential nasm patchelf curl gnupg cifs-utils debootstrap debian-archive-keyring gpgv ca-certificates zlib1g-dev libbz2-dev liblzma-dev \
             libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev \
             libavdevice-dev libswscale-dev libswresample-dev
 
@@ -547,6 +547,7 @@ jobs:
 
       - name: Native SFTP and SMB container integration
         env:
+          IRIS_PERF_CIFS_STAGES: "1"
           IRIS_PERF_BYTES: "1048576"
           IRIS_PERF_SMALL_FILES: "8"
           IRIS_PERF_SMALL_BYTES: "1024"
@@ -566,7 +567,7 @@ jobs:
           set -e
           if grep -Eq '(returned unexpected status|QueryDirectory returned status) 0x(c000000d|c0000022)([^[:alnum:]_]|$)' "$diagnostic_output"; then
             echo "Re-running a reduced SMB-only smoke with Samba debug level 10 for bounded SMB diagnostics." >&2
-            IRIS_PERF_SKIP_SFTP=1 \
+            IRIS_PERF_CIFS_STAGES=0 IRIS_PERF_SKIP_SFTP=1 \
               IRIS_PERF_BYTES=1 \
               IRIS_PERF_SMALL_FILES=1 \
               IRIS_PERF_SMALL_BYTES=1 \
