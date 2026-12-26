@@ -11,20 +11,6 @@ pub enum StageUpload<'a> {
     },
 }
 
-// Each phase is a barrier. Drain both replies even on error, but don't
-// charge an extra network round trip for the verification channel.
-async fn both<T, F: Future<Output = io::Result<()>>>(
-    writer: T,
-    verifier: Option<T>,
-    request: impl Fn(T) -> F,
-) -> io::Result<()> {
-    let Some(verifier) = verifier else {
-        return request(writer).await;
-    };
-    let (write, read) = tokio::join!(request(writer), request(verifier));
-    write.and(read)
-}
-
 // Advance the contiguous acknowledged prefix. WRITE replies may finish out
 // of order; only a prefix with every earlier range acknowledged is readable
 // back safely on the verifier channel.
@@ -53,35 +39,18 @@ fn note_ack(
 }
 
 impl SftpClient {
-    // OpenSSH runs requests on one subsystem serially: a READ behind
-    // FSYNC waits for disk. Try one more subsystem per login, not per file.
-    async fn readback_channel(&self) -> Option<&Self> {
-        let ssh = self.0.ssh.as_ref()?;
-        self.0
-            .readback
-            .get_or_init(|| async {
-                let setup = async {
-                    let stream = open_sftp_channel(ssh).await.ok()?;
-                    Self::init(stream, None).await.ok()
-                };
-                tokio::time::timeout(std::time::Duration::from_secs(KEEPALIVE_SECS), setup)
-                    .await
-                    .ok()
-                    .flatten()
-            })
+    async fn open_empty_stage(&self, path: &str) -> Option<Arc<SftpHandle>> {
+        let handle = self
+            .open_handle(path, Some(OpenFlags::READ | OpenFlags::WRITE))
             .await
-            .as_ref()
-    }
-
-    async fn open_empty_stage(&self, path: &str, flags: OpenFlags) -> Option<Arc<SftpHandle>> {
-        let handle = self.open_handle(path, Some(flags)).await.ok()?;
+            .ok()?;
         let id = handle.id.as_ref()?;
         let attrs = self.0.reply(self.0.raw.fstat(id).await).ok()?.attrs;
         (attrs.file_type().is_file() && attrs.size == Some(0)).then(|| Arc::new(handle))
     }
 
     /// Open without create or truncate. Bind the SSH handle to the mounted
-    /// writer with a fresh challenge written *after* opening both handles.
+    /// writer with a fresh challenge written *after* opening the SFTP handle.
     /// `false` leaves the input untouched and the stage empty for mount I/O.
     pub async fn try_upload_stage(
         &self,
@@ -94,7 +63,7 @@ impl SftpClient {
         // Take the readback observer out once, up front: the overlapped
         // verification future borrows it for the whole payload, and the
         // sequential path below borrows it again after that future is done.
-        let (is_move, mut readback) = match upload {
+        let (is_move, readback) = match upload {
             StageUpload::Move { readback } => (true, readback),
             StageUpload::Copy => (false, None),
         };
@@ -107,10 +76,7 @@ impl SftpClient {
         {
             return Ok(false);
         }
-        let Some(handle) = self
-            .open_empty_stage(path, OpenFlags::READ | OpenFlags::WRITE)
-            .await
-        else {
+        let Some(handle) = self.open_empty_stage(path).await else {
             return Ok(false);
         };
         let id = handle.id.as_ref().ok_or(SftpError::UnexpectedPacket)?;
@@ -125,16 +91,6 @@ impl SftpClient {
             return Ok(false);
         }
         let window = transfer_window(write_size);
-        let verifier = if is_move && readback.is_some() && length > (window * write_size) as u64 {
-            match self.readback_channel().await {
-                Some(channel) if channel.0.read_size >= challenge.len() => {
-                    channel.open_empty_stage(path, OpenFlags::READ).await
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
         if self.has_timed_out() {
             return Ok(false);
         }
@@ -143,34 +99,21 @@ impl SftpClient {
         stage.write_all(&challenge).await?;
         stage.flush().await?;
         stage.sync_all().await?;
-        // Both handles must see the same fresh challenge before either is trusted.
-        let matched = both(&handle, verifier.as_ref(), |opened| async move {
-            if opened.read(0, challenge.len() as u32).await? != challenge {
-                return Err(io::Error::other("SFTP stage challenge mismatch"));
-            }
-            Ok(())
-        })
-        .await;
+        let matched = handle.read(0, challenge.len() as u32).await;
         // Truncate through the mount to discard cached challenge bytes.
         // We need the server to see the reset, not a durable empty file.
         stage.set_len(0).await?;
-        if matched.is_err() {
+        if !matches!(matched, Ok(bytes) if bytes == challenge) {
             stage.rewind().await?;
             return Ok(false);
         }
-        both(&handle, verifier.as_ref(), |opened| async move {
-            let session = &opened.session;
-            let bound = opened.id.as_ref().ok_or(SftpError::UnexpectedPacket)?;
-            if session.reply(session.raw.fstat(bound).await)?.attrs.size != Some(0) {
-                return Err(io::Error::other("SFTP stage reset not visible"));
-            }
-            Ok(())
-        })
-        .await?;
+        if self.0.reply(raw.fstat(id).await)?.attrs.size != Some(0) {
+            return Err(io::Error::other("SFTP stage reset not visible"));
+        }
 
-        // Poll readback alongside the entire writer, including the final
-        // acknowledgement drain. Neither side needs to own the other's handle.
-        let (progress, gate) = verifier
+        // The bound writer supports positional READs too. Pipeline them behind
+        // acknowledged WRITEs without opening another subsystem or pathname.
+        let (progress, gate) = readback
             .as_ref()
             .map(|_| tokio::sync::watch::channel(0_u64))
             .unzip();
@@ -233,20 +176,14 @@ impl SftpClient {
             }
             Ok(())
         };
-        if let (Some(channel), Some(observe)) = (&verifier, readback.as_mut()) {
-            let chunks = Arc::clone(channel).transfer_chunks(length, gate);
+        if let Some(observe) = readback {
+            let chunks = Arc::clone(&handle).transfer_chunks(length, gate);
             let mut stream = StreamReader::new(chunks);
             tokio::try_join!(upload, observe.verify(stage, &mut stream))?;
         } else {
             upload.await?;
-            if let Some(observe) = readback.as_mut() {
-                let chunks = Arc::clone(&handle).transfer_chunks(length, None);
-                observe
-                    .verify(stage, &mut StreamReader::new(chunks))
-                    .await?;
-            }
         }
-        both(handle, verifier, SftpHandle::finish_transfer).await?;
+        handle.finish_transfer().await?;
         Ok(true)
     }
 }
