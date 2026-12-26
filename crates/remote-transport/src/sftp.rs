@@ -52,7 +52,7 @@ fn validate_sftp_path(path: &str) -> Result<(), SftpError> {
 
 struct SftpSession {
     raw: RawSftpSession,
-    subsystem_closed: CancellationToken,
+    retired: CancellationToken,
     limits: Limits,
     fsync: bool,
     read_size: usize,
@@ -76,10 +76,9 @@ fn payload_size(packet: Option<u64>, payload: Option<u64>, header: u64) -> Optio
 }
 
 impl SftpClient {
-    /// Negative liveness signal only: an idle connection may still fail on its next request.
-    pub fn is_closed(&self) -> bool {
-        self.0.subsystem_closed.is_cancelled()
-            || self.0.ssh.as_ref().is_some_and(SshHandle::is_closed)
+    /// No longer accepting new handles. Existing reads may still finish.
+    pub fn is_retired(&self) -> bool {
+        self.0.retired.is_cancelled() || self.0.ssh.as_ref().is_some_and(SshHandle::is_closed)
     }
 
     /// Authenticate and open one SFTP subsystem, using the same known_hosts check as transfers.
@@ -120,8 +119,8 @@ impl SftpClient {
         // The peer can end just the SFTP subsystem. The raw session owns
         // both halves of the channel but exposes no liveness query. Signal
         // on EOF or when its workers release the stream after an error.
-        let subsystem_closed = CancellationToken::new();
-        let mut guard = Some(subsystem_closed.clone().drop_guard());
+        let retired = CancellationToken::new();
+        let mut guard = Some(retired.clone().drop_guard());
         let stream = InspectReader::new(stream, move |bytes| {
             if bytes.is_empty() {
                 guard.take();
@@ -148,7 +147,7 @@ impl SftpClient {
         raw.set_timeout(KEEPALIVE_SECS);
         Ok(Self(Arc::new(SftpSession {
             raw,
-            subsystem_closed,
+            retired,
             limits,
             fsync: supports_v1(russh_sftp::extensions::FSYNC),
             read_size,
@@ -263,20 +262,26 @@ impl SftpClient {
         flags: Option<OpenFlags>,
     ) -> Result<SftpHandle, SftpError> {
         validate_sftp_path(path)?;
+        if self.is_retired() {
+            return Err(SftpError::IO("SFTP session needs reconnecting".into()));
+        }
         let session = Arc::clone(&self.0);
         let path = path.to_owned();
         self.0
             .runtime
             .spawn(async move {
                 let reply = match flags {
-                    Some(flags) => {
-                        session
-                            .raw
-                            .open(path, flags, FileAttributes::empty())
-                            .await?
+                    Some(flags) => session.raw.open(path, flags, FileAttributes::empty()).await,
+                    None => session.raw.opendir(path).await,
+                }
+                .inspect_err(|error| {
+                    // A late HANDLE after timeout has no request ID owner.
+                    // Don't accumulate inaccessible handles on this session;
+                    // leave outstanding transfers alone until disconnect.
+                    if matches!(error, SftpError::Timeout) {
+                        session.retired.cancel();
                     }
-                    None => session.raw.opendir(path).await?,
-                };
+                })?;
                 Ok(SftpHandle {
                     id: Some(reply.handle),
                     session,

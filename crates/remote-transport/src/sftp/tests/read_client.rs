@@ -377,8 +377,7 @@ pub(in crate::sftp) async fn connect(pause: Option<Request>) -> (SftpClient, Wir
     )
 }
 
-#[tokio::test]
-async fn subsystem_eof_retires_a_reusable_session() {
+async fn silent_peer() -> (SftpClient, tokio::io::DuplexStream) {
     use tokio::io::AsyncWriteExt;
     let (stream, mut peer) = tokio::io::duplex(256);
     // SFTP v3 VERSION without extensions, in reply to INIT.
@@ -388,10 +387,32 @@ async fn subsystem_eof_retires_a_reusable_session() {
     };
     let (client, ()) = tokio::join!(SftpClient::init(stream, None), hello);
     let client = client.unwrap();
-    assert!(!client.is_closed());
+    assert!(!client.is_retired());
+    (client, peer)
+}
+
+#[tokio::test]
+async fn unanswered_open_retires_an_otherwise_live_session() {
+    let (client, _peer) = silent_peer().await;
+    client.0.raw.set_timeout(0);
+    assert!(matches!(
+        client.open_dir("/").await,
+        Err(SftpError::Timeout)
+    ));
+    assert!(client.is_retired());
+    assert!(matches!(
+        client.open_read("/file", 0, None).await,
+        Err(SftpError::IO(_))
+    ));
+}
+
+#[tokio::test]
+async fn subsystem_eof_retires_a_reusable_session() {
+    use tokio::io::AsyncWriteExt;
+    let (client, mut peer) = silent_peer().await;
     peer.shutdown().await.unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
-        while !client.is_closed() {
+        while !client.is_retired() {
             tokio::task::yield_now().await;
         }
     })

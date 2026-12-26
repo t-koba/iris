@@ -177,7 +177,7 @@ impl SftpAdapter {
     pub fn has_session(&self) -> bool {
         self.connected
             .get()
-            .is_some_and(|session| !session.client.is_closed())
+            .is_some_and(|session| !session.client.is_retired())
     }
 
     /// Return the connected backend's root reference (with an empty display path).
