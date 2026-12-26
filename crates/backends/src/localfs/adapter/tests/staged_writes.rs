@@ -725,18 +725,21 @@ async fn streamed_write_conflicts_with_a_creator_during_read_and_cleans_failed_d
     let backend_id = BackendId("stream-race-test".into());
     let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
     let dst = file_ref(&backend_id, "dst.txt");
-    let reader = CreatingReader {
-        destination: temp.path().join("dst.txt"),
-        read: false,
-    };
-    let result = adapter
-        .write_from_reader(&dst, Box::pin(reader), Some(4), ConflictResolution::Fail)
-        .await;
-    assert!(matches!(result, Err(BackendError::Conflict { .. })));
-    assert_eq!(
-        std::fs::read(temp.path().join("dst.txt")).expect("racer"),
-        b"racer"
-    );
+    for mode in [ConflictResolution::Fail, ConflictResolution::Overwrite] {
+        let reader = CreatingReader {
+            destination: temp.path().join("dst.txt"),
+            read: false,
+        };
+        let result = adapter
+            .write_from_reader(&dst, Box::pin(reader), Some(4), mode)
+            .await;
+        assert!(matches!(result, Err(BackendError::Conflict { .. })));
+        assert_eq!(
+            std::fs::read(temp.path().join("dst.txt")).expect("racer"),
+            b"racer"
+        );
+        std::fs::remove_file(temp.path().join("dst.txt")).unwrap();
+    }
     let short = file_ref(&backend_id, "short.txt");
     assert!(adapter
         .write_from_reader(
@@ -747,8 +750,7 @@ async fn streamed_write_conflicts_with_a_creator_during_read_and_cleans_failed_d
         )
         .await
         .is_err());
-    assert!(!temp.path().join("short.txt").exists());
-    assert_eq!(std::fs::read_dir(temp.path()).expect("list").count(), 1);
+    assert_eq!(std::fs::read_dir(temp.path()).expect("list").count(), 0);
 }
 
 #[tokio::test]

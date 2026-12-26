@@ -212,7 +212,7 @@ fn windows_existing_overwrite_stays_in_place_with_private_staging() {
         "destination and synthetic reference must begin with identical DACL entries/protection"
     );
     let before = get_stable_id(&dst_path).expect("initial file identity");
-    let target = WriteDestination::new_staged(&dst_path).expect("stage");
+    let target = WriteDestination::new(&dst_path, &ConflictResolution::Overwrite).expect("stage");
     let staging_dir = target
         .path()
         .parent()

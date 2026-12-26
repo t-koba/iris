@@ -35,7 +35,7 @@ impl Stage {
 
     // A mount can synthesize 0755 even for mkdir(0700). Other users must
     // never be able to replace a child. Original bytes additionally require
-    // an owner-only directory, even if a concurrent creator won publication.
+    // an owner-only directory for the recovery copy.
     fn check_access(&self, replacing: bool) -> Result<bool, BackendError> {
         let mode = self.dir.metadata().map_err(internal)?.mode();
         let private = mode & 0o077 == 0;

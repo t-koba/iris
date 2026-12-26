@@ -25,8 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// second copy. The precreated staged identity and parent identity are bound
 /// at creation, the writer handle is verified before any payload, and the
 /// final handle is verified again before broadening its DACL. A concurrent
-/// regular-file creator is updated in place, while links and non-regular
-/// entries fail closed. Unix requests mode 0o700 and requires owner-only
+/// creator keeps its file: only an existing, bound target may be overwritten. Unix requests mode 0o700 and requires owner-only
 /// access for overwrite recovery and exclusive write access for new files. On
 /// Windows it is created atomically with a protected owner-only DACL
 /// (`CreateDirectoryW` plus explicit `SECURITY_ATTRIBUTES` carrying an
@@ -212,11 +211,19 @@ impl WriteDestination {
         self.stage.data()
     }
 
+    pub(super) fn committed_id(&self) -> Option<StableId> {
+        self.overwrite_identity.clone().or_else(|| self.staged_id())
+    }
+
     /// Bind Copy Undo to the staged file, never to a later occupant of the public path.
     pub(super) fn install_id(&self, resolution: &ConflictResolution) -> Option<StableId> {
         if matches!(resolution, ConflictResolution::Overwrite) {
             return None;
         }
+        self.staged_id()
+    }
+
+    fn staged_id(&self) -> Option<StableId> {
         #[cfg(windows)]
         {
             Some(self.stage_identity.clone())
@@ -249,11 +256,17 @@ impl WriteDestination {
                     .ok_or_else(|| internal(io::Error::other("missing stage directory")))?,
             )
             .map_err(internal)?;
+        if let (ConflictResolution::Overwrite, Some(expected)) =
+            (resolution, &self.overwrite_identity)
+        {
+            commit_staged_overwrite(self, dst, expected)?;
+            return Ok(dst.to_path_buf());
+        }
         // NFS LINK creates a name without replacement (RFC 1813 §3.3.15,
         // RFC 7530 §13.1.4.3). Never retry an uncertain result under a
         // different name or with RENAME, even for a previously absent overwrite.
         #[cfg(unix)]
-        if network_mount && self.overwrite_identity.is_none() {
+        if network_mount {
             return install_with_conflict_using(
                 &self.path,
                 dst,
@@ -263,26 +276,28 @@ impl WriteDestination {
         }
         #[cfg(windows)]
         let _ = network_mount;
-        if matches!(resolution, ConflictResolution::Overwrite) {
-            commit_staged_overwrite(self, dst)?;
-            return Ok(dst.to_path_buf());
-        }
-        #[cfg(unix)]
-        {
-            install_with_conflict_using(&self.path, dst, resolution, |_, candidate| {
+        // Absence at reservation never authorizes replacing a later creator.
+        install_with_conflict_using(&self.path, dst, resolution, |_, candidate| {
+            #[cfg(unix)]
+            {
                 self.stage.publish(candidate)
-            })
-        }
-        #[cfg(windows)]
-        {
-            install_staged_with_conflict(
-                &self.path,
-                dst,
-                resolution,
-                &self.stage_identity,
-                &self.parent_identity,
-            )
-        }
+            }
+            #[cfg(windows)]
+            {
+                match std::fs::symlink_metadata(candidate) {
+                    Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        crate::common::finalize_staged_absent(
+                            &self.path,
+                            candidate,
+                            &self.stage_identity.to_string(),
+                            &self.parent_identity.to_string(),
+                        )
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        })
     }
 }
 
@@ -380,40 +395,12 @@ impl Drop for WriteDestination {
     }
 }
 
-/// Commit an overwrite after the stream completes without replacing regular-file metadata.
-/// Existing files are updated in place; on Windows absent destinations are
-/// finalized through a handle-relative sentinel and handle-bound rename anchored
-/// to the verified parent, then the reference DACL is applied to the same
-/// installed handle, while
-/// elsewhere they use the no-replace rename fast path directly. If a
-/// concurrent regular-file creator wins, update that file in place; links and
-/// non-regular entries are rejected. The final in-place write is not atomic,
-/// but cancellation during streaming leaves the existing destination untouched.
-fn commit_staged_overwrite(target: &WriteDestination, dst: &Path) -> Result<(), BackendError> {
-    let expected = target.overwrite_identity.as_ref();
-    if expected.is_none() {
-        match std::fs::symlink_metadata(dst) {
-            Ok(_) => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                #[cfg(windows)]
-                let install = crate::common::finalize_staged_absent(
-                    &target.path,
-                    dst,
-                    &target.stage_identity.to_string(),
-                    &target.parent_identity.to_string(),
-                );
-                #[cfg(unix)]
-                let install = target.stage.publish(dst);
-                match install {
-                    Ok(()) => return Ok(()),
-                    Err(error)
-                        if error.kind() == io::ErrorKind::AlreadyExists || is_occupied(dst) => {}
-                    Err(error) => return Err(internal(error)),
-                }
-            }
-            Err(error) => return Err(internal(error)),
-        }
-    }
+/// In-place replacement preserves the bound file's metadata and is not atomic.
+fn commit_staged_overwrite(
+    target: &WriteDestination,
+    dst: &Path,
+    expected: &StableId,
+) -> Result<(), BackendError> {
     #[cfg(windows)]
     let staged = open_verified_stage(
         &target.path,
@@ -423,53 +410,6 @@ fn commit_staged_overwrite(target: &WriteDestination, dst: &Path) -> Result<(), 
     #[cfg(unix)]
     let staged = target.stage.reader().map_err(internal)?;
     copy_staged_into_place(staged, target, dst, expected)
-}
-
-#[cfg(windows)]
-fn install_staged_with_conflict(
-    src: &Path,
-    dst: &Path,
-    resolution: &ConflictResolution,
-    expected_stage: &StableId,
-    expected_parent: &StableId,
-) -> Result<PathBuf, BackendError> {
-    let mut candidate = dst.to_path_buf();
-    let mut suffixes = 1u64..=u64::MAX;
-    loop {
-        match std::fs::symlink_metadata(&candidate) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match crate::common::finalize_staged_absent(
-                    src,
-                    &candidate,
-                    &expected_stage.to_string(),
-                    &expected_parent.to_string(),
-                ) {
-                    Ok(()) => return Ok(candidate),
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::AlreadyExists
-                            || is_occupied(&candidate) =>
-                    {
-                        // A racer won between the absent check and the no-replace
-                        // rename; fall through to occupied handling below.
-                    }
-                    Err(error) => return Err(BackendError::Internal(Box::new(error))),
-                }
-            }
-            Err(error) => return Err(BackendError::Internal(Box::new(error))),
-            Ok(_) => {}
-        }
-        // Occupied: files, directories and dangling links all classify as taken.
-        if matches!(resolution, ConflictResolution::Rename) {
-            let index = suffixes.next().ok_or_else(|| {
-                BackendError::Internal(Box::new(std::io::Error::other(
-                    "sibling name suffixes exhausted",
-                )))
-            })?;
-            candidate = numbered_sibling_path(dst, index);
-        } else {
-            return Err(conflict_for(&candidate.to_string_lossy()));
-        }
-    }
 }
 
 /// Capture the stable identity of an existing regular destination through a
@@ -583,17 +523,15 @@ fn copy_staged_into_place(
     mut staged: File,
     owner: &WriteDestination,
     dst: &Path,
-    expected: Option<&StableId>,
+    expected: &StableId,
 ) -> Result<(), BackendError> {
     let mut target =
         iris_platform_integration::copy::open_for_replacement(dst).map_err(internal)?;
-    if let Some(id) = expected {
-        if stable_id_from_opened_target(dst, &target)? != *id {
-            return Err(internal(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "staged overwrite destination identity changed",
-            )));
-        }
+    if stable_id_from_opened_target(dst, &target)? != *expected {
+        return Err(internal(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staged overwrite destination identity changed",
+        )));
     }
     // Serialize cooperating writers across the entire backup and commit.
     target.try_lock().map_err(|e| internal(e.into()))?;
@@ -677,6 +615,10 @@ pub(super) fn install_with_conflict(
     dst: &Path,
     resolution: &ConflictResolution,
 ) -> Result<PathBuf, BackendError> {
+    if matches!(resolution, ConflictResolution::Overwrite) {
+        std::fs::rename(src, dst).map_err(|e| BackendError::Internal(Box::new(e)))?;
+        return Ok(dst.to_path_buf());
+    }
     install_with_conflict_using(src, dst, resolution, rename_no_replace)
 }
 
@@ -706,10 +648,6 @@ pub(super) fn install_with_conflict_using(
     resolution: &ConflictResolution,
     mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<PathBuf, BackendError> {
-    if matches!(resolution, ConflictResolution::Overwrite) {
-        std::fs::rename(src, dst).map_err(|e| BackendError::Internal(Box::new(e)))?;
-        return Ok(dst.to_path_buf());
-    }
     let mut candidate = dst.to_path_buf();
     let mut suffixes = 1u64..=u64::MAX;
     loop {

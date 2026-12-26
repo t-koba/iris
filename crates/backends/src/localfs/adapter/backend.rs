@@ -282,7 +282,6 @@ impl BackendAdapter for LocalFsAdapter {
             write_stream_to_open_file(file, reader, content_length).await?;
             None
         };
-        let overwrite = matches!(on_conflict, ConflictResolution::Overwrite);
         let network_mount = self.network_mount;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let verification = self.verification.clone();
@@ -304,20 +303,17 @@ impl BackendAdapter for LocalFsAdapter {
             } else {
                 &target
             };
-            let staged_id = target.install_id(&on_conflict);
+            let id = if network_mount {
+                None
+            } else {
+                target.committed_id()
+            };
             // The last read can precede a slow flush, attribute refresh or
             // verification. Once installation begins, settle it normally.
             if let Some(control) = control {
                 control.check_cancelled()?;
             }
             let path = target.install_stream(&dst_path, &on_conflict, network_mount)?;
-            let id = if network_mount || !cfg!(any(unix, windows)) {
-                None
-            } else if overwrite {
-                Some(get_stable_id(&path)?)
-            } else {
-                staged_id
-            };
             Ok::<_, BackendError>((path, id))
         })
         .await

@@ -86,71 +86,6 @@ async fn staged_overwrite_preserves_executable_bits() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn staged_overwrite_absent_racer_keeps_racer_metadata() {
-    use std::os::unix::fs::PermissionsExt;
-    struct CreatingReader {
-        destination: PathBuf,
-        read: bool,
-    }
-    impl AsyncRead for CreatingReader {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-            buffer: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            if !self.read {
-                // Concurrent creator wins between selection (absent) and commit.
-                std::fs::write(&self.destination, b"racer bytes").expect("racer");
-                std::fs::set_permissions(&self.destination, std::fs::Permissions::from_mode(0o600))
-                    .expect("racer mode");
-                buffer.put_slice(b"ours");
-                self.read = true;
-            }
-            std::task::Poll::Ready(Ok(()))
-        }
-    }
-    let temp = TempDir::new().expect("tempdir");
-    let backend_id = BackendId("overwrite-absent-racer-test".into());
-    let adapter = LocalFsAdapter::new(temp.path().into(), backend_id.clone());
-    let dst = file_ref(&backend_id, "dst.txt");
-    let destination_path = temp.path().join("dst.txt");
-    assert!(!destination_path.exists());
-    let reader = CreatingReader {
-        destination: destination_path.clone(),
-        read: false,
-    };
-    adapter
-        .write_from_reader(
-            &dst,
-            Box::pin(reader),
-            Some(4),
-            ConflictResolution::Overwrite,
-        )
-        .await
-        .expect("overwrite commits in place over the racer");
-    assert_eq!(
-        std::fs::read(&destination_path).expect("contents"),
-        b"ours",
-        "overwrite bytes still win, but metadata must not"
-    );
-    assert_eq!(
-        std::fs::metadata(&destination_path)
-            .expect("metadata")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600,
-        "must not clobber the concurrently created file with staged umask metadata"
-    );
-    assert_eq!(
-        std::fs::read_dir(temp.path()).expect("list").count(),
-        1,
-        "commit must remove its staging directory"
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
 async fn staged_overwrite_refuses_symlink_swap_and_cleans_staging() {
     let temp = TempDir::new().expect("tempdir");
     let destination_path = temp.path().join("dst.txt");
@@ -159,7 +94,8 @@ async fn staged_overwrite_refuses_symlink_swap_and_cleans_staging() {
     std::fs::write(&target_path, b"target bytes").expect("target");
     // Stage through the adapter selection path, then swap the destination for
     // a symlink before commit to simulate a replacement race.
-    let target = WriteDestination::new_staged(&destination_path).expect("stage");
+    let target =
+        WriteDestination::new(&destination_path, &ConflictResolution::Overwrite).expect("stage");
     std::fs::write(target.path(), b"replacement bytes").expect("staged bytes");
     std::fs::remove_file(&destination_path).expect("remove for swap");
     std::os::unix::fs::symlink("target.txt", &destination_path).expect("swap to link");
@@ -226,7 +162,8 @@ async fn staged_overwrite_refuses_directory_swap_and_cleans_staging() {
     let temp = TempDir::new().expect("tempdir");
     let destination_path = temp.path().join("dst.txt");
     std::fs::write(&destination_path, b"staged-bytes-source").expect("seed");
-    let target = WriteDestination::new_staged(&destination_path).expect("stage");
+    let target =
+        WriteDestination::new(&destination_path, &ConflictResolution::Overwrite).expect("stage");
     std::fs::write(target.path(), b"replacement bytes").expect("staged bytes");
     std::fs::remove_file(&destination_path).expect("remove for swap");
     std::fs::create_dir(&destination_path).expect("swap to directory");
