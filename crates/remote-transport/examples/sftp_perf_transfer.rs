@@ -301,14 +301,8 @@ fn remote(mount: &Path, path: &Path) -> Result<String, &'static str> {
 
 fn report(direction: &str, bytes: u64, started: Instant, phases: Phases) {
     let elapsed = started.elapsed();
-    // Align parallel trials across processes. Individual durations and rates
-    // always use Instant, never wall time.
-    let end_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
     println!(
-        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} bind_ms={} upload_payload_ms={} remote_finish_ms={} readback_ms={} verify_ms={} sync_ms={} end_ms={end_ms}",
+        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} bind_ms={} upload_payload_ms={} remote_finish_ms={} readback_ms={} verify_ms={} sync_ms={}",
         elapsed.as_millis(),
         bytes as f64 / 1048576.0 / elapsed.as_secs_f64(),
         phases.login.as_millis(),
