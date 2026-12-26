@@ -39,6 +39,9 @@ pub struct ThumbnailData {
 /// Completion of one pending file operation item.
 #[derive(Debug, Clone)]
 pub struct PendingItemResult {
+    /// Fresh transfers only. Cancel may release the pending batch before this
+    /// result reaches the UI, so keep the source and kind with its receipt.
+    pub(crate) undo_origin: Option<(String, UndoOpKind)>,
     pub bytes_completed: u64,
     /// False when the destination was left untouched by a user Skip.
     pub applied: bool,

@@ -97,6 +97,7 @@ fn item_done() -> Result<crate::messages::PendingItemResult, TransferFailure> {
         undoable: true,
         exact_move: None,
         install_receipt: None,
+        undo_origin: None,
         drive_overwrite_undo_recorded: false,
     })
 }
@@ -134,11 +135,37 @@ async fn complete_remote_copy(
                 undoable,
                 exact_move: None,
                 install_receipt: guard.map(crate::undo::InstallReceipt::Remote),
+                undo_origin: None,
                 drive_overwrite_undo_recorded: false,
             }),
         ),
     );
     drain_completion_tasks(task, state).await;
+}
+
+#[tokio::test]
+async fn cancel_after_install_before_ui_delivery_keeps_the_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let destination = dir.path().join("copy");
+    std::fs::write(&source, b"payload").unwrap();
+    let mut state = AppState::default();
+    let (id, completion) = start_one_item_copy(
+        &mut state,
+        &source,
+        &destination,
+        false,
+        Some(PendingUndoAction::RecordTransfer),
+    )
+    .await;
+    let cancel = update(&mut state, Message::AbortJob(id));
+    drain_completion_tasks(cancel, &mut state).await;
+    assert!(!state.undo_journal.can_undo());
+    drain_completion_tasks(update(&mut state, completion), &mut state).await;
+    let undo = state.undo_journal.peek_undo().unwrap();
+    assert_eq!(undo.items[0].destination_path, destination);
+    assert!(undo.items[0].install_receipt.is_some());
+    assert_eq!(state.jobs[0].state, JobState::Canceled);
 }
 
 #[tokio::test]
@@ -227,6 +254,7 @@ async fn copy_redo_records_the_new_revision_guard() {
                 undoable: true,
                 exact_move: None,
                 install_receipt: Some(crate::undo::InstallReceipt::Remote(next_guard.clone())),
+                undo_origin: None,
                 drive_overwrite_undo_recorded: false,
             }),
         ),
@@ -274,6 +302,7 @@ async fn retained_move_explains_recovery_instead_of_recording_undo() {
                 undoable: false,
                 exact_move: None,
                 install_receipt: None,
+                undo_origin: None,
                 drive_overwrite_undo_recorded: false,
             }),
         ),
@@ -314,6 +343,7 @@ async fn drive_overwrite_receipt_does_not_report_copy_undo_unavailable() {
                     undoable: false,
                     exact_move: None,
                     install_receipt: None,
+                    undo_origin: None,
                     drive_overwrite_undo_recorded: true,
                 }),
             )),
@@ -835,6 +865,7 @@ async fn exact_drive_completions_journal_verified_paths_and_parents() {
                     undoable: true,
                     exact_move: Some(receipt.clone()),
                     install_receipt: None,
+                    undo_origin: None,
                     drive_overwrite_undo_recorded: false,
                 }),
             )

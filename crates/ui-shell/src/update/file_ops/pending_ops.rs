@@ -318,17 +318,21 @@ fn start_next_mapped_move(
     task
 }
 
+fn transfer_kind(is_move: bool) -> UndoOpKind {
+    if is_move {
+        UndoOpKind::Move
+    } else {
+        UndoOpKind::Copy
+    }
+}
+
 /// Unstarted and outstanding files have no confirmed installed path. Use
 /// exactly the same receipts on cancellation as on normal completion.
 pub(crate) fn record_transfer_undo(pending: &PendingFileOperation) -> Task<Message> {
     if !matches!(pending.undo_action, Some(PendingUndoAction::RecordTransfer)) {
         return Task::none();
     }
-    let undo_kind = if pending.is_move {
-        UndoOpKind::Move
-    } else {
-        UndoOpKind::Copy
-    };
+    let undo_kind = transfer_kind(pending.is_move);
     let mut undo_items = Vec::new();
     let mut drive_items = Vec::new();
     for (index, item) in pending.applied_items().filter(|(_, item)| item.undoable) {
@@ -593,6 +597,13 @@ fn dispatch_pending_item(
         .insert(task_index, tr("file-operation-failed-title"));
     let runtime = app_runtime();
     let callback_job_id = pending.job_id.clone();
+    let undo_origin =
+        matches!(pending.undo_action, Some(PendingUndoAction::RecordTransfer)).then(|| {
+            (
+                pending.items[task_index].source.display_path.clone(),
+                transfer_kind(pending.is_move),
+            )
+        });
     let dispatch_generation = runtime.cancel_generation(&pending.job_id);
     let transfer = Arc::clone(runtime).apply_pending_item_recording(
         pending.job_id.clone(),
@@ -625,6 +636,7 @@ fn dispatch_pending_item(
                     _ => false,
                 };
             let result = result.map(|outcome| PendingItemResult {
+                undo_origin,
                 bytes_completed: outcome.bytes_completed,
                 applied: outcome.applied,
                 installed_path: outcome.installed_path,
