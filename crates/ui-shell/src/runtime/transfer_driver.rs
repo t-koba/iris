@@ -829,7 +829,6 @@ impl AppRuntime {
                 },
             )
             .await
-            .map_err(|error| relay_transfer_error(error, context.guidance))
         } else {
             client_relay_copy(
                 src_resolved.adapter.as_ref(),
@@ -845,13 +844,14 @@ impl AppRuntime {
                 },
             )
             .await
-            .map_err(|error| error.to_string())
         };
-        let result = result.inspect_err(|_| {
-            // An error is not proof that the upload left nothing behind. Drop the
-            // cached destination and its parent listing before another attempt.
-            self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
-        })?;
+        let result = result
+            .map_err(|error| relay_transfer_error(error, context.guidance))
+            .inspect_err(|_| {
+                // An error is not proof that the upload left nothing behind. Drop the
+                // cached destination and its parent listing before another attempt.
+                self.invalidate_transfer_path(dst, &dst_resolved, &dst_ref);
+            })?;
 
         if is_move {
             self.reconcile_copy_delete_move(
