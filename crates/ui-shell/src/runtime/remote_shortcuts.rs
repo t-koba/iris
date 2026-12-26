@@ -23,8 +23,8 @@ struct BatchCancellation<'a> {
     job_id: Option<&'a JobId>,
 }
 
-fn batch_source_is_directory(item: &PendingFileItem) -> bool {
-    Path::new(&item.source.display_path).is_dir()
+fn batch_source_requires_individual_transfer(item: &PendingFileItem) -> bool {
+    !std::fs::symlink_metadata(&item.source.display_path).is_ok_and(|m| m.is_file())
 }
 
 /// rsync places every source under its own basename in the destination directory and
@@ -109,7 +109,7 @@ impl AppRuntime {
         // rsync/SFTP happily merge a source folder into an existing destination folder.
         // Fresh batches and Undo/Redo replay alike must leave directories to the per-item
         // path, which records creation as the condition for journaling them.
-        if items.iter().any(batch_source_is_directory) {
+        if items.iter().any(batch_source_requires_individual_transfer) {
             return Ok(None);
         }
 

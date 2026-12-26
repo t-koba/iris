@@ -43,9 +43,9 @@ of photos, RAW images, video, and PDFs.
   backend or a move from Drive). SMB regular-file moves bind reading and deletion to the same open
   handle; folder moves are not supported. Copy, explicit delete, and native moves within a
   connection remain available. Destination modification times match the source except where a
-  destination such as S3 or pCloud cannot preserve them. Symbolic links are copied as links; if the
-  destination cannot create links, Iris copies the link target's contents and does not follow links
-  pointing to a parent folder.
+  destination such as S3 or pCloud cannot preserve them. Local symbolic links are copied as links.
+  If the destination cannot store a link, including on cloud uploads, Iris reports an error
+  instead of copying its target. Earlier items in the folder may already have been copied.
 - **Windows Move records:** In the sidebar, open Jobs → View Move records, even with no active jobs.
   Next shows one more record; Refresh starts over. Close hides the private paths. Quotes and escapes
   distinguish recorded names (for example, `\\` represents one backslash). Viewing does not access the files.

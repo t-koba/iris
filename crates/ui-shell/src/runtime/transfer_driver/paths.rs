@@ -101,6 +101,43 @@ impl AppRuntime {
                 expected.validate(Path::new(&source.display_path))?;
             }
             let mut source_is_directory = remote_is_directory;
+            // Check every local entry before any upload path, including Drive overwrite.
+            if !self.is_virtual_display_path(&source.display_path) {
+                let metadata = tokio::fs::symlink_metadata(&source.display_path)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if metadata.is_symlink() {
+                    if self.is_virtual_display_path(&final_dst.to_string_lossy())
+                        || context.retained_move
+                    {
+                        return Err(context.guidance.link_unsupported.clone());
+                    }
+                    evidence.may_have_written();
+                    self.transfer_local_symlink(source, &final_dst, is_move, &resolution)
+                        .await
+                        .map_err(|error| {
+                            format!("{}: {error}", context.guidance.link_unsupported)
+                        })?;
+                    let install_receipt = if local_destination && !local_copy_overwrite {
+                        InstallReceipt::local(&final_dst, true)
+                    } else {
+                        None
+                    };
+                    evidence.applied(installed_path.clone());
+                    return Ok(TransferItemOutcome {
+                        bytes_completed: 0,
+                        applied: true,
+                        installed_path,
+                        undoable: (is_move && !local_destination) || install_receipt.is_some(),
+                        exact_move: None,
+                        install_receipt,
+                    });
+                }
+                if is_reparse_directory(&metadata) {
+                    return Err(context.guidance.link_unsupported.clone());
+                }
+                source_is_directory = Some(metadata.is_dir());
+            }
             if matches!(resolution, ConflictResolution::Overwrite) {
                 let dst = self.resolve_backend(&final_dst);
                 if is_google_drive_backend_id(&dst.backend_id) && source_is_directory.is_none() {
@@ -177,46 +214,11 @@ impl AppRuntime {
                     }
                 }
             }
-            // Past this point an installed symlink, directory, child or file may write to the
+            // Past this point a directory, child or file may write to the
             // destination. A cancellation from here on is never proof of a no-write replay.
             evidence.may_have_written();
             #[cfg(test)]
             tests::pause_admission(job_id, tests::AdmissionStage::AfterDestinationResolution).await;
-
-            match self
-                .transfer_local_symlink(source, &final_dst, is_move, &resolution)
-                .await?
-            {
-                SymlinkTransfer::Recreated => {
-                    let install_receipt = if local_destination && !local_copy_overwrite {
-                        InstallReceipt::local(&final_dst, true)
-                    } else {
-                        None
-                    };
-                    context.record_drive_move_file(source, None, None, None);
-                    evidence.applied(installed_path.clone());
-                    return Ok(TransferItemOutcome {
-                        bytes_completed: 0,
-                        applied: true,
-                        installed_path,
-                        undoable: (is_move && !local_destination) || install_receipt.is_some(),
-                        exact_move: None,
-                        install_receipt,
-                    });
-                }
-                SymlinkTransfer::LinksToAncestor => {
-                    // Nothing was copied; undoing it would target an unrelated destination.
-                    return Ok(TransferItemOutcome {
-                        bytes_completed: 0,
-                        applied: false,
-                        installed_path: None,
-                        undoable: false,
-                        exact_move: None,
-                        install_receipt: None,
-                    });
-                }
-                SymlinkTransfer::NotHandled => {}
-            }
 
             let is_directory = match source_is_directory {
                 Some(is_directory) => is_directory,
@@ -428,14 +430,6 @@ impl AppRuntime {
             } else {
                 context.drive_move_sources
             };
-            // A Drive copy may follow a directory symlink. Only the link belongs to
-            // this move, not the target entries visited by the recursive copy.
-            let source_is_link = move_sources.is_some()
-                && !self.is_virtual_display_path(&source.display_path)
-                && tokio::fs::symlink_metadata(src_path)
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .is_symlink();
             let new_journal = Mutex::default();
             let created_drive_objects = context.created_drive_objects.unwrap_or(&new_journal);
             let child_context = TransferExecutionContext {
@@ -450,7 +444,7 @@ impl AppRuntime {
                 drive_move_retry: None,
                 overwrites: context.overwrites,
                 created_drive_objects: is_drive_destination.then_some(created_drive_objects),
-                drive_move_sources: move_sources.filter(|_| !source_is_link),
+                drive_move_sources: move_sources,
                 drive_copy_source,
                 progress_tx: context.progress_tx,
                 control,
@@ -552,16 +546,7 @@ impl AppRuntime {
 
             if let Some(journal) = move_sources.filter(|_| all_children_applied) {
                 let mut journal = journal.lock().expect("Drive Move sources");
-                if source_is_link {
-                    journal.files.push(DriveMoveFile {
-                        source: source.clone(),
-                        destination: None,
-                        overwrite: None,
-                        source_etag: None,
-                    });
-                } else {
-                    journal.directories.push(source.clone());
-                }
+                journal.directories.push(source.clone());
             }
 
             let mut source_removed = true;

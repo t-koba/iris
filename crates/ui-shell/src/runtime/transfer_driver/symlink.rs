@@ -108,11 +108,3 @@ pub(super) fn remove_symlink_sync(path: &Path) -> std::io::Result<()> {
         result => result,
     }
 }
-
-/// Removes the link, never what it points to (Windows directory links need `remove_dir`).
-pub(super) async fn remove_symlink(path: &Path) -> std::io::Result<()> {
-    match tokio::fs::remove_file(path).await {
-        Err(error) if cfg!(windows) => tokio::fs::remove_dir(path).await.map_err(|_| error),
-        result => result,
-    }
-}

@@ -251,15 +251,6 @@ async fn canonicalize_destination(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-enum SymlinkTransfer {
-    /// Not a local symlink, or the destination cannot hold one: copy what it points to.
-    NotHandled,
-    /// The link itself was recreated at the destination.
-    Recreated,
-    /// Following it would copy an ancestor of itself, recursing without end.
-    LinksToAncestor,
-}
-
 impl ResolvedBackend {
     pub(super) fn is_webdav(&self) -> bool {
         (self.adapter.as_ref() as &dyn std::any::Any).is::<WebDavAdapter>()
@@ -341,71 +332,42 @@ impl AppRuntime {
         Ok(())
     }
 
-    /// Copies keep symlinks as symlinks where the destination can hold them, as `cp -a` and
-    /// Finder do. Following them would duplicate the target, and a link to an ancestor (Wine's
-    /// `dosdevices/z: -> /`) would copy the whole disk. Renames are left to the move path, which
-    /// moves the link itself.
+    /// A local link is an entry, never a request to transfer the target.
     async fn transfer_local_symlink(
         &self,
         source: &ObjectRef,
         destination: &Path,
         is_move: bool,
         resolution: &ConflictResolution,
-    ) -> Result<SymlinkTransfer, String> {
-        if self.is_virtual_display_path(&source.display_path) {
-            return Ok(SymlinkTransfer::NotHandled);
+    ) -> Result<(), String> {
+        let src = Path::new(&source.display_path);
+        if is_move {
+            let from = self.resolve_backend(src);
+            let to = self.resolve_backend(destination);
+            // Rename the entry, not the target. Let rename report a cross-device
+            // boundary instead of probing the filesystem of a followed link.
+            if from.backend_id != to.backend_id {
+                return Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices).to_string());
+            }
+            let src_ref = self.source_object_ref(source, &from)?;
+            let dst_ref = self.object_ref_for_path(destination, &to)?;
+            self.rename_move(
+                &from,
+                &src_ref,
+                &dst_ref,
+                &source.display_path,
+                destination,
+                resolution,
+            )
+            .await?;
+            return Ok(());
         }
-        let src_path = PathBuf::from(&source.display_path);
-        let is_symlink = tokio::fs::symlink_metadata(&src_path)
+        let (link, dst) = (src.to_path_buf(), destination.to_path_buf());
+        let overwrite = matches!(resolution, ConflictResolution::Overwrite);
+        tokio::task::spawn_blocking(move || recreate_symlink(&link, &dst, overwrite))
             .await
-            .is_ok_and(|metadata| metadata.file_type().is_symlink());
-        if !is_symlink {
-            return Ok(SymlinkTransfer::NotHandled);
-        }
-        let src_resolved = self.resolve_backend(&src_path);
-        let dst_resolved = self.resolve_backend(destination);
-        if is_move && self.same_backend(&src_path, &src_resolved, destination, &dst_resolved) {
-            return Ok(SymlinkTransfer::NotHandled);
-        }
-
-        if !self.is_virtual_display_path(destination.to_string_lossy().as_ref()) {
-            let (link, dst) = (src_path.clone(), destination.to_path_buf());
-            let overwrite = matches!(resolution, ConflictResolution::Overwrite);
-            let recreated =
-                tokio::task::spawn_blocking(move || recreate_symlink(&link, &dst, overwrite))
-                    .await
-                    .map_err(|error| error.to_string())?;
-            match recreated {
-                Ok(()) => {
-                    if is_move {
-                        remove_symlink(&src_path)
-                            .await
-                            .map_err(|error| error.to_string())?;
-                    }
-                    return Ok(SymlinkTransfer::Recreated);
-                }
-                // A conflict (including an entry appearing after preflight) is not a
-                // lack of symlink support: never fall back to copying through that entry.
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(error.to_string());
-                }
-                Err(error) => tracing::debug!(
-                    "destination cannot hold a symlink ({error}); copying its target instead"
-                ),
-            }
-        }
-
-        let target = tokio::fs::canonicalize(&src_path).await;
-        let parent = match src_path.parent() {
-            Some(parent) => tokio::fs::canonicalize(parent).await,
-            None => return Ok(SymlinkTransfer::NotHandled),
-        };
-        if let (Ok(target), Ok(parent)) = (target, parent) {
-            if parent.starts_with(&target) {
-                return Ok(SymlinkTransfer::LinksToAncestor);
-            }
-        }
-        Ok(SymlinkTransfer::NotHandled)
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
     }
 
     #[cfg(test)]

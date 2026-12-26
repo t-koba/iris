@@ -506,6 +506,7 @@ pub(crate) struct BackendErrorGuidance {
     unsupported: String,
     drive_source_move_unsupported: String,
     drive_existing_target_move_unsupported: String,
+    link_unsupported: String,
     cross_backend_move_unsupported: String,
     conflict: String,
     internal: String,
@@ -531,6 +532,7 @@ impl BackendErrorGuidance {
             drive_existing_target_move_unsupported: tr(
                 "backend-error-drive-existing-target-move-unsupported",
             ),
+            link_unsupported: tr("backend-error-link-unsupported"),
             cross_backend_move_unsupported: tr("backend-error-cross-backend-move-unsupported"),
             conflict: tr("backend-error-conflict"),
             internal: tr("backend-error-internal"),
@@ -795,8 +797,26 @@ fn persisted_task_id(job_id: &JobId, task_index: usize) -> TaskId {
 
 /// Bytes of the regular files under `path`, for progress totals. Symlinks are not followed, so a
 /// link back to an ancestor cannot make the walk endless.
+// Windows junctions can report a directory rather than a symbolic link.
+fn is_reparse_directory(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
 fn path_total_bytes(path: &Path) -> Option<u64> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
+    if is_reparse_directory(&metadata) {
+        return None;
+    }
     if !metadata.is_dir() {
         return Some(if metadata.is_file() {
             metadata.len()

@@ -354,11 +354,10 @@ impl AppRuntime {
             let metadata = tokio::fs::symlink_metadata(path)
                 .await
                 .map_err(|error| error.to_string())?;
-            let id = if metadata.is_symlink() {
-                get_local_stable_id(path)
-            } else {
-                get_stable_id_from_metadata(path, &metadata)
-            };
+            if metadata.is_symlink() || is_reparse_directory(&metadata) {
+                return Err(context.guidance.link_unsupported.clone());
+            }
+            let id = get_stable_id_from_metadata(path, &metadata);
             if metadata.is_dir() != is_directory || !id.is_ok_and(|id| id == object.key.stable_id) {
                 return Err("Drive Move source identity changed before deletion".into());
             }
@@ -386,7 +385,7 @@ impl AppRuntime {
                         ),
                     )
                     .await?;
-                } else if !metadata.is_symlink() {
+                } else {
                     return Err(
                         "Drive Move destination identity unavailable before deletion".into(),
                     );
@@ -397,8 +396,6 @@ impl AppRuntime {
             }
             let removed = if is_directory {
                 tokio::fs::remove_dir(path).await
-            } else if metadata.is_symlink() {
-                remove_symlink(path).await
             } else {
                 tokio::fs::remove_file(path).await
             };

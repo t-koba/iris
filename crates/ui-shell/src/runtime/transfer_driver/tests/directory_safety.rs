@@ -174,6 +174,48 @@ async fn remote_directory_destination_uses_backend_and_path_components() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn folder_upload_never_expands_a_link_to_private_siblings() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let shared = temp.path().join("shared");
+    let private = temp.path().join("private");
+    for dir in [&project, &shared, &private] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    std::fs::write(private.join("notes"), b"private").unwrap();
+    std::os::unix::fs::symlink("../private", project.join("link")).unwrap();
+    let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+    let id = BackendId("test:shared".into());
+    runtime.register_remote_backend(
+        id.clone(),
+        "shared".into(),
+        StableId("root".into()),
+        VolumeKind::OtherNetwork,
+        Arc::new(LocalFsAdapter::new(shared.clone(), id.clone())),
+    );
+    let destination = runtime.absolute_display_path(&id, "project");
+    let error = Arc::clone(&runtime)
+        .apply_pending_item(
+            JobId(1),
+            0,
+            PendingFileItem::new(local_ref(&project), destination),
+            false,
+            ConflictResolution::Overwrite,
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains(&runtime.backend_error_guidance().link_unsupported),
+        "{error:?}"
+    );
+    assert!(!shared.join("project/link").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn copying_a_folder_keeps_symlinks_and_does_not_follow_a_link_to_an_ancestor() {
     let source_root = tempfile::tempdir().expect("source tempdir");
     let destination_root = tempfile::tempdir().expect("destination tempdir");

@@ -223,11 +223,11 @@ fn batch_detects_directory_sources() {
         undoable: true,
     };
 
-    assert!(batch_source_is_directory(&directory_item));
-    assert!(!batch_source_is_directory(&file_item));
+    assert!(batch_source_requires_individual_transfer(&directory_item));
+    assert!(!batch_source_requires_individual_transfer(&file_item));
     assert!([directory_item, file_item]
         .iter()
-        .any(batch_source_is_directory));
+        .any(batch_source_requires_individual_transfer));
 }
 fn runtime_with_mapping(
     root: &Path,
