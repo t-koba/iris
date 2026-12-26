@@ -128,13 +128,15 @@ mod tests {
         };
 
         let left = vec![entry("remote:first"), entry("remote:second")];
-        let reversed = vec![entry("remote:second"), entry("remote:first")];
+        let mut reversed = vec![entry("remote:second"), entry("remote:first")];
 
         assert_eq!(directory_signature(&left), directory_signature(&reversed));
         assert_ne!(
             directory_signature(&left[..1]),
             directory_signature(&reversed[..1])
         );
+        reversed[0].is_dir = false;
+        assert_ne!(directory_signature(&left), directory_signature(&reversed));
     }
 
     #[tokio::test]

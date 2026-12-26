@@ -296,8 +296,7 @@ pub(super) fn apply_directory_entries(
         return Task::none();
     }
 
-    let previous_entries = state.pane(pane_idx).entries.clone();
-    invalidate_changed_thumbnail_entries(state, &previous_entries, &entries);
+    invalidate_changed_thumbnail_entries(state, pane_idx, &entries);
     {
         let pane = state.pane_mut(pane_idx);
         pane.replace_entries(entries);

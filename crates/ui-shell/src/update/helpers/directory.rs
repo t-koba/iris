@@ -21,10 +21,11 @@ async fn send_directory_batch(
         .is_ok()
 }
 
-type DirectorySignatureRow = (
-    String,
-    String,
-    String,
+type DirectorySignatureRow<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    (bool, bool, bool, bool),
     MetadataLevel,
     Option<u64>,
     Option<SystemTime>,
@@ -49,14 +50,20 @@ pub fn reset_pane_directory_state(state: &mut AppState, pane_idx: usize) {
     pane.set_filter_query(String::new());
 }
 
-pub fn directory_signature(entries: &[ListEntry]) -> Vec<DirectorySignatureRow> {
-    let mut signature: Vec<DirectorySignatureRow> = entries
+pub fn directory_signature(entries: &[ListEntry]) -> Vec<DirectorySignatureRow<'_>> {
+    let mut signature: Vec<_> = entries
         .iter()
         .map(|entry| {
             (
-                entry.object_ref.display_path.clone(),
-                entry.object_ref.key.backend_id.0.clone(),
-                entry.object_ref.key.stable_id.0.clone(),
+                entry.object_ref.display_path.as_str(),
+                entry.object_ref.key.backend_id.0.as_str(),
+                entry.object_ref.key.stable_id.0.as_str(),
+                (
+                    entry.is_dir,
+                    entry.is_symlink,
+                    entry.is_type_known,
+                    entry.is_inaccessible,
+                ),
                 entry.metadata_level,
                 entry.size,
                 entry.mtime,

@@ -1,12 +1,10 @@
 use iced::widget::image as iced_image;
 use iris_core_domain::memory_budget::MemoryBudgetPermit;
-use iris_core_domain::path_identity::equality_key;
 use iris_core_domain::types::list::ListEntry;
 use iris_core_domain::types::metadata::MediaMetadata;
 use iris_core_domain::types::object::ObjectKey;
 use iris_thumb_preview::scheduler::RequestPriority;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::time::SystemTime;
 
 pub const DEFAULT_THUMBNAIL_CACHE_LIMIT_BYTES: usize = 48 * 1024 * 1024;
@@ -64,36 +62,13 @@ impl EntryCacheStamp {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ThumbnailCacheKey {
     /// Backend and object identity keep canonically equivalent remote paths apart.
     pub object_key: ObjectKey,
     pub path: String,
     pub size: Option<u64>,
     pub mtime: Option<SystemTime>,
-}
-
-impl PartialEq for ThumbnailCacheKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.object_key == other.object_key
-            && self.size == other.size
-            && self.mtime == other.mtime
-            && equality_key(&self.path) == equality_key(&other.path)
-    }
-}
-
-impl Eq for ThumbnailCacheKey {}
-
-impl Hash for ThumbnailCacheKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (
-            &self.object_key,
-            equality_key(&self.path),
-            self.size,
-            self.mtime,
-        )
-            .hash(state);
-    }
 }
 
 impl ThumbnailCacheKey {
@@ -201,18 +176,6 @@ impl ThumbnailCacheLru {
         let key = self.head.clone()?;
         self.remove(&key);
         Some(key)
-    }
-
-    pub fn retain<F>(&mut self, mut keep: F)
-    where
-        F: FnMut(&ThumbnailCacheKey) -> bool,
-    {
-        let keys = self.keys().collect::<Vec<_>>();
-        for key in keys {
-            if !keep(&key) {
-                self.remove(&key);
-            }
-        }
     }
 
     pub fn keys(&self) -> ThumbnailCacheLruKeys<'_> {

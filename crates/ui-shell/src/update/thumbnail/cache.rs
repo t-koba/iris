@@ -1,5 +1,5 @@
 use super::*;
-use iris_core_domain::path_identity::equality_key;
+use std::collections::HashSet;
 
 fn remove_thumbnail_cache_entry(state: &mut AppState, key: &ThumbnailCacheKey) {
     if let Some(entry) = state.thumbnail_cache.remove(key) {
@@ -49,34 +49,38 @@ pub fn clear_thumbnail_cache(state: &mut AppState) {
 
 pub fn invalidate_changed_thumbnail_entries(
     state: &mut AppState,
-    previous_entries: &[ListEntry],
+    pane_idx: usize,
     new_entries: &[ListEntry],
 ) {
-    let new_keys_by_identity = new_entries
+    let previous = &state.pane(pane_idx).entries;
+    if previous.is_empty() || new_entries.is_empty() {
+        return;
+    }
+    // Path equality is byte exact, including on normalization-sensitive shares.
+    let revisions = new_entries
         .iter()
         .map(|entry| {
             (
-                (
-                    entry.object_ref.key.clone(),
-                    equality_key(&entry.object_ref.display_path),
-                ),
-                ThumbnailCacheKey::from_entry(entry),
+                (&entry.object_ref.key, &entry.object_ref.display_path),
+                (entry.size, entry.mtime, entry.is_dir, entry.is_symlink),
             )
         })
         .collect::<std::collections::HashMap<_, _>>();
-    let stale_keys = previous_entries
+    let stale_keys = previous
         .iter()
-        .filter_map(|entry| {
-            let previous_key = ThumbnailCacheKey::from_entry(entry);
-            new_keys_by_identity
-                .get(&(
-                    entry.object_ref.key.clone(),
-                    equality_key(&entry.object_ref.display_path),
-                ))
-                .filter(|new_key| **new_key != previous_key)
-                .map(|_| previous_key)
+        .filter(|entry| {
+            revisions
+                .get(&(&entry.object_ref.key, &entry.object_ref.display_path))
+                .is_some_and(|&stamp| {
+                    stamp != (entry.size, entry.mtime, entry.is_dir, entry.is_symlink)
+                })
         })
-        .collect::<std::collections::HashSet<_>>();
+        .map(ThumbnailCacheKey::from_entry)
+        .collect();
+    discard_thumbnails(state, stale_keys);
+}
+
+fn discard_thumbnails(state: &mut AppState, stale_keys: HashSet<ThumbnailCacheKey>) {
     if stale_keys.is_empty() {
         return;
     }
@@ -95,9 +99,6 @@ pub fn invalidate_changed_thumbnail_entries(
         .retain(|key, _| !stale_keys.contains(key));
     state
         .thumbnail_unsupported
-        .retain(|key| !stale_keys.contains(key));
-    state
-        .thumbnail_cache_lru
         .retain(|key| !stale_keys.contains(key));
     state
         .thumbnail_generation_queue
@@ -174,42 +175,36 @@ pub fn thumbnail_cache_key_is_current(state: &AppState, key: &ThumbnailCacheKey)
     })
 }
 
-fn current_thumbnail_keys(state: &AppState) -> std::collections::HashSet<ThumbnailCacheKey> {
-    state
-        .active_panes()
-        .into_iter()
-        .flat_map(|pane| pane.entries.iter())
-        .map(ThumbnailCacheKey::from_entry)
-        .collect()
-}
-
-/// Prunes the cache to the entries shown in any pane.
+/// Prunes the cache to the entries shown in any pane. Borrow listing keys;
+/// only stale work and cache entries need owned keys across the mutation.
 pub fn prune_thumbnail_cache(state: &mut AppState) {
-    let current = current_thumbnail_keys(state);
-    state
-        .thumbnail_inflight
-        .retain(|key, _| current.contains(key));
-    let stale_cache_keys = state
+    let mut stale = state
         .thumbnail_cache
         .keys()
-        .filter(|key| !current.contains(*key))
-        .cloned()
-        .collect::<Vec<_>>();
-    for key in stale_cache_keys {
-        remove_thumbnail_cache_entry(state, &key);
+        .chain(state.thumbnail_inflight.keys())
+        .chain(&state.thumbnail_unsupported)
+        .chain(&state.thumbnail_generation_queued)
+        .chain(&state.thumbnail_generation_queue)
+        .chain(state.thumbnail_generation_requests.keys())
+        .map(|key| ((&key.object_key, &key.path, key.size, key.mtime), key))
+        .collect::<std::collections::HashMap<_, _>>();
+    for entry in state
+        .active_panes()
+        .into_iter()
+        .flat_map(|pane| &pane.entries)
+    {
+        if stale.is_empty() {
+            break;
+        }
+        stale.remove(&(
+            &entry.object_ref.key,
+            &entry.object_ref.display_path,
+            entry.size,
+            entry.mtime,
+        ));
     }
-    state
-        .thumbnail_unsupported
-        .retain(|key| current.contains(key));
-    state
-        .thumbnail_generation_queued
-        .retain(|key| current.contains(key));
-    state
-        .thumbnail_generation_queue
-        .retain(|key| current.contains(key));
-    state
-        .thumbnail_generation_requests
-        .retain(|key, _| current.contains(key));
+    let stale = stale.into_values().cloned().collect();
+    discard_thumbnails(state, stale);
     state.thumbnail_schedulers.clear();
 }
 
@@ -433,11 +428,10 @@ mod tests {
             }
 
             let should_invalidate = new_path == "Café.jpg";
-            invalidate_changed_thumbnail_entries(
-                &mut state,
-                &[previous, distinct.clone(), other_path.clone()],
-                &[changed, distinct, other_path],
-            );
+            state
+                .pane_mut(0)
+                .replace_entries(vec![previous, distinct.clone(), other_path.clone()]);
+            invalidate_changed_thumbnail_entries(&mut state, 0, &[changed, distinct, other_path]);
 
             for key in keys {
                 let retained = key != &old_key || !should_invalidate;

@@ -36,7 +36,6 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
 
             if old_signature != new_signature {
                 let pane = state.pane(0);
-                let previous_entries = pane.entries.clone();
                 let selected_keys: Vec<_> = pane
                     .selected_indices
                     .iter()
@@ -47,7 +46,7 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
                     .and_then(|index| pane.entry_object_key(index).cloned());
                 let anchor_key = pane.selection_anchor_key.clone();
 
-                invalidate_changed_thumbnail_entries(state, &previous_entries, &entries);
+                invalidate_changed_thumbnail_entries(state, 0, &entries);
                 state.pane_mut(0).replace_entries(entries);
                 state.pane_mut(0).load_state = PaneLoadState::Loaded;
                 prune_thumbnail_cache(state);
