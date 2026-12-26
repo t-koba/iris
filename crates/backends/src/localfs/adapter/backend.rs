@@ -310,6 +310,12 @@ impl BackendAdapter for LocalFsAdapter {
                 control.check_cancelled()?;
             }
             let path = target.install_stream(&dst_path, &on_conflict, network_mount)?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(check) = &verification {
+                check
+                    .record_install()
+                    .map_err(|e| BackendError::Internal(Box::new(e)))?;
+            }
             Ok::<_, BackendError>((path, id))
         })
         .await

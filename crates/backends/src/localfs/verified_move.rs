@@ -22,6 +22,7 @@ pub struct VerifiedMove {
     // Keep the cleanup owner, not a second open file: NFS can leave a
     // .nfs entry if the private name is unlinked before the last close.
     verified: OnceLock<(WriteDestination, Metadata)>,
+    installed_change: OnceLock<(i64, i64)>,
 }
 
 pub(super) struct Readback {
@@ -125,6 +126,7 @@ impl VerifiedMove {
             downloaded: Default::default(),
             cancel,
             verified: OnceLock::new(),
+            installed_change: OnceLock::new(),
         })
     }
 
@@ -252,6 +254,19 @@ impl VerifiedMove {
         Ok(&self.verified.get().expect("just verified").0)
     }
 
+    // LINK and RENAME can themselves change ctime. Sample the held inode
+    // immediately after publication, before the relay can pause for Resume.
+    pub(super) fn record_install(&self) -> io::Result<()> {
+        let (target, _) = self
+            .verified
+            .get()
+            .ok_or_else(|| io::Error::other("missing verified stage"))?;
+        let meta = target.verification_file()?.metadata()?;
+        self.installed_change
+            .set((meta.ctime(), meta.ctime_nsec()))
+            .map_err(|_| io::Error::other("move already installed"))
+    }
+
     /// Only after the no-replace install has succeeded. An interrupted commit
     /// leaves the complete destination and never retries source disposition.
     pub fn finish(self, dst: &Path) -> io::Result<StableId> {
@@ -262,12 +277,14 @@ impl VerifiedMove {
         let id = get_stable_id_from_metadata(dst, &verified).map_err(io::Error::other)?;
         self.source.trash_if(|| {
             let installed = std::fs::symlink_metadata(dst)?;
+            let held = target.verification_file()?.metadata()?;
             if !installed.is_file()
                 || installed.dev() != verified.dev()
                 || installed.ino() != verified.ino()
                 || installed.len() != verified.len()
                 || installed.modified()? != verified.modified()?
-                || target.verification_file()?.metadata()?.nlink() == 0
+                || held.nlink() == 0
+                || self.installed_change.get() != Some(&(held.ctime(), held.ctime_nsec()))
             {
                 return Err(io::Error::other(
                     "verified destination changed; source retained",
