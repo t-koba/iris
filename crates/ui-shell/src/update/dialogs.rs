@@ -13,7 +13,7 @@ pub fn handle_dialog(state: &mut AppState, message: DialogMessage) -> Task<Messa
                 if state.pending_operation.as_ref().is_some_and(|p| {
                     p.job_id == prompt.job_id && p.next_index() == Some(prompt.index)
                 }) {
-                    return update(state, Message::AbortJob(prompt.job_id.clone()));
+                    return cancel_job_state(state, &prompt.job_id);
                 }
             }
         }

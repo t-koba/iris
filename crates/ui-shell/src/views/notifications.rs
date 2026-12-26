@@ -1,5 +1,5 @@
 use crate::i18n::tr;
-use crate::messages::{JobMessage, Message};
+use crate::messages::Message;
 use crate::state::{Notification, NotificationAction, NotificationSeverity};
 use crate::views::theme;
 use iced::widget::{button, column, container, row, text, Column};
@@ -25,62 +25,48 @@ fn view_notification_toast(notification: &Notification) -> Element<'_, Message> 
     let mut content = column![].spacing(4);
 
     let badge: Element<'_, Message> = theme::severity_badge(&notification.severity);
-    let title_row = row![
+    let mut title_row = row![
         badge,
         text(&notification.title).size(12),
-        iced::widget::space::horizontal(),
-        button(text(tr("common-close")).size(10))
-            .on_press(Message::DismissNotification(notification.id))
-            .padding(2)
-            .style(button::text),
+        iced::widget::space::horizontal()
     ]
     .spacing(4)
     .align_y(iced::Alignment::Center);
-
+    // A failed transfer cannot continue without one of these decisions.
+    let needs_choice = notification
+        .actions
+        .iter()
+        .any(NotificationAction::requires_user_decision);
+    if !needs_choice {
+        title_row = title_row.push(
+            button(text(tr("common-close")).size(10))
+                .on_press(Message::DismissNotification(notification.id))
+                .padding(2)
+                .style(button::text),
+        );
+    }
     content = content.push(title_row);
-
     if !notification.message.is_empty() {
         content = content.push(text(&notification.message).size(11));
     }
-
-    if !notification.actions.is_empty() {
-        let mut action_row = iced::widget::Row::new().spacing(4);
-        let mut has_actions = false;
+    if needs_choice {
+        let mut actions = iced::widget::Row::new().spacing(4);
         for action in &notification.actions {
-            match action {
-                NotificationAction::Dismiss => {
-                    // The close button is already shown.
-                }
-                NotificationAction::Retry(job_id) => {
-                    action_row = action_row.push(
-                        button(text(tr("action-retry")).size(10))
-                            .on_press(JobMessage::Retry(job_id.clone()).into())
-                            .padding(4),
-                    );
-                    has_actions = true;
-                }
-                NotificationAction::SkipAndContinue(job_id) => {
-                    action_row = action_row.push(
-                        button(text(tr("action-skip")).size(10))
-                            .on_press(Message::SkipError(job_id.clone()))
-                            .padding(4),
-                    );
-                    has_actions = true;
-                }
-                NotificationAction::AbortAll(job_id) => {
-                    action_row = action_row.push(
-                        button(text(tr("action-abort")).size(10))
-                            .on_press(Message::AbortJob(job_id.clone()))
-                            .padding(4)
-                            .style(button::danger),
-                    );
-                    has_actions = true;
-                }
+            let label = match action {
+                NotificationAction::Dismiss => continue,
+                NotificationAction::Retry(_) => "action-retry",
+                NotificationAction::SkipAndContinue(_) => "action-skip",
+                NotificationAction::AbortAll(_) => "action-abort",
+            };
+            let mut choice = button(text(tr(label)).size(10))
+                .on_press(Message::NotificationChoice(notification.id, action.clone()))
+                .padding(4);
+            if matches!(action, NotificationAction::AbortAll(_)) {
+                choice = choice.style(button::danger);
             }
+            actions = actions.push(choice);
         }
-        if has_actions {
-            content = content.push(action_row);
-        }
+        content = content.push(actions);
     }
 
     let style = severity_style(&notification.severity);

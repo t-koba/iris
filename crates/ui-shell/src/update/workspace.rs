@@ -304,11 +304,25 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         Message::PruneExpiredNotifications => {
             state.remove_expired_notifications();
         }
-        Message::SkipError(job_id) => {
-            return resolve_failed_items(state, &job_id, false);
-        }
-        Message::AbortJob(job_id) => {
-            return cancel_job_state(state, &job_id);
+        Message::NotificationChoice(id, action) => {
+            use crate::state::NotificationAction;
+            if !state
+                .notifications
+                .iter()
+                .any(|n| n.id == id && n.actions.contains(&action))
+            {
+                return Task::none();
+            }
+            return match action {
+                NotificationAction::Retry(job_id) => {
+                    jobs::handle(state, crate::messages::JobMessage::Retry(job_id))
+                }
+                NotificationAction::SkipAndContinue(job_id) => {
+                    resolve_failed_items(state, &job_id, false)
+                }
+                NotificationAction::AbortAll(job_id) => cancel_job_state(state, &job_id),
+                NotificationAction::Dismiss => Task::none(),
+            };
         }
         Message::SetPreviewPosition(position) => {
             state.preview_position = position;

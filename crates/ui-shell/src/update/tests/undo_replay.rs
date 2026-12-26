@@ -1,4 +1,5 @@
 use super::*;
+use crate::messages::JobMessage;
 
 fn replay_transfer_with_second_item(
     push_redo: bool,
@@ -160,7 +161,7 @@ fn failed_undo_job_persistence_restores_undo_entry() {
 
     let task = update(
         &mut state,
-        Message::Job(crate::messages::JobMessage::PersistenceFailed(job_id)),
+        Message::Job(JobMessage::PersistenceFailed(job_id)),
     );
 
     assert_eq!(task.units(), 0);
@@ -177,7 +178,7 @@ fn failed_redo_job_persistence_restores_redo_entry() {
 
     let task = update(
         &mut state,
-        Message::Job(crate::messages::JobMessage::PersistenceFailed(job_id)),
+        Message::Job(JobMessage::PersistenceFailed(job_id)),
     );
 
     assert_eq!(task.units(), 0);
@@ -579,7 +580,7 @@ fn aborting_failed_undo_replay_keeps_it_undoable() {
     let op = replay_op();
     let (mut state, job_id) = replay_that_fails_before_writing(op.clone(), true);
 
-    let _ = update(&mut state, Message::AbortJob(job_id));
+    let _ = update(&mut state, JobMessage::Cancel(job_id).into());
 
     assert!(state.pending_operation.is_none());
     assert_eq!(state.undo_journal.pop_undo(), Some(op));
@@ -591,7 +592,7 @@ fn aborting_failed_redo_replay_keeps_it_redoable() {
     let op = replay_op();
     let (mut state, job_id) = replay_that_fails_before_writing(op.clone(), false);
 
-    let _ = update(&mut state, Message::AbortJob(job_id));
+    let _ = update(&mut state, JobMessage::Cancel(job_id).into());
 
     assert!(state.pending_operation.is_none());
     assert_eq!(state.undo_journal.pop_redo(), Some(op));
@@ -603,10 +604,7 @@ fn canceling_failed_undo_replay_keeps_it_undoable() {
     let op = replay_op();
     let (mut state, job_id) = replay_that_fails_before_writing(op.clone(), true);
 
-    let _ = update(
-        &mut state,
-        Message::Job(crate::messages::JobMessage::Cancel(job_id)),
-    );
+    let _ = update(&mut state, Message::Job(JobMessage::Cancel(job_id)));
 
     assert!(state.pending_operation.is_none());
     assert_eq!(state.undo_journal.pop_undo(), Some(op));
@@ -621,7 +619,7 @@ fn abort_keeps_replay_while_a_transfer_outcome_is_unknown() {
     let _ = process_pending_operation(&mut state);
     assert_eq!(state.pending_operation.as_ref().unwrap().in_flight, 2);
 
-    let _ = update(&mut state, Message::AbortJob(job_id));
+    let _ = update(&mut state, JobMessage::Cancel(job_id).into());
 
     assert!(state.pending_operation.is_none());
     assert!(!state.undo_journal.can_undo());
@@ -713,7 +711,7 @@ async fn applied_transfer_completion_withheld_until_abort_leaves_replay_stacks_e
     assert_eq!(std::fs::read(&destination).unwrap(), b"real payload");
     assert!(matches!(completion, Message::PendingItemCompleted(..)));
 
-    let _ = update(&mut state, Message::AbortJob(job_id));
+    let _ = update(&mut state, JobMessage::Cancel(job_id).into());
     let _ = update(&mut state, completion);
 
     assert!(state.pending_operation.is_none());
@@ -860,12 +858,16 @@ fn abort_after_skip_and_failure_without_writes_keeps_whole_replay() {
         &mut state,
         Message::PendingItemCompleted(job_id.clone(), 0, 0, Err("disk full".into())),
     );
-    let _ = update(&mut state, Message::SkipError(job_id.clone()));
+    let skip = Message::NotificationChoice(
+        state.notifications.last().unwrap().id,
+        crate::state::NotificationAction::SkipAndContinue(job_id.clone()),
+    );
+    let _ = update(&mut state, skip);
     let _ = update(
         &mut state,
         Message::PendingItemCompleted(job_id.clone(), 1, 0, Err("disk full".into())),
     );
-    let _ = update(&mut state, Message::AbortJob(job_id));
+    let _ = update(&mut state, JobMessage::Cancel(job_id).into());
 
     assert!(state.pending_operation.is_none());
     let restored = state
@@ -912,7 +914,7 @@ fn aborting_partly_applied_undo_replay_journals_only_confirmed_install() {
         Message::PendingItemCompleted(job_id.clone(), 1, 0, Err("disk full".into())),
     );
 
-    let _ = update(&mut state, Message::AbortJob(job_id));
+    let _ = update(&mut state, JobMessage::Cancel(job_id).into());
 
     assert!(state.pending_operation.is_none());
     let redo = state.undo_journal.pop_redo().expect("confirmed install");
@@ -955,7 +957,7 @@ fn aborting_partly_applied_redo_replay_journals_only_confirmed_install() {
         Message::PendingItemCompleted(job_id.clone(), 1, 0, Err("disk full".into())),
     );
 
-    let _ = update(&mut state, Message::AbortJob(job_id));
+    let _ = update(&mut state, JobMessage::Cancel(job_id).into());
 
     assert!(state.pending_operation.is_none());
     let undo = state.undo_journal.pop_undo().expect("confirmed install");

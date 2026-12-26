@@ -333,8 +333,7 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         | Message::PreviewLoaded(..)
         | Message::DismissNotification(..)
         | Message::PruneExpiredNotifications
-        | Message::SkipError(..)
-        | Message::AbortJob(..)
+        | Message::NotificationChoice(..)
         | Message::SetPreviewPosition(..)
         | Message::SetPropertiesPosition(..)
         | Message::FolderStatsLoaded(..)

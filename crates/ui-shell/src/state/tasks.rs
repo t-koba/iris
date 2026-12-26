@@ -366,7 +366,7 @@ pub enum NotificationSeverity {
     Error,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum NotificationAction {
     Dismiss,
     Retry(JobId),
@@ -386,12 +386,7 @@ impl NotificationAction {
     }
 
     pub fn requires_user_decision(&self) -> bool {
-        matches!(
-            self,
-            NotificationAction::Retry(_)
-                | NotificationAction::SkipAndContinue(_)
-                | NotificationAction::AbortAll(_)
-        )
+        self.job_id().is_some()
     }
 }
 

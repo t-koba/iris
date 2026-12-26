@@ -1,4 +1,5 @@
 use super::*;
+use crate::messages::JobMessage;
 use crate::test_support::push_test_job;
 
 #[test]
@@ -32,7 +33,7 @@ fn job_persistence_failure_does_not_start_the_pending_transfer() {
 
     let task = update(
         &mut state,
-        Message::Job(crate::messages::JobMessage::PersistenceFailed(job_id)),
+        Message::Job(JobMessage::PersistenceFailed(job_id)),
     );
 
     assert_eq!(task.units(), 0);
@@ -46,7 +47,6 @@ fn job_persistence_failure_does_not_start_the_pending_transfer() {
 
 #[test]
 fn queued_events_cannot_restart_a_paused_or_canceled_transfer() {
-    use crate::messages::JobMessage;
     let mut state = AppState::default();
     let id = running_transfer(&mut state, 1, 1);
     state.pending_operation.as_mut().unwrap().persisted = false;
@@ -77,7 +77,7 @@ fn live_bytes_are_not_counted_again_when_files_finish() {
     let progress = ProgressInfo::single_file(15, None, false);
     let _ = update(
         &mut state,
-        crate::messages::JobMessage::RuntimeProgress(id.clone(), progress).into(),
+        JobMessage::RuntimeProgress(id.clone(), progress).into(),
     );
     for index in 0..2 {
         let _ = update(
@@ -158,7 +158,7 @@ async fn cancel_after_install_before_ui_delivery_keeps_the_receipt() {
         Some(PendingUndoAction::RecordTransfer),
     )
     .await;
-    let cancel = update(&mut state, Message::AbortJob(id));
+    let cancel = update(&mut state, JobMessage::Cancel(id).into());
     drain_completion_tasks(cancel, &mut state).await;
     assert!(!state.undo_journal.can_undo());
     drain_completion_tasks(update(&mut state, completion), &mut state).await;
@@ -191,10 +191,7 @@ async fn cancel_keeps_only_confirmed_installs_in_undo() {
             }),
         ),
     );
-    let cancel = update(
-        &mut state,
-        Message::Job(crate::messages::JobMessage::Cancel(id)),
-    );
+    let cancel = update(&mut state, Message::Job(JobMessage::Cancel(id)));
     drain_completion_tasks(cancel, &mut state).await;
     let undo = state.undo_journal.peek_undo().unwrap();
     assert_eq!(undo.items.len(), 1);
@@ -410,8 +407,8 @@ async fn drain_completion_tasks(task: Task<Message>, state: &mut AppState) {
                 continue;
             };
             match message {
-                Message::Job(crate::messages::JobMessage::ResumeReady(..))
-                | Message::Job(crate::messages::JobMessage::Persisted(_))
+                Message::Job(JobMessage::ResumeReady(..))
+                | Message::Job(JobMessage::Persisted(_))
                 | Message::ConflictCheckCompleted(..)
                 | Message::PendingItemCompleted(..)
                 | Message::RecordUndoOp { .. } => tasks.push(update(state, message)),
@@ -523,7 +520,7 @@ async fn absent_conflict_check_cannot_authorize_a_later_overwrite() {
     assert!(results
         .iter()
         .any(|m| matches!(m, Message::PendingItemCompleted(_, _, _, Err(_)))));
-    drop(update(&mut state, Message::AbortJob(job)));
+    drop(update(&mut state, JobMessage::Cancel(job).into()));
 }
 
 #[test]
@@ -597,7 +594,11 @@ fn skip_after_a_failure_skips_the_failed_file_not_the_next_one() {
     assert_eq!((pending.in_flight, pending.current_index), (0, 2));
     assert_eq!(state.notifications.len(), 1);
 
-    let _ = update(&mut state, Message::SkipError(job_id));
+    let skip = Message::NotificationChoice(
+        state.notifications.last().unwrap().id,
+        crate::state::NotificationAction::SkipAndContinue(job_id.clone()),
+    );
+    let _ = update(&mut state, skip.clone());
 
     let pending = state.pending_operation.as_ref().expect("pending");
     assert!(pending.failed.is_empty());
@@ -608,6 +609,14 @@ fn skip_after_a_failure_skips_the_failed_file_not_the_next_one() {
         state.notifications.is_empty(),
         "the decision is no longer offered"
     );
+    // A second press from the first notice must not skip a later failure.
+    let _ = update(
+        &mut state,
+        Message::PendingItemCompleted(job_id, 2, 0, Err("disk full".into())),
+    );
+    let _ = update(&mut state, skip);
+    assert_eq!(state.jobs[0].state, JobState::Failed);
+    assert_eq!(state.pending_operation.as_ref().unwrap().failed, vec![2]);
 }
 
 #[test]
@@ -620,10 +629,7 @@ fn retry_after_a_failure_starts_the_failed_file_again_first() {
         Message::PendingItemCompleted(job_id.clone(), 0, 0, Err("timeout".into())),
     );
 
-    let _ = update(
-        &mut state,
-        crate::messages::JobMessage::Retry(job_id.clone()).into(),
-    );
+    let _ = update(&mut state, JobMessage::Retry(job_id.clone()).into());
 
     let pending = state.pending_operation.as_ref().expect("pending");
     assert!(pending.failed.is_empty() && pending.retry.is_empty());
@@ -690,7 +696,11 @@ fn skip_after_a_failed_conflict_check_moves_past_that_file() {
         &mut state,
         Message::ConflictCheckCompleted(job_id.clone(), 0, Err("unreachable".to_string())),
     );
-    let _ = update(&mut state, Message::SkipError(job_id.clone()));
+    let skip = Message::NotificationChoice(
+        state.notifications.last().unwrap().id,
+        crate::state::NotificationAction::SkipAndContinue(job_id.clone()),
+    );
+    let _ = update(&mut state, skip);
 
     // The next conflict check is for file 1, not file 0 again.
     let pending = state.pending_operation.as_ref().expect("pending");
@@ -1039,10 +1049,7 @@ async fn renamed_conflict_destination_is_journaled_and_undone() {
     );
     let mut conflict_check = Task::none();
     for message in collect_task_messages(start).await {
-        if matches!(
-            message,
-            Message::Job(crate::messages::JobMessage::Persisted(_))
-        ) {
+        if matches!(message, Message::Job(JobMessage::Persisted(_))) {
             conflict_check = update(&mut state, message);
         }
     }
@@ -1111,7 +1118,7 @@ async fn renamed_conflict_destination_is_journaled_and_undone() {
     push_test_job(&mut restarted, job_id.clone(), JobState::Paused, Some(1));
     let resumed = update(
         &mut restarted,
-        Message::Job(crate::messages::JobMessage::Resume(job_id.clone())),
+        Message::Job(JobMessage::Resume(job_id.clone())),
     );
     drain_completion_tasks(resumed, &mut restarted).await;
     assert_eq!(
@@ -1179,12 +1186,7 @@ async fn check_restarted_transfer(is_move: bool) {
     let persisted = collect_task_messages(start)
         .await
         .into_iter()
-        .find(|message| {
-            matches!(
-                message,
-                Message::Job(crate::messages::JobMessage::Persisted(_))
-            )
-        })
+        .find(|message| matches!(message, Message::Job(JobMessage::Persisted(_))))
         .expect("persisted job");
     let conflict_check = update(&mut state, persisted);
     let checked = collect_task_messages(conflict_check)
@@ -1225,10 +1227,7 @@ async fn check_restarted_transfer(is_move: bool) {
     // real reader, and the remaining item finishes there.
     let mut state = AppState::default();
     push_test_job(&mut state, job_id.clone(), JobState::Paused, Some(2));
-    let resumed = update(
-        &mut state,
-        Message::Job(crate::messages::JobMessage::Resume(job_id.clone())),
-    );
+    let resumed = update(&mut state, Message::Job(JobMessage::Resume(job_id.clone())));
     drain_completion_tasks(resumed, &mut state).await;
 
     assert!(state.pending_operation.is_none(), "the job completed");
@@ -1345,10 +1344,7 @@ async fn restarted_merged_directory_copy_stays_out_of_undo() {
 
     let mut state = AppState::default();
     push_test_job(&mut state, job_id.clone(), JobState::Paused, Some(1));
-    let resumed = update(
-        &mut state,
-        Message::Job(crate::messages::JobMessage::Resume(job_id)),
-    );
+    let resumed = update(&mut state, Message::Job(JobMessage::Resume(job_id)));
     drain_completion_tasks(resumed, &mut state).await;
 
     assert!(

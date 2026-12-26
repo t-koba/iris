@@ -485,8 +485,7 @@ pub enum Message {
     LayoutConfigSaved(Result<(), String>),
 
     DismissNotification(u64),
-    SkipError(JobId),
-    AbortJob(JobId),
+    NotificationChoice(u64, crate::state::NotificationAction),
 
     ThumbnailReady(ThumbnailCacheKey, ThumbnailData),
     ThumbnailFailed(ThumbnailCacheKey),
