@@ -378,12 +378,15 @@ fn test_load_incomplete_jobs() {
 
     let mut completed_job = make_test_job();
     completed_job.id = JobId(2);
-    completed_job.state = JobState::Completed;
+
     completed_job.tasks[0].id = TaskId(3);
     completed_job.tasks[0].job_id = JobId(2);
     completed_job.tasks[1].id = TaskId(4);
     completed_job.tasks[1].job_id = JobId(2);
     repo.save_job(&completed_job).unwrap();
+    repo.update_job_state(&completed_job.id, &JobState::Completed, "now")
+        .unwrap();
+    assert_eq!(repo.job_ids().unwrap(), vec![(job.id.clone(), false)]);
 
     let incomplete = repo.load_all_incomplete_jobs().unwrap();
     assert_eq!(incomplete.len(), 1);
@@ -720,13 +723,17 @@ fn test_multipart_upload_round_trip_and_cleanup() {
     );
     upload.cleanup_pending = true;
     repo.save_multipart_upload(&upload).unwrap();
+    repo.update_job_state(&upload.job_id, &JobState::Canceled, "now")
+        .unwrap();
     drop(repo);
     let repo = JobStoreRepository::open(&path).unwrap();
     assert_eq!(
         repo.load_multipart_upload(&JobId(1), 3).unwrap(),
         Some(upload)
     );
+    assert!(repo.load_all_incomplete_jobs().unwrap().is_empty());
     repo.remove_multipart_upload(&JobId(1), 3).unwrap();
+    assert!(repo.job_ids().unwrap().is_empty());
     assert!(repo.load_multipart_upload(&JobId(1), 3).unwrap().is_none());
 }
 

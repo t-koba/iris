@@ -324,32 +324,21 @@ impl JobStoreRepository {
         Ok(page)
     }
 
-    /// Finished (completed or canceled) jobs cannot be resumed, so saving one deletes it.
     pub fn save_job(&self, job: &PersistedJob) -> Result<(), JobStoreError> {
         if matches!(job.state, JobState::Completed | JobState::Canceled) {
-            let tx = rusqlite::Transaction::new_unchecked(
-                &self.conn,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            self.cleanup_range_sessions(&job.id)?;
-            self.conn.execute(
-                "DELETE FROM persisted_jobs WHERE id = ?1",
-                [job.id.0 as i64],
-            )?;
-            tx.commit()?;
-            debug!(job_id = job.id.0, "jobstore.delete_finished_job");
-            return Ok(());
+            return self.update_job_state(&job.id, &job.state, &job.updated_at);
         }
         let tx = self.conn.unchecked_transaction()?;
 
-        tx.execute(
+        let saved = tx.execute(
             "INSERT INTO persisted_jobs (id, state, created_at, updated_at, description, retained_move)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (id) DO UPDATE SET
                 state = excluded.state,
                 updated_at = excluded.updated_at,
                 description = excluded.description,
-                retained_move = excluded.retained_move",
+                retained_move = excluded.retained_move
+             WHERE persisted_jobs.state NOT IN ('Completed','Canceled')",
             rusqlite::params![
                 job.id.0 as i64,
                 job_state_to_str(&job.state),
@@ -360,6 +349,9 @@ impl JobStoreRepository {
             ],
         )?;
 
+        if saved == 0 {
+            return Err(std::io::Error::other("job ID reserved for transfer cleanup").into());
+        }
         for task in &job.tasks {
             tx.execute(
                 "INSERT INTO persisted_tasks (id, job_id, kind, state, src_backend, src_stable_id, src_display_path, dst_backend, dst_stable_id, dst_display_path, installed_path, bytes_total, bytes_completed, error_message, replay_source)
@@ -402,7 +394,7 @@ impl JobStoreRepository {
     pub fn load_job(&self, job_id: &JobId) -> Result<Option<PersistedJob>, JobStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT state, created_at, updated_at, description, retained_move
-             FROM persisted_jobs WHERE id = ?1",
+             FROM persisted_jobs WHERE id = ?1 AND state NOT IN ('Completed','Canceled')",
         )?;
 
         let job_result = stmt.query_row(rusqlite::params![job_id.0 as i64], |row| {
@@ -428,9 +420,13 @@ impl JobStoreRepository {
         Ok(Some(job))
     }
 
-    pub(crate) fn job_ids(&self) -> Result<Vec<JobId>, JobStoreError> {
-        let mut stmt = self.conn.prepare("SELECT id FROM persisted_jobs")?;
-        let ids = stmt.query_map([], |row| row.get::<_, i64>(0).map(|id| JobId(id as u64)))?;
+    pub(crate) fn job_ids(&self) -> Result<Vec<(JobId, bool)>, JobStoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, state IN ('Completed','Canceled') FROM persisted_jobs")?;
+        let ids = stmt.query_map([], |row| {
+            Ok((JobId(row.get::<_, i64>(0)? as u64), row.get(1)?))
+        })?;
         Ok(ids.collect::<Result<_, _>>()?)
     }
 
@@ -444,7 +440,7 @@ impl JobStoreRepository {
     ) -> Result<Vec<PersistedJob>, JobStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, state, created_at, updated_at, description, retained_move
-             FROM persisted_jobs",
+             FROM persisted_jobs WHERE state NOT IN ('Completed','Canceled')",
         )?;
 
         let job_rows = stmt.query_map([], |row| {
@@ -534,23 +530,39 @@ impl JobStoreRepository {
         state: &JobState,
         updated_at: &str,
     ) -> Result<(), JobStoreError> {
+        // Commit the stop decision before cleanup. Even a locked or replaced
+        // stage must never turn Cancel into Resume on the next launch.
+        self.conn.execute(
+            "UPDATE persisted_jobs SET state = ?1, updated_at = ?2 WHERE id = ?3
+             AND state NOT IN ('Completed','Canceled')",
+            rusqlite::params![job_state_to_str(state), updated_at, job_id.0 as i64],
+        )?;
+        if matches!(state, JobState::Completed | JobState::Canceled) {
+            self.retire_finished(job_id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retire_finished(&self, job_id: &JobId) -> Result<(), JobStoreError> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        if matches!(state, JobState::Completed | JobState::Canceled) {
-            self.cleanup_range_sessions(job_id)?;
-        }
-        self.conn.execute(
-            "UPDATE persisted_jobs SET state = ?1, updated_at = ?2 WHERE id = ?3",
-            rusqlite::params![job_state_to_str(state), updated_at, job_id.0 as i64],
-        )?;
+        self.cleanup_range_sessions(job_id)?;
+        self.prune_finished(job_id)?;
         tx.commit()?;
-        debug!(
-            job_id = job_id.0,
-            state = ?state,
-            "jobstore.update_job_state"
-        );
+        Ok(())
+    }
+
+    // A multipart upload can still need a remote abort. Never cascade the
+    // last handle to that session or the proof for an owned range stage.
+    fn prune_finished(&self, job: &JobId) -> Result<(), JobStoreError> {
+        self.conn.execute(
+            "DELETE FROM persisted_jobs WHERE id = ?1 AND state IN ('Completed','Canceled')
+             AND NOT EXISTS (SELECT 1 FROM persisted_multipart_uploads WHERE job_id = ?1)
+             AND NOT EXISTS (SELECT 1 FROM persisted_range_sessions WHERE job_id = ?1)",
+            [job.0 as i64],
+        )?;
         Ok(())
     }
 
@@ -683,10 +695,13 @@ impl JobStoreRepository {
         job_id: &JobId,
         entry_index: u64,
     ) -> Result<(), JobStoreError> {
+        let tx = self.conn.unchecked_transaction()?;
         self.conn.execute(
             "DELETE FROM persisted_multipart_uploads WHERE job_id = ?1 AND entry_index = ?2",
             rusqlite::params![job_id.0 as i64, entry_index as i64],
         )?;
+        self.prune_finished(job_id)?;
+        tx.commit()?;
         Ok(())
     }
 

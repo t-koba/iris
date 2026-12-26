@@ -256,6 +256,7 @@ impl JobStoreRepository {
             }
         }
         self.cleanup_range_session(job_id, entry_index)?;
+        self.prune_finished(job_id)?;
         tx.commit()?;
         Ok(())
     }

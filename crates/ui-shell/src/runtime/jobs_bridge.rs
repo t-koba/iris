@@ -795,15 +795,14 @@ mod tests {
             .unwrap()
             .expect("replacement is stored");
         assert!(retained, "the replacement keeps the retained flag");
-        // The store row is kept but marked canceled, so a restart cannot
-        // resurrect the superseded job as an ordinary transfer.
         runtime.job_store.flush().unwrap();
-        let superseded = runtime
-            .job_store
-            .load_job(&old_id)
+        assert!(runtime
+            .restore_pending_operation(&old_id)
             .unwrap()
-            .expect("superseded row");
-        assert_eq!(superseded.state, JobState::Canceled);
+            .is_none());
+        let restored = runtime.restore_jobs().unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, new_id);
     }
 
     #[test]

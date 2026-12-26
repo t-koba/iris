@@ -339,7 +339,9 @@ missing-source or permission failures remove staging and session/chunk rows.
 Explicit session abandonment and job deletion also remove owned staging before
 removing its journal; a live owner or identity mismatch refuses cleanup and keeps
 the journal for diagnosis. Marking a job completed or canceled cleans remaining sessions.
-Saving a finished job deletes it; a cancellation token alone does not delete a job.
+Finished jobs cannot resume. The journal records completion or cancellation before
+cleanup and removes the job once no range stage or multipart upload needs its
+identity. A cancellation token alone does not delete a job.
 If installation was interrupted after moving staging, missing stage data or metadata
 permits read-only recovery only when the final path opens as the journal's exact
 recorded OS file identity. Path, length, timestamps and matching bytes alone never

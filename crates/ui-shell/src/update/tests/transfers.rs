@@ -1013,14 +1013,10 @@ async fn skipped_conflict_destination_stays_out_of_undo() {
     assert_eq!(undo.items.len(), 1, "only the applied copy is undoable");
     assert_eq!(undo.items[0].source_path, empty_source);
     assert_eq!(undo.items[0].destination_path, empty_destination);
-    let runtime = app_runtime();
     assert_eq!(
-        runtime.persisted_task_state(&job_id, 0),
-        Some(TaskState::Completed)
-    );
-    assert_eq!(
-        runtime.persisted_task_state(&job_id, 1),
-        Some(TaskState::Skipped)
+        app_runtime().persisted_task_state(&job_id, 0),
+        None,
+        "finished work leaves no resumable tasks"
     );
 }
 

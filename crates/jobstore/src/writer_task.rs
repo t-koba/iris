@@ -124,7 +124,10 @@ const SLOT_SIZE: u64 = 1 << 32;
 const SLOT_COUNT: u64 = i64::MAX as u64 / TASKS_PER_JOB / SLOT_SIZE;
 
 #[derive(Default)]
-struct JobSlots(BTreeMap<u64, File>);
+struct JobSlots {
+    locks: BTreeMap<u64, File>,
+    allocated_through: u64,
+}
 
 impl JobSlots {
     fn claim(repo: &JobStoreRepository) -> Result<Self, JobStoreError> {
@@ -136,7 +139,7 @@ impl JobSlots {
         let mut candidates = repo
             .job_ids()?
             .into_iter()
-            .map(|id| id.0 / SLOT_SIZE)
+            .map(|(id, _)| id.0 / SLOT_SIZE)
             .collect::<std::collections::BTreeSet<_>>();
         let mut slots = BTreeMap::new();
         for slot in 0..SLOT_COUNT {
@@ -167,11 +170,27 @@ impl JobSlots {
         if slots.is_empty() || !candidates.is_empty() {
             return Err(std::io::Error::other("no usable journal slot").into());
         }
-        Ok(Self(slots))
+        // Cleanup-only rows are not in the UI's job list. Reserve their IDs
+        // from a fresh read after the slot lock excludes other writers.
+        let slot = *slots.first_key_value().unwrap().0;
+        let mut allocated_through = slot * SLOT_SIZE;
+        for (id, finished) in repo.job_ids()? {
+            let owner = id.0 / SLOT_SIZE;
+            if owner == slot {
+                allocated_through = allocated_through.max(id.0);
+            }
+            if finished && slots.contains_key(&owner) && repo.retire_finished(&id).is_err() {
+                warn!(job_id = id.0, "retained finished transfer for cleanup");
+            }
+        }
+        Ok(Self {
+            locks: slots,
+            allocated_through,
+        })
     }
 
     fn owns(&self, id: &JobId) -> bool {
-        self.0.is_empty() || self.0.contains_key(&(id.0 / SLOT_SIZE))
+        self.locks.is_empty() || self.locks.contains_key(&(id.0 / SLOT_SIZE))
     }
 
     fn check(&self, id: &JobId) -> Result<(), JobStoreError> {
@@ -286,12 +305,11 @@ impl JobStore {
     /// Allocate within the first owned slot. The caller supplies all restored
     /// and newly issued jobs, including those not yet committed by the writer.
     pub fn next_job_id<'a>(&self, jobs: impl Iterator<Item = &'a JobId>) -> Option<JobId> {
-        let slot = self.slots.0.keys().next().copied().unwrap_or_default();
+        let slot = self.slots.allocated_through / SLOT_SIZE;
         let last = jobs
             .map(|id| id.0)
             .filter(|id| id / SLOT_SIZE == slot)
-            .max()
-            .unwrap_or(slot * SLOT_SIZE);
+            .fold(self.slots.allocated_through, u64::max);
         (last + 1 < (slot + 1) * SLOT_SIZE).then_some(JobId(last + 1))
     }
 
