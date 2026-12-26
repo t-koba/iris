@@ -88,7 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut readback = moving.then_some(Readback {
                 source,
                 length,
-                started: None,
+                elapsed: None,
             });
             let mut writer = tokio::fs::File::create_new(&stage).await?;
             let binding = Instant::now();
@@ -107,11 +107,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 return Err("mapped upload unavailable".into());
             }
+            let finished = Instant::now();
             let first = input.first_poll.ok_or("upload did not read input")?;
             phases.bind += first.duration_since(binding);
-            phases.payload += input.eof.ok_or("missing upload EOF")?.duration_since(first);
+            let eof = input.eof.ok_or("missing upload EOF")?;
+            phases.payload += eof.duration_since(first);
+            phases.remote_finish += finished.duration_since(eof);
             if let Some(observed) = readback {
-                phases.readback += observed.started.ok_or("missing upload readback")?.elapsed();
+                phases.readback += observed.elapsed.ok_or("missing upload readback")?;
                 phases.sync(&writer).await?;
             }
             drop(writer);
@@ -201,6 +204,7 @@ struct Phases {
     login: Duration,
     bind: Duration,
     payload: Duration,
+    remote_finish: Duration, // FSTAT through CLOSE, including any sync and readback
     readback: Duration,
     verify: Duration,
     sync: Duration,
@@ -243,7 +247,7 @@ impl AsyncRead for UploadInput {
 struct Readback<'a> {
     source: &'a Path,
     length: u64,
-    started: Option<Instant>,
+    elapsed: Option<Duration>,
 }
 
 #[async_trait::async_trait]
@@ -253,13 +257,15 @@ impl StageReadback for Readback<'_> {
         _: &tokio::fs::File,
         stream: &mut (dyn tokio::io::AsyncBufRead + Send + Unpin),
     ) -> std::io::Result<()> {
-        self.started = Some(Instant::now());
+        let start = Instant::now();
         iris_core_domain::types::read_handle::compare_readback(
             tokio::fs::File::open(self.source).await?,
             self.length,
             stream,
         )
-        .await
+        .await?;
+        self.elapsed = Some(start.elapsed());
+        Ok(())
     }
 }
 
@@ -302,12 +308,13 @@ fn report(direction: &str, bytes: u64, started: Instant, phases: Phases) {
         .unwrap_or_default()
         .as_millis();
     println!(
-        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} bind_ms={} upload_payload_ms={} readback_close_ms={} verify_ms={} sync_ms={} end_ms={end_ms}",
+        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} bind_ms={} upload_payload_ms={} remote_finish_ms={} readback_ms={} verify_ms={} sync_ms={} end_ms={end_ms}",
         elapsed.as_millis(),
         bytes as f64 / 1048576.0 / elapsed.as_secs_f64(),
         phases.login.as_millis(),
         phases.bind.as_millis(),
         phases.payload.as_millis(),
+        phases.remote_finish.as_millis(),
         phases.readback.as_millis(),
         phases.verify.as_millis(),
         phases.sync.as_millis()

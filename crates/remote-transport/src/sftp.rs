@@ -53,6 +53,7 @@ fn validate_sftp_path(path: &str) -> Result<(), SftpError> {
 
 struct SftpSession {
     raw: RawSftpSession,
+    readback: tokio::sync::OnceCell<Option<SftpClient>>,
     closed: CancellationToken,
     timed_out: AtomicBool,
     limits: Limits,
@@ -100,6 +101,12 @@ impl SftpClient {
     /// A request went unanswered, as distinct from an idle disconnect.
     pub fn has_timed_out(&self) -> bool {
         self.0.timed_out.load(Ordering::Relaxed)
+            || self
+                .0
+                .readback
+                .get()
+                .and_then(Option::as_ref)
+                .is_some_and(Self::has_timed_out)
     }
 
     /// Authenticate and open one SFTP subsystem, using the same known_hosts check as transfers.
@@ -168,6 +175,7 @@ impl SftpClient {
         raw.set_timeout(KEEPALIVE_SECS);
         Ok(Self(Arc::new(SftpSession {
             raw,
+            readback: Default::default(),
             closed,
             timed_out: AtomicBool::new(false),
             limits,

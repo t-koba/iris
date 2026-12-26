@@ -36,7 +36,8 @@ impl ReadHandle {
     }
 }
 
-/// Ordered readback through the same bound handle that wrote a private stage.
+/// Ordered readback through a handle bound to the same private stage as the writer
+/// before the first payload byte. Never reopen the stage by name for verification.
 /// Supply the stream only after every write is acknowledged.
 #[async_trait::async_trait]
 pub trait StageReadback: Send {
