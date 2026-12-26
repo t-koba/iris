@@ -199,6 +199,14 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unresolved license placeholder.*alpha 1.0.0"):
             notices.render(self.data, TARGET, self.tree_output)
 
+    def test_unverified_notices_include_cargo_about_stderr(self):
+        text = "Copyright (c) <year> <copyright holders>"
+        self.license_path.write_text(text, encoding="utf-8")
+        self.data["licenses"][0]["text"] = text
+        with self.assertRaisesRegex(ValueError, "cargo-about stderr: warning: example git fetch failed"):
+            notices.render(self.data, TARGET, self.tree_output,
+                           "warning: example git fetch failed\n")
+
     def test_package_without_any_license_text_is_rejected(self):
         self.data["licenses"][0]["used_by"] = []
         with self.assertRaisesRegex(ValueError, "license text or package attribution is missing"):
@@ -358,7 +366,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
 
         with patch.object(notices.subprocess, "run", side_effect=run):
             self.assertEqual(notices.run_json(["cargo", "about", "generate"], output),
-                             {"crates": []})
+                             ({"crates": []}, ""))
 
     def test_cargo_authors_are_not_used_as_copyright_evidence(self):
         self.package["authors"] = ["Alpha Author"]
@@ -413,7 +421,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
     def test_generate_binds_written_file_to_manifest(self):
         output = self.root / "stage" / "THIRD-PARTY-NOTICES.txt"
         manifest_path = self.root / "evidence" / "notices.json"
-        with patch.object(notices, "cargo_about_data", return_value=self.data):
+        with patch.object(notices, "cargo_about_data", return_value=(self.data, "")):
             manifest = notices.generate(TARGET, output, manifest_path,
                                         "Iris.AppDir/usr/share/doc/iris/THIRD-PARTY-NOTICES.txt")
         self.assertEqual(manifest["artifact_path"], "Iris.AppDir/usr/share/doc/iris/THIRD-PARTY-NOTICES.txt")

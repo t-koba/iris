@@ -302,7 +302,7 @@ def cargo_about_config(target: str, tree_output: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run_json(argv: list[str], output: Path, *, timeout: int = 300) -> dict:
+def run_json(argv: list[str], output: Path, *, timeout: int = 300) -> tuple[dict, str]:
     env = os.environ.copy()
     env["CARGO_TERM_COLOR"] = "never"
     try:
@@ -326,12 +326,14 @@ def run_json(argv: list[str], output: Path, *, timeout: int = 300) -> dict:
     require(len(raw) <= MAX_CARGO_ABOUT_BYTES,
             "Cargo notice output exceeds the bounded size")
     try:
-        return json.loads(raw)
+        data = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError("Cargo notice command returned invalid JSON") from error
+    stderr = (result.stderr or b"").decode("utf-8", "replace").strip()
+    return data, stderr[:4096]
 
 
-def cargo_about_data(target: str, tree_output: str) -> dict:
+def cargo_about_data(target: str, tree_output: str) -> tuple[dict, str]:
     with tempfile.TemporaryDirectory(prefix="iris-cargo-about-") as directory:
         config = Path(directory) / "about.toml"
         config.write_text(cargo_about_config(target, tree_output), encoding="utf-8")
@@ -567,7 +569,7 @@ def apache_package_rows(row: dict, packages: dict, roots: dict, evidence: dict) 
     return list(rows.values())
 
 
-def parse_about_data(data: dict, target: str, tree_output: str) -> tuple[list[dict], list[dict], list[dict], list[dict], dict]:
+def parse_about_data(data: dict, target: str, tree_output: str, about_stderr: str = "") -> tuple[list[dict], list[dict], list[dict], list[dict], dict]:
     require(isinstance(data, dict), "invalid cargo-about JSON")
     licenses = data.get("licenses")
     require(isinstance(licenses, list) and licenses, "cargo-about returned no license texts")
@@ -684,7 +686,11 @@ def parse_about_data(data: dict, target: str, tree_output: str) -> tuple[list[di
                 problems.add(f"missing inherited license text: {label}")
                 continue
             inherited["package_ids"] = sorted(set(inherited["package_ids"]) | {clarification["package_id"]})
-    require(not problems, "unverified dependency notices: " + "; ".join(sorted(problems)))
+    detail = ""
+    if about_stderr.strip():
+        excerpt = " ".join(about_stderr.split())[-2000:]
+        detail = f"; cargo-about stderr: {excerpt}"
+    require(not problems, "unverified dependency notices: " + "; ".join(sorted(problems)) + detail)
     require(all(package_license_ids.values()), "a linked runtime dependency has no resolved license text")
     license_texts = list(texts.values())
     packages = [dict(package, license_ids=sorted(package_license_ids[package["id"]]))
@@ -721,9 +727,9 @@ def safe_artifact_path(value: str) -> str:
     return path.as_posix()
 
 
-def render(data: dict, target: str, tree_output: str) -> tuple[bytes, dict]:
+def render(data: dict, target: str, tree_output: str, about_stderr: str = "") -> tuple[bytes, dict]:
     packages, license_texts, clarifications, public_dedications, catalog = parse_about_data(
-        data, target, tree_output)
+        data, target, tree_output, about_stderr)
     package_ids = {package["id"] for package in packages}
     package_notices = collect_package_notices(package_ids, catalog)
     fonts = load_font_notices()
@@ -816,8 +822,8 @@ def generate(target: str, output: Path, manifest_path: Path, artifact_path: str)
     # Use cargo-about's active-package catalog instead of workspace-wide metadata;
     # the latter resolves unrelated workspace/dev crates and can fail offline.
     tree_output = cargo_runtime_tree(target)
-    data = cargo_about_data(target, tree_output)
-    document, manifest = render(data, target, tree_output)
+    data, about_stderr = cargo_about_data(target, tree_output)
+    document, manifest = render(data, target, tree_output, about_stderr)
     manifest["artifact_path"] = artifact_path
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(document)
