@@ -518,6 +518,16 @@ impl BackendAdapter for SftpAdapter {
             if attrs.file_type().is_dir() {
                 return Err(invalid_input("cannot read an SFTP directory as a file"));
             }
+            // A full regular-file transfer can pipeline exact extents. Keep
+            // range previews and unknown-size streams demand-driven.
+            if let (None, Some(size), true) = (&range, attrs.size, attrs.file_type().is_file()) {
+                let handle = connected
+                    .client
+                    .open_handle(path, Some(super::OpenFlags::READ))
+                    .await
+                    .map_err(|error| protocol_error(error, object, "open for read"))?;
+                return Ok(Arc::new(handle).full_read(size));
+            }
             let offset = range.as_ref().map_or(0, |range| range.offset);
             let length = range.as_ref().and_then(|range| range.length);
             let stream = connected

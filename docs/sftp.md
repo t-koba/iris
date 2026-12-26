@@ -26,6 +26,6 @@ During an SFTP-to-local copy, Iris validates server-supplied entry names and ope
 
 ## Browse and copy out
 
-SFTP locations use Iris's normal paginated listing and file preview. Use the regular Copy operation to copy files or folders from SFTP to a local destination. Sidebar SFTP locations are read-only: uploads, delete, rename, and Move are unavailable there. [Mapped transfers](../README.en.md) are separate: they can write to a temporary file on a mounted share over SFTP.
+SFTP locations use Iris's normal paginated listing and file preview. Use the regular Copy operation to copy files or folders from SFTP to a local destination. For whole regular files with a known size, Iris requests several blocks at once and rejects a length mismatch. Range previews request only the selected bytes. Sidebar SFTP locations are read-only: uploads, delete, rename, and Move are unavailable there. [Mapped transfers](../README.en.md) are separate: they can write to a temporary file on a mounted share over SFTP.
 
 A failed connection may indicate incorrect saved settings or credentials, an unavailable server, or an untrusted SSH host key. Iris shows a general error rather than exposing connection details or credentials.

@@ -453,6 +453,11 @@ async fn paged_listing_round_trips_names_and_refs_to_stat_and_read() {
     let mut bytes = Vec::new();
     stream.stream.read_to_end(&mut bytes).await.unwrap();
     assert_eq!(bytes, CONTENT);
+    for name in ["shrunk", "grew"] {
+        let changed = adapter.object_ref_for_relative_path(name).unwrap().unwrap();
+        let mut read = adapter.read(&changed, None).await.unwrap();
+        assert!(read.stream.read_to_end(&mut Vec::new()).await.is_err());
+    }
 }
 
 #[tokio::test]

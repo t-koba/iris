@@ -120,11 +120,8 @@ impl SftpClient {
         {
             // Verify only after every WRITE was acknowledged. A fresh path
             // open could read a different file than the challenge-bound one.
-            let chunks = Arc::clone(&handle)
-                .transfer_chunks(length)
-                .map(|chunk| chunk.map(Cursor::new));
             observe
-                .verify(stage, &mut StreamReader::new(chunks))
+                .verify(stage, &mut Arc::clone(&handle).transfer_reader(length))
                 .await?;
         }
         Arc::try_unwrap(handle)

@@ -190,19 +190,11 @@ impl SftpClient {
         if !matches_mount(&opened.attrs) {
             return None;
         }
-        let chunks = handle
-            .transfer_chunks(size)
-            .map(|chunk| chunk.map(Cursor::new));
-        Some(iris_core_domain::types::read_handle::ReadHandle {
-            stream: Box::pin(StreamReader::new(chunks)),
-            content_length: Some(size),
-            content_range: None,
-        })
+        Some(handle.full_read(size))
     }
 
     /// Open an opaque cursor. No directory entries are fetched until `next_page`.
     pub async fn open_dir(&self, path: &str) -> Result<SftpDirCursor, SftpError> {
-        validate_sftp_path(path)?;
         Ok(SftpDirCursor {
             handle: self.open_handle(path, None).await?,
             pending: None,
@@ -219,7 +211,6 @@ impl SftpClient {
         offset: u64,
         length: Option<u64>,
     ) -> Result<impl AsyncRead + Unpin + Send + 'static, SftpError> {
-        validate_sftp_path(path)?;
         let handle = self.open_handle(path, Some(OpenFlags::READ)).await?;
         let chunks = stream::try_unfold(
             (handle, offset, length),
@@ -253,6 +244,7 @@ impl SftpClient {
         path: &str,
         flags: Option<OpenFlags>,
     ) -> Result<SftpHandle, SftpError> {
+        validate_sftp_path(path)?;
         let session = Arc::clone(&self.0);
         let path = path.to_owned();
         self.0
@@ -394,16 +386,21 @@ impl SftpHandle {
         }
     }
 
+    fn full_read(self: Arc<Self>, size: u64) -> iris_core_domain::types::read_handle::ReadHandle {
+        iris_core_domain::types::read_handle::ReadHandle {
+            stream: Box::pin(self.transfer_reader(size)),
+            content_length: Some(size),
+            content_range: None,
+        }
+    }
+
     // Schedule independently of the local consumer, but bound both running
     // and completed requests. Dropping the stream aborts queued work. Each
     // task holds the handle until it can no longer send a request on it.
-    fn transfer_chunks(
-        self: Arc<Self>,
-        size: u64,
-    ) -> impl futures_util::Stream<Item = io::Result<Vec<u8>>> {
+    fn transfer_reader(self: Arc<Self>, size: u64) -> impl tokio::io::AsyncBufRead + Unpin {
         let window = transfer_window(self.session.read_size);
         let offsets = (0..size).step_by(self.session.read_size);
-        stream::iter(offsets.chain([size]))
+        let chunks = stream::iter(offsets.chain([size]))
             .map(move |offset| {
                 let handle = Arc::clone(&self);
                 tokio_util::task::AbortOnDropHandle::new(
@@ -413,7 +410,8 @@ impl SftpHandle {
                 )
             })
             .buffered(window)
-            .map(|result| result.map_err(io::Error::other)?)
+            .map(|result| result.map_err(io::Error::other)?.map(Cursor::new));
+        StreamReader::new(chunks)
     }
 
     async fn transfer_chunk(&self, offset: u64, size: u64) -> io::Result<Vec<u8>> {

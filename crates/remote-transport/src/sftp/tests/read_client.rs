@@ -140,6 +140,7 @@ impl russh_sftp::server::Handler for ReadServer {
             "/root/link" => "target",
             "/root" => "/root",
             "/root/a" => "a",
+            "/root/shrunk" | "/root/grew" => path.as_str(),
             "/root/folder" => "folder",
             "/root/mixed" => "/root/mixed",
             _ if path.as_str() == REPLACEMENT_ROOT => REPLACEMENT_ROOT,
