@@ -963,8 +963,12 @@ impl AppRuntime {
         dst_resolved: &ResolvedBackend,
         started_at: std::time::Instant,
     ) -> Result<TransferResult, String> {
+        // Conflict preflight can cache the destination as missing. After a successful
+        // install that would report zero bytes and invalidate a nonempty Copy receipt.
+        let display_path = dst.to_string_lossy();
+        self.clear_negative_path(&dst_resolved.backend_id, &display_path);
         let total_bytes = if dst_resolved.is_webdav() {
-            // Preflight may have cached absence, and MOVE invalidates the parent listing.
+            // MOVE invalidates the parent listing.
             // The WebDAV operation already used this exact path-addressed destination.
             dst_resolved
                 .adapter
@@ -973,7 +977,7 @@ impl AppRuntime {
                 .map_err(|error| context.guidance.format_backend(error))?
                 .size
         } else {
-            self.stat_path(dst.to_string_lossy().as_ref(), context.guidance)
+            self.stat_path(&display_path, context.guidance)
                 .await?
                 .and_then(|meta| meta.size)
         }

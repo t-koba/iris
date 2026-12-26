@@ -1264,6 +1264,11 @@ async fn restarted_copy_retains_conflict_path_but_only_undoes_fresh_installs() {
 
     assert!(state.pending_operation.is_none(), "the job completed");
     assert_eq!(std::fs::read(&second_destination).unwrap(), second_payload);
+    let resumed_job = state.jobs.iter().find(|job| job.id == job_id).unwrap();
+    assert_eq!(
+        resumed_job.progress.bytes_completed,
+        second_payload.len() as u64
+    );
     let undo = state.undo_journal.peek_undo().expect("an undo record");
     assert_eq!(undo.kind, UndoOpKind::Copy);
     assert_eq!(
