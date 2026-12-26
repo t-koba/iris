@@ -332,21 +332,30 @@ fn recursive_filter_hits_reuse_normal_selection_and_preview_paths() {
     let hit = local_entry("/tmp/root/nested/report.pdf", false);
     let expected_ref = hit.object_ref.clone();
 
-    let _ = update(
-        &mut state,
+    let batch = |entries, matched, done| {
         Message::Pane(
             0,
             PaneMessage::RecursiveFilterBatch {
                 run_id,
-                entries: vec![hit],
+                entries,
                 scanned: 10,
-                matched: 1,
-                done: true,
+                matched,
+                done,
             },
-        ),
+        )
+    };
+    let _ = update(
+        &mut state,
+        batch(vec![local_entry("/tmp/a.txt", false), hit], 2, false),
     );
-    let _ = update(&mut state, Message::Pane(0, PaneMessage::SelectItem(0)));
+    assert_eq!(state.pane(0).focused_index, Some(0));
+    let _ = update(&mut state, Message::Pane(0, PaneMessage::SelectItem(1)));
+    let _ = update(
+        &mut state,
+        batch(vec![local_entry("/tmp/b.txt", false)], 3, true),
+    );
 
+    assert_eq!(state.pane(0).focused_index, Some(1));
     let selected_refs = state.pane(0).selected_object_refs();
     assert_eq!(selected_refs.len(), 1);
     assert_eq!(selected_refs[0].key, expected_ref.key);

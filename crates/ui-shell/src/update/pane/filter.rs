@@ -15,7 +15,6 @@ use super::helpers::{
     sync_gps_picker_inputs_from_model, today_date,
 };
 use super::refresh_preview_and_reveal;
-use crate::update::preview::refresh_preview_for_selection;
 use crate::update::thumbnail::{
     generate_thumbnails, prune_thumbnail_cache, seed_thumbnail_generation_queue,
 };
@@ -260,17 +259,14 @@ pub(super) fn handle(state: &mut AppState, pane_idx: usize, msg: PaneMessage) ->
                 if done {
                     pane.filter_cancellation_token = None;
                 }
-                pane.focused_index = pane.first_visible_index();
+                // Appending can reorder visible rows but preserves existing entry indices.
+                if pane.focused_index.is_none() {
+                    pane.focused_index = pane.first_visible_index();
+                }
             }
             prune_thumbnail_cache(state);
             seed_thumbnail_generation_queue(state);
-            let thumbnail_task = generate_thumbnails(state);
-            let preview_task = if pane_idx == state.active_pane {
-                refresh_preview_for_selection(state)
-            } else {
-                Task::none()
-            };
-            Task::batch([thumbnail_task, preview_task])
+            generate_thumbnails(state)
         }
 
         PaneMessage::RecursiveFilterProgress {
