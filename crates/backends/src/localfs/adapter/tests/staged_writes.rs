@@ -28,9 +28,9 @@ fn external_stage_writes_must_be_complete_before_overwrite() {
     let mode = ConflictResolution::Overwrite;
     let mut stage = WriteDestination::new(&dst, &mode).unwrap();
     std::fs::write(stage.path(), b"new").unwrap();
-    assert!(stage.refresh_upload(4).is_err());
+    assert!(stage.refresh_size(4).is_err());
     assert_eq!(std::fs::read(&dst).unwrap(), b"original");
-    stage.refresh_upload(3).unwrap();
+    stage.refresh_size(3).unwrap();
     stage.install(&dst, &mode).unwrap();
     assert_eq!(std::fs::read(&dst).unwrap(), b"new");
 }
@@ -103,6 +103,33 @@ async fn streamed_rename_returns_the_installed_destination_not_the_occupied_requ
         outcome.stable_id,
         Some(adapter.get_stable_id(&destination).await.expect("exact ID"))
     );
+}
+
+#[tokio::test]
+async fn truncated_range_stage_is_neither_reextended_nor_installed() {
+    use iris_platform_integration::staging::{decode_path, OwnedStage};
+    let root = TempDir::new().unwrap();
+    let id = BackendId("range-size".into());
+    let adapter = LocalFsAdapter::new(root.path().into(), id.clone());
+    let dst = file_ref(&id, "final");
+    let dir = decode_path(&adapter.range_staging_path(&dst, "a").unwrap()).unwrap();
+    drop(OwnedStage::create(&dir, "binding", 4).unwrap());
+    let session = adapter
+        .open_range_write(&dst, 4, "a", "binding", None)
+        .await
+        .unwrap();
+    std::fs::write(dir.join("data"), b"x").unwrap();
+    let tail = ByteRange {
+        offset: 3,
+        length: None,
+    };
+    assert!(session
+        .write_range(Box::pin(&b"y"[..]), tail)
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(dir.join("data")).unwrap(), b"x");
+    assert!(session.complete().await.is_err());
+    assert!(!root.path().join("final").exists());
 }
 
 #[tokio::test]

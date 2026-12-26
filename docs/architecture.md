@@ -309,7 +309,9 @@ pCloud の `listfolder` は全項目を含む `metadata.contents` を返し、�
 
 ## Owned range-write staging
 
-Local range copies never write to the public destination before installation. For a
+Local range copies size their private file once and check its length before each
+range write and installation. They never resize a truncated file to fill missing
+ranges with zeroes or write to the public destination before installation. For a
 journaled transfer, the job store records a session before creating its private
 sibling staging directory. The session binds the job and entry, source backend,
 object and version (ETag or modification-time/size), destination backend and object,

@@ -205,9 +205,9 @@ impl WriteDestination {
         &self.path
     }
 
-    /// The transport checked its server handle before close. Refresh the
-    /// mounted view too: a cached zero length must never drive an overwrite.
-    pub(super) fn refresh_upload(&mut self, length: u64) -> Result<(), BackendError> {
+    /// Refresh the held file after external or ranged writes. A cached length
+    /// must never authorize publication of an incomplete stage.
+    pub(super) fn refresh_size(&mut self, length: u64) -> Result<(), BackendError> {
         #[cfg(unix)]
         let file = self.stage.refresh().map_err(internal)?;
         #[cfg(windows)]

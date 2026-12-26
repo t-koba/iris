@@ -189,8 +189,11 @@ impl OwnedStage {
     }
 
     /// Validate the pathname again before installation: never install a replacement file.
-    pub fn validate(&self) -> io::Result<()> {
-        self.open_data().map(|_| ())
+    pub fn validate(&self, len: u64) -> io::Result<()> {
+        if self.open_data()?.metadata()?.len() != len {
+            return Err(invalid());
+        }
+        Ok(())
     }
 
     pub fn open_data(&self) -> io::Result<File> {

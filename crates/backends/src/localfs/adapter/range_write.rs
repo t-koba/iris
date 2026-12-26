@@ -82,27 +82,19 @@ impl RangeWriteSession for PersistentLocalRangeWrite {
 
     async fn read_range(&self, range: ByteRange) -> Result<Vec<u8>, BackendError> {
         let stage = std::sync::Arc::clone(&self.stage);
+        let final_size = self.final_size;
         tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek};
+            let length = crate::common::checked_range_len(&range, final_size)?;
+            let length = usize::try_from(length).map_err(std::io::Error::other)?;
             let mut file = stage.open_data()?;
             file.seek(std::io::SeekFrom::Start(range.offset))?;
             let mut bytes = Vec::new();
-            match range.length {
-                Some(length) => {
-                    let length = usize::try_from(length).map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "range length exceeds the address space",
-                        )
-                    })?;
-                    bytes.resize(length, 0);
-                    file.read_exact(&mut bytes)?;
-                }
-                // The range contract reads to the end when no length is given.
-                None => {
-                    file.read_to_end(&mut bytes)?;
-                }
-            }
+            bytes
+                .try_reserve_exact(length)
+                .map_err(std::io::Error::other)?;
+            bytes.resize(length, 0);
+            file.read_exact(&mut bytes)?;
             Ok::<_, std::io::Error>(bytes)
         })
         .await
@@ -119,8 +111,9 @@ impl RangeWriteSession for PersistentLocalRangeWrite {
         match stage {
             PersistentRangeFile::Staged(stage) => {
                 stage
-                    .validate()
-                    .and_then(|()| stage.data.sync_all())
+                    .data
+                    .sync_all()
+                    .and_then(|()| stage.validate(self.final_size))
                     .map_err(|e| BackendError::Internal(Box::new(e)))?;
                 install_with_conflict(&stage.path(), &self.dst_path, &ConflictResolution::Fail)?;
                 // Jobstore owns filesystem cleanup. Its durable identity survives
@@ -158,9 +151,13 @@ impl RangeWriteSession for LocalRangeWrite {
     }
 
     async fn complete(self: Box<Self>) -> Result<(), BackendError> {
-        tokio::task::spawn_blocking(move || self.target.install(&self.dst_path, &self.on_conflict))
-            .await
-            .map_err(|e| BackendError::Internal(Box::new(e)))??;
+        tokio::task::spawn_blocking(move || {
+            let mut target = self.target;
+            target.refresh_size(self.final_size)?;
+            target.install(&self.dst_path, &self.on_conflict)
+        })
+        .await
+        .map_err(|e| BackendError::Internal(Box::new(e)))??;
         Ok(())
     }
 }

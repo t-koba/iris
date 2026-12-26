@@ -278,7 +278,7 @@ impl BackendAdapter for LocalFsAdapter {
         let (installed_path, stable_id) = tokio::task::spawn_blocking(move || {
             let mut target = target;
             if let Some(length) = uploaded {
-                target.refresh_upload(length)?;
+                target.refresh_size(length)?;
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let target = if let Some(check) = &verification {

@@ -11,36 +11,42 @@ pub fn open_file_for_read(path: &Path, sequential: bool) -> std::io::Result<fs::
     Ok(fs::File::from_std(std_file))
 }
 
-/// Write only through an already opened staging file; never create paths on a detached worker.
-pub async fn write_range_to_file(
+/// The session sizes the stage once. Never repair a truncated stage with zeroes.
+pub(crate) fn checked_range_len(
+    range: &iris_core_domain::types::progress::ByteRange,
+    final_size: u64,
+) -> std::io::Result<u64> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "range exceeds staged file",
+        )
+    };
+    let remaining = final_size.checked_sub(range.offset).ok_or_else(invalid)?;
+    let length = range.length.unwrap_or(remaining);
+    if length > remaining {
+        return Err(invalid());
+    }
+    Ok(length)
+}
+
+pub(crate) async fn write_range_to_file(
     std_file: std::fs::File,
     reader: Pin<Box<dyn AsyncRead + Send>>,
     range: iris_core_domain::types::progress::ByteRange,
     final_size: u64,
 ) -> Result<(), BackendError> {
-    let expected_len = range
-        .length
-        .unwrap_or_else(|| final_size.saturating_sub(range.offset));
-    let remaining_len = final_size.checked_sub(range.offset).ok_or_else(|| {
-        BackendError::Internal(Box::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "range write offset exceeds final file size",
-        )))
-    })?;
-    if expected_len > remaining_len {
-        return Err(BackendError::Internal(Box::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "range write length exceeds final file size",
-        ))));
-    }
-
+    let internal = |e| BackendError::Internal(Box::new(e));
+    let expected_len = checked_range_len(&range, final_size).map_err(internal)?;
     let mut file = fs::File::from_std(std_file);
-    file.set_len(final_size)
-        .await
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+    if file.metadata().await.map_err(internal)?.len() != final_size {
+        return Err(internal(std::io::Error::other(
+            "range stage length changed",
+        )));
+    }
     file.seek(std::io::SeekFrom::Start(range.offset))
         .await
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        .map_err(internal)?;
 
     copy_to_stage(file, reader.take(expected_len), Some(expected_len)).await
 }
@@ -272,8 +278,10 @@ mod tests {
         let reader: Pin<Box<dyn AsyncRead + Send>> =
             Box::pin(std::io::Cursor::new(b"range".to_vec()));
 
+        let stage = std::fs::File::create(&dst).unwrap();
+        stage.set_len(12).unwrap();
         write_range_to_file(
-            std::fs::File::create(&dst).expect("create staging"),
+            stage,
             reader,
             iris_core_domain::types::progress::ByteRange {
                 offset: 4,
@@ -298,8 +306,10 @@ mod tests {
         let reader: Pin<Box<dyn AsyncRead + Send>> =
             Box::pin(std::io::Cursor::new(b"overflow".to_vec()));
 
+        let stage = std::fs::File::create(&dst).unwrap();
+        stage.set_len(12).unwrap();
         let result = write_range_to_file(
-            std::fs::File::create(&dst).expect("create staging"),
+            stage,
             reader,
             iris_core_domain::types::progress::ByteRange {
                 offset: 8,
@@ -310,7 +320,7 @@ mod tests {
         .await;
 
         assert!(result.is_err());
-        assert_eq!(std::fs::metadata(&dst).unwrap().len(), 0);
+        assert_eq!(std::fs::read(&dst).unwrap(), [0; 12]);
     }
 
     #[test]
