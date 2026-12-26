@@ -54,13 +54,9 @@ impl ReadAlias {
     }
 
     fn checked(&self, expected: &Metadata) -> io::Result<()> {
-        let alias = File::from(fs::openat(
-            &self.parent,
-            self.name.as_str(),
-            ENTRY,
-            Mode::empty(),
-        )?);
-        if !same(&alias.metadata()?, expected) {
+        let alias = fs::statat(&self.parent, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+        let identity: (u64, u64) = (alias.st_dev as _, alias.st_ino as _);
+        if identity != (expected.dev(), expected.ino()) {
             return Err(io::Error::other("move alias changed"));
         }
         Ok(())

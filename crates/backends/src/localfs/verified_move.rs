@@ -6,7 +6,7 @@ use super::staged_write::{move_permissions, WriteDestination};
 use blake3::{Hash, Hasher};
 use iris_core_domain::types::object::{ObjectRef, StableId};
 use iris_core_domain::types::read_handle::ReadHandle;
-use iris_platform_integration::trash::TrashSource;
+use iris_platform_integration::trash::{ReadAlias, TrashSource};
 use std::fs::Metadata;
 use std::future::Future;
 use std::io::{self, Read, Seek};
@@ -23,6 +23,20 @@ pub struct VerifiedMove {
     // .nfs entry if the private name is unlinked before the last close.
     verified: OnceLock<(WriteDestination, Metadata)>,
     installed_change: OnceLock<(i64, i64)>,
+}
+
+// Cancellation can drop the SSH OPEN future on an async worker. Keep the
+// original pinned until the alias destructor has checked and unlinked its name.
+struct PendingAlias(Option<(ReadAlias, Arc<VerifiedMove>)>);
+
+impl Drop for PendingAlias {
+    fn drop(&mut self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            if let Some(link) = self.0.take() {
+                runtime.spawn_blocking(move || drop(link));
+            }
+        }
+    }
 }
 
 pub(super) struct Readback {
@@ -157,12 +171,16 @@ impl VerifiedMove {
         open: impl FnOnce(String) -> F,
     ) -> Option<ReadHandle> {
         let guard = self.clone();
-        let alias = tokio::task::spawn_blocking(move || guard.source.read_alias())
-            .await
-            .ok()?
-            .ok()?;
-        let handle = open(alias.name().to_owned()).await;
-        let guard = self.clone();
+        let (name, mut pending) = tokio::task::spawn_blocking(move || {
+            check_cancel(&guard.cancel)?;
+            let alias = guard.source.read_alias()?;
+            Ok::<_, io::Error>((alias.name().to_owned(), PendingAlias(Some((alias, guard)))))
+        })
+        .await
+        .ok()?
+        .ok()?;
+        let handle = open(name).await;
+        let (alias, guard) = pending.0.take().expect("live alias");
         tokio::task::spawn_blocking(move || alias.close(&guard.source))
             .await
             .ok()?

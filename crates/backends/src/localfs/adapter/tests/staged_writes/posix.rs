@@ -2,6 +2,47 @@
 
 use super::*;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn interrupted_move_open_removes_only_its_own_link() {
+    use crate::localfs::verified_move::VerifiedMove;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let temp = TempDir::new().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let original = temp.path().join("original");
+    std::fs::write(&original, b"keep").unwrap();
+    let mut selected = file_ref(&BackendId("mount".into()), "original");
+    selected.key.stable_id = StableId(iris_platform_integration::staging::encode_path(&original));
+    for replace in [false, true] {
+        let guard = std::sync::Arc::new(
+            VerifiedMove::open(temp.path(), &selected, Default::default()).unwrap(),
+        );
+        // Dropping this runtime joins blocking cleanup without a timing assumption.
+        let alias = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tokio::select! {
+                    _ = guard.mapped_read(|name| {
+                        let alias = temp.path().join(name);
+                        assert_eq!(std::fs::read(&alias).unwrap(), b"keep");
+                        if replace {
+                            std::fs::remove_file(&alias).unwrap();
+                            symlink(&original, &alias).unwrap();
+                        }
+                        tx.send(alias).unwrap();
+                        std::future::pending()
+                    }) => panic!("expected SSH open"),
+                    path = rx => path.unwrap(),
+                }
+            });
+        assert_eq!(std::fs::symlink_metadata(&alias).is_ok(), replace);
+        assert_eq!(std::fs::read(&original).unwrap(), b"keep");
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn staged_overwrite_preserves_macos_acl() {
