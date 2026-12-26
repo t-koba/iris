@@ -189,6 +189,7 @@ CI とリリースでは `.github/actions/install-cargo-about` で同じ版の�
 `cargo-about` が Apache-2.0 の標準本文だけを返した場合は、各パッケージの実ファイルを照合し直します。
 条文の空白と冒頭 URL の http/https の違いは照合時のみ吸収し、出荷時は原文を保持します。
 短い許諾文は `scripts/release-policy.json` で版とハッシュを固定し、同じ対象にリンクする依存の完全な条文と一緒に掲載します。
+`dpi` は `std` 有効時のみ MIT の数学コードを含まないため、生成時のランタイム依存ツリーと監査時のグラフで `required_feature` を確認して Apache-2.0 の本文を使います。
 `guillotiere` は選択可能な MIT の同梱原文を固定して使います。
 標準 SPDX 本文を使う例外は、Cargo の宣言が正確に `CC0-1.0` または `WTFPL` の
 パブリック・ドメイン宣言に一致する場合だけです。根拠となるライセンス本文や

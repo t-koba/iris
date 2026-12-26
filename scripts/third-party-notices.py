@@ -60,7 +60,7 @@ def load_crate_config() -> dict:
     require(isinstance(policy.get("cargo_public_dedication_licenses"), list),
             "invalid public-dedication license policy")
     for row in config["clarifications"]:
-        require(isinstance(row, dict) and set(row) - {"inherited_sha256"} == {
+        require(isinstance(row, dict) and set(row) - {"inherited_sha256", "required_feature"} == {
             "package", "version", "targets", "repository", "package_commit", "registry_checksum",
             "source_commit", "file", "sha256", "license_id", "declared_expression", "source_note"
         }, "invalid pinned Cargo license clarification")
@@ -81,6 +81,9 @@ def load_crate_config() -> dict:
                 "invalid Cargo clarification source pin")
         require(row["repository"].startswith("https://github.com/"),
                 "Cargo clarification repository is not an HTTPS GitHub source")
+        if "required_feature" in row:
+            require(isinstance(row["required_feature"], str) and row["required_feature"].strip()
+                    and row["source_note"].strip(), "invalid feature-dependent clarification")
         if "inherited_sha256" in row:
             digest = row["inherited_sha256"]
             require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
@@ -235,8 +238,8 @@ def target_public_dedications(target: str, catalog: dict) -> list[dict]:
 
 def target_unresolved(target: str, tree_output: str) -> list[dict]:
     config = load_crate_config()
-    tree_ids = {(row["name"], row["version"], row["is_path"])
-                for row in parse_cargo_tree(tree_output)}
+    tree = parse_cargo_tree(tree_output)
+    tree_ids = {(row["name"], row["version"], row["is_path"]) for row in tree}
     return [row for row in config["unresolved"]
             if target in row["targets"]
             and (row["package"], row["version"], False) in tree_ids]
@@ -251,14 +254,18 @@ def cargo_about_config(target: str, tree_output: str) -> str:
         "ignore-build-dependencies = true", "ignore-dev-dependencies = true",
         "ignore-transitive-dependencies = false", "private = { ignore = true }",
     ]
-    tree_ids = {(row["name"], row["version"], row["is_path"])
-                for row in parse_cargo_tree(tree_output)}
+    tree = parse_cargo_tree(tree_output)
+    tree_ids = {(row["name"], row["version"], row["is_path"]) for row in tree}
     config = load_crate_config()
     checksums = cargo_lock_checksums()
     clarifications = [row for row in config["clarifications"] if target in row["targets"]]
     for row in clarifications:
         require((row["package"], row["version"], False) in tree_ids,
                 f"pinned Cargo clarification is absent from target graph: {row['package']} {row['version']}")
+        if feature := row.get("required_feature"):
+            require(all(feature in package["features"] for package in tree
+                        if package["name"] == row["package"] and package["version"] == row["version"]),
+                    f"{row['package']} clarification requires feature {feature}")
         require(checksums.get((row["package"], row["version"])) == row["registry_checksum"],
                 f"Cargo.lock checksum changed for {row['package']} {row['version']}")
     public_dedications = [row for row in config["public_dedications"] if target in row["targets"]]
@@ -400,7 +407,7 @@ def cargo_runtime_tree(target: str) -> str:
     argv = [
         "cargo", "tree", "--locked", "--offline", "--color", "never",
         "--manifest-path", str(MANIFEST.relative_to(ROOT)), "--target", target,
-        "--edges", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}",
+        "--edges", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}|{f}",
         "--package", "iris-ui-shell",
     ]
     env = os.environ.copy()
@@ -424,7 +431,7 @@ def cargo_runtime_tree(target: str) -> str:
 
 
 def parse_cargo_tree(tree_output: str) -> list[dict]:
-    """Parse package identities emitted by `cargo tree --prefix none --format {p}`."""
+    """Parse identities and features from the selected runtime tree."""
     result = []
     seen = set()
     for raw_line in tree_output.splitlines():
@@ -433,16 +440,18 @@ def parse_cargo_tree(tree_output: str) -> list[dict]:
             continue
         if line.endswith(" (*)"):
             line = line[:-4]
+        line, separator, features = line.rpartition("|")
+        require(separator, "missing Cargo product tree features")
         match = re.fullmatch(r"([A-Za-z0-9_-]+) v(\S+?)(?: \((.+)\))?", line)
         require(match is not None, "unexpected Cargo product tree package identity")
         name, version, location = match.groups()
         is_path = bool(location and (location.startswith(("/", "\\", "file://", "./", "../"))
                                      or re.match(r"^[A-Za-z]:[\\/]", location)))
-        key = (name, version, is_path, location)
+        key = (name, version, is_path, location, features)
         if key not in seen:
             seen.add(key)
             result.append({"name": name, "version": version, "is_path": is_path,
-                           "location": location})
+                           "location": location, "features": features.split(",")})
     require(result, "Cargo product dependency tree is empty")
     return result
 

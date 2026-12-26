@@ -104,6 +104,25 @@
       "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
     },
     {
+      "package": "dpi",
+      "version": "0.1.2",
+      "targets": [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ],
+      "repository": "https://github.com/rust-windowing/winit",
+      "package_commit": "587ade844dfb0eada3696ba1cb263c66eea80581",
+      "registry_checksum": "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76",
+      "source_commit": "587ade844dfb0eada3696ba1cb263c66eea80581",
+      "file": "LICENSE",
+      "sha256": "6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a",
+      "license_id": "Apache-2.0",
+      "declared_expression": "Apache-2.0 AND MIT",
+      "required_feature": "std",
+      "source_note": "dpi/README.md and the cfg on mod libm in dpi/src/lib.rs: std excludes the MIT-only math code. The packaged LICENSE matches the repository root LICENSE targeted by dpi/LICENSE."
+    },
+    {
       "package": "fluent-langneg",
       "version": "0.13.1",
       "targets": [

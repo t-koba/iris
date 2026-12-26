@@ -418,6 +418,9 @@ def cargo_notices(record, graph, policy, platform):
                     and clarification["source_note"] == source["source_note"]
                     and clarification["license_id"] in package_by_id[clarification["package_id"]]["license_ids"],
                     "Cargo clarification differs from its pinned upstream source or resolved package")
+            if feature := source.get("required_feature"):
+                require(feature in graph_packages[clarification["package_id"]]["features"],
+                        f"{source['package']} clarification requires feature {feature}")
             for digest in (source["sha256"], source.get("inherited_sha256")):
                 if digest is not None:
                     require(any(

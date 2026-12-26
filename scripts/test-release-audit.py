@@ -1111,7 +1111,7 @@ class BundledLinuxClosure(unittest.TestCase):
             return dict(packages=packages, resolve=dict(root=None, nodes=[]), workspace_members=["iris-ui-shell"])
         def cargo_tree_fixture():
             packages = cargo_metadata_fixture()["packages"][1:]
-            children = [f"|-- {row['name']} v{row['version']} (registry+https://example.invalid/index)|"
+            children = [f"|-- {row['name']} v{row['version']} (registry+https://example.invalid/index)|std"
                         for row in packages]
             return "iris-ui-shell v0.4.0 (/workspace/crates/ui-shell)|\n" + "\n".join(children) + "\n"
         with tempfile.TemporaryDirectory() as directory:

@@ -49,7 +49,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         }
         self.catalog = {"packages": [self.package, self.root_package]}
         self.tree_output = (
-            f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})\nalpha v1.0.0\n")
+            f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})|\nalpha v1.0.0|\n")
         self.data = {
             "crates": [
                 {"package": self.package, "license": "MIT"},
@@ -173,7 +173,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             self.data["crates"].append({"package": package, "license": "MIT"})
             row["used_by"].append({"crate": package})
             (root / "COPYING").write_bytes(self.license_path.read_bytes())
-        tree = self.tree_output + "beta v1.0.0\n"
+        tree = self.tree_output + "beta v1.0.0|\n"
         row["source_path"] = str(self.root / "build/COPYING")
         _, manifest = notices.render(self.data, TARGET, tree)
         self.assertEqual(manifest["license_texts"][0]["package_ids"], [self.package_id, package["id"]])
@@ -211,24 +211,24 @@ class ThirdPartyNoticesTests(unittest.TestCase):
              "source": "registry+example"},
         ], "resolve": {"root": self.root_id}}
         tree = (
-            f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})\n"
-            "iris-auth v0.4.0 (/fixture/crates/auth)\n"
-            "alpha v1.0.0\n"
+            f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})|\n"
+            "iris-auth v0.4.0 (/fixture/crates/auth)|\n"
+            "alpha v1.0.0|\n"
         )
         self.assertEqual(notices.runtime_external_package_ids(graph, tree), {self.package_id})
 
     def test_runtime_graph_rejects_unknown_or_ambiguous_tree_packages(self):
-        root = f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})\n"
+        root = f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})|\n"
         with self.assertRaisesRegex(ValueError, "does not contain the Iris root"):
-            notices.runtime_external_package_ids(self.catalog, "alpha v1.0.0\n")
+            notices.runtime_external_package_ids(self.catalog, "alpha v1.0.0|\n")
         with self.assertRaisesRegex(ValueError, "absent from cargo-about catalog: rogue 1.0.0"):
             notices.runtime_external_package_ids(
-                self.catalog, root + "rogue v1.0.0\n")
+                self.catalog, root + "rogue v1.0.0|\n")
         duplicate = dict(self.package, id="registry+other#alpha@1.0.0",
                          source="registry+other")
         catalog = dict(self.catalog, packages=[*self.catalog["packages"], duplicate])
         with self.assertRaisesRegex(ValueError, "ambiguous Cargo product tree package identity"):
-            notices.runtime_external_package_ids(catalog, root + "alpha v1.0.0\n")
+            notices.runtime_external_package_ids(catalog, root + "alpha v1.0.0|\n")
 
     def test_runtime_tree_is_rooted_and_target_filtered(self):
         completed = notices.subprocess.CompletedProcess(
@@ -270,7 +270,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             "package": "alpha", "version": "1.0.0", "declared_expression": "Apache-2.0 OR MIT",
             "license_id": "Apache-2.0", "targets": [target], "repository": repository,
             "package_commit": commit, "registry_checksum": self.registry_checksum,
-            "source_commit": source_commit, "source_note": "later license source",
+            "source_commit": source_commit, "source_note": "later license source", "required_feature": "std",
             "file": "alpha/LICENSE-APACHE", "sha256": source_sha,
         }], "public_dedications": [], "unresolved": []}
         self.crate_config.write_text(json.dumps(config), encoding="utf-8")
@@ -278,7 +278,9 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             "id": "Apache-2.0", "text": source_text, "source_path": "alpha/LICENSE-APACHE",
             "used_by": [{"crate": {"id": self.package_id, "name": "alpha", "version": "1.0.0"}}],
         }]
-        conf = notices.cargo_about_config(target, self.tree_output)
+        with self.assertRaisesRegex(ValueError, "requires feature std"):
+            notices.cargo_about_config(target, self.tree_output)
+        conf = notices.cargo_about_config(target, self.tree_output.rstrip() + "default,std")
         parsed = tomllib.loads(conf)
         self.assertEqual(parsed["alpha"]["clarify"]["license"], "Apache-2.0")
         self.assertEqual(parsed["alpha"]["clarify"]["override-git-commit"], source_commit)
@@ -364,11 +366,11 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.crate_config.write_text(json.dumps({"schema": 2, "clarifications": [row],
                                                  "public_dedications": [], "unresolved": []}),
                                     encoding="utf-8")
-        root_only = f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})\n"
+        root_only = f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})|\n"
         with self.assertRaisesRegex(ValueError, "pinned Cargo clarification is absent from target graph"):
             notices.cargo_about_config(TARGET, root_only)
         with self.assertRaisesRegex(ValueError, "unpinned package: alpha 2.0.0"):
-            notices.cargo_about_config(TARGET, self.tree_output + "alpha v2.0.0\n")
+            notices.cargo_about_config(TARGET, self.tree_output + "alpha v2.0.0|\n")
 
     def test_about_config_uses_release_policy_and_allows_pinned_git_clarification(self):
         config = notices.cargo_about_config(TARGET, self.tree_output)

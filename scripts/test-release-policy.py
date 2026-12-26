@@ -54,6 +54,8 @@ def report(platform="linux", license_id="MIT OR Apache-2.0"):
         package_id = f"registry+example#{row['package']}@{row['version']}"
         packages.append(package(package_id, row["package"], "registry+example", ["runtime"],
                                 row["declared_expression"], row["version"]))
+        if feature := row.get("required_feature"):
+            packages[-1]["features"].append(feature)
         edges.append(dict(source=root, destination=package_id, name=row["package"],
                           dependency_kind="normal", dependency_kinds=["normal"], proc_macro=False))
         clarifications.append(dict(
