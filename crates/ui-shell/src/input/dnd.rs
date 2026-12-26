@@ -58,6 +58,15 @@ pub enum DndOperation {
     Link,
 }
 
+/// One volume lookup at a time. Clearing the destination while it runs
+/// discards its reply without queuing work for every folder crossed.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct DndHint {
+    pub pending: bool,
+    pub destination: Option<(std::path::PathBuf, usize)>,
+    pub operation: Option<DndOperation>,
+}
+
 impl DndState {
     pub fn target(&self) -> Option<&DndTarget> {
         match self {

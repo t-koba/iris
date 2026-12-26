@@ -509,6 +509,7 @@ pub enum Message {
         index: crate::state::EntryIndex,
     },
     DragHover(DndTarget),
+    DragDefault(Option<crate::input::dnd::DndOperation>),
     DragLeave(DndTarget),
     DragEnd,
 

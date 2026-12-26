@@ -17,8 +17,9 @@ use std::sync::Arc;
 mod dnd_ops;
 mod pending_ops;
 
-pub use dnd_ops::current_dnd_operation;
-pub(super) use dnd_ops::{dnd_target_directory, perform_dnd_drop, perform_external_drop};
+pub(super) use dnd_ops::{
+    dnd_target_directory, perform_dnd_drop, perform_external_drop, refresh_dnd_hint,
+};
 pub use pending_ops::{
     apply_conflict_resolution, cancel_job_state, dismiss_job_decisions, fail_pending_job,
     process_pending_operation, resolve_failed_items, start_pending_file_operation,

@@ -200,6 +200,7 @@ pub struct AppState {
 
     pub keyboard_modifiers: Modifiers,
     pub dnd_state: DndState,
+    pub(crate) dnd_hint: crate::input::dnd::DndHint,
     pub tab_drag_state: Option<TabDragState>,
     pub pending_external_drop: Option<ExternalDrop>,
     pub pending_external_drop_token: u64,
@@ -342,6 +343,7 @@ impl Default for AppState {
             active_pane: 0,
             keyboard_modifiers: Modifiers::default(),
             dnd_state: DndState::default(),
+            dnd_hint: Default::default(),
             tab_drag_state: None,
             pending_external_drop: None,
             pending_external_drop_token: 0,

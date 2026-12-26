@@ -1,31 +1,57 @@
 use super::*;
 use crate::i18n::tr;
 
-pub fn current_dnd_operation(state: &AppState) -> Option<DndOperation> {
-    let target = state.dnd_state.target()?;
-    let target_dir = dnd_target_directory(state, target).ok().flatten()?;
-
-    match &state.dnd_state {
-        DndState::Dragging { sources, .. } => (!sources.is_empty()).then(|| {
-            app_runtime().dnd_operation_for_paths(
-                sources.iter().map(|entry| &entry.object_ref.display_path),
-                &target_dir,
-                state.keyboard_modifiers,
-            )
-        }),
-        DndState::ExternalDragging { source_paths, .. } => {
-            if source_paths.is_empty() {
-                None
-            } else {
-                Some(app_runtime().dnd_operation_for_paths(
-                    source_paths,
-                    &target_dir,
-                    state.keyboard_modifiers,
-                ))
-            }
+// The internal selection is frozen at press; external paths can only be
+// appended until the drag ends. Neither view nor hint authorizes a drop.
+pub(in crate::update) fn refresh_dnd_hint(state: &mut AppState) -> Option<Task<Message>> {
+    let count = match &state.dnd_state {
+        DndState::Dragging { sources, .. } => sources.len(),
+        DndState::ExternalDragging { source_paths, .. } => source_paths.len(),
+        _ => {
+            state.dnd_hint.destination = None;
+            state.dnd_hint.operation = None;
+            return None;
         }
-        DndState::Pressed { .. } | DndState::Idle => None,
+    };
+    let directory = state
+        .dnd_state
+        .target()
+        .filter(|_| count != 0)
+        .and_then(|target| dnd_target_directory(state, target).ok().flatten());
+    let hint = &mut state.dnd_hint;
+    let key = directory.map(|dir| (dir, count));
+    let forced = crate::runtime::forced_dnd_operation(state.keyboard_modifiers);
+    if forced.is_none() && hint.destination == key && key.is_some() {
+        return None;
     }
+    hint.destination = None;
+    hint.operation = None;
+    let key = key?;
+    hint.operation = forced;
+    if hint.operation.is_some() || hint.pending {
+        return None;
+    }
+    let paths: Vec<PathBuf> = match &state.dnd_state {
+        DndState::Dragging { sources, .. } => sources
+            .iter()
+            .map(|e| PathBuf::from(&e.object_ref.display_path))
+            .collect(),
+        DndState::ExternalDragging { source_paths, .. } => source_paths.clone(),
+        _ => return None,
+    };
+    let directory = key.0.clone();
+    hint.destination = Some(key);
+    hint.pending = true;
+    Some(Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                app_runtime().dnd_operation_for_paths(paths, &directory, Default::default())
+            })
+            .await
+            .ok()
+        },
+        Message::DragDefault,
+    ))
 }
 
 pub fn perform_dnd_drop(state: &mut AppState) -> Task<Message> {
@@ -313,4 +339,27 @@ fn drop_acts_on_the_pressed_files_after_the_listing_reorders() {
         Path::new(&pending.items[0].destination_path),
         dest.join("alpha.txt")
     );
+}
+
+#[cfg(test)]
+#[test]
+fn late_move_hint_cannot_follow_the_pointer_to_another_folder() {
+    use crate::update::update;
+    let mut state = AppState::default();
+    state.pane_mut(0).current_path = "first".into();
+    state.pane_mut(1).current_path = "second".into();
+    state.dnd_state = DndState::ExternalDragging {
+        source_paths: vec!["photo".into()],
+        target: None,
+    };
+    for pane in [0, 1] {
+        let _ = update(
+            &mut state,
+            Message::DragHover(DndTarget::PaneDirectory { pane }),
+        );
+    }
+    let _ = update(&mut state, Message::DragDefault(Some(DndOperation::Move)));
+    assert_eq!(state.dnd_hint.operation, None);
+    let _ = update(&mut state, Message::DragDefault(Some(DndOperation::Copy)));
+    assert_eq!(state.dnd_hint.operation, Some(DndOperation::Copy));
 }

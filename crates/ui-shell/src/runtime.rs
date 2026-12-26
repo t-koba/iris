@@ -45,7 +45,7 @@ pub(crate) use transfer_driver::tests::{
 
 use crate::input::dnd::DndOperation;
 use crate::state::{CacheEncryptionPolicy, PendingFileItem};
-use dnd::forced_dnd_operation;
+pub(crate) use dnd::forced_dnd_operation;
 use iris_auth::credential_manager::{
     CredentialError, CredentialManager, GoogleDriveSecret, OneDriveSecret, SharePointSecret,
 };

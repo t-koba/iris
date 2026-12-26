@@ -217,7 +217,10 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
     // change instead of relying on some later setting change to write them.
     let saves_tabs = !matches!(message, Message::LayoutConfigLoaded(..));
     let tabs_before = state.tab_layout_fingerprint();
-    let task = dispatch(state, message);
+    let mut task = dispatch(state, message);
+    if let Some(lookup) = refresh_dnd_hint(state) {
+        task = Task::batch([task, lookup]);
+    }
     cancel_stale_sftp_open(state);
     #[cfg(windows)]
     gc_stale_retained_move(state);
@@ -302,6 +305,13 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         Message::Settings(message) => settings::handle(state, message),
         Message::RemoteTransport(message) => remote_transport::handle(state, message),
         Message::Tab(message) => tabs::handle(state, message),
+        Message::DragDefault(operation) => {
+            state.dnd_hint.pending = false;
+            if state.dnd_hint.destination.is_some() {
+                state.dnd_hint.operation = operation;
+            }
+            Task::none()
+        }
         Message::DragStart { .. }
         | Message::EntryReleased { .. }
         | Message::DragHover(..)

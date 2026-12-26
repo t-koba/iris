@@ -3,7 +3,6 @@ use crate::i18n::{tr, tr_with};
 use crate::messages::{AppMenuCommand, Message, NavigationMessage, PaneMessage, SidebarMessage};
 use crate::runtime::app_runtime;
 use crate::state::{AppState, ClipboardContent, SortKey, SortOrder, ViewMode};
-use crate::update::file_ops::current_dnd_operation;
 use crate::update::helpers::{is_compact_layout, is_ultra_compact_layout, pane_available_width};
 use iced::widget::{button, container, pick_list, row, space, text};
 use iced::{Element, Length};
@@ -414,7 +413,7 @@ pub(super) fn view_status_bar(
     // External drags can arrive before a pointer position is available.
     // Only resolve the action here when there is no cursor preview.
     if state.mouse_position.is_none() && state.active_dialog.is_none() {
-        if let Some(operation) = current_dnd_operation(state) {
+        if let Some(operation) = state.dnd_hint.operation {
             parts.push(super::layout::dnd_operation_label(operation));
         }
     }

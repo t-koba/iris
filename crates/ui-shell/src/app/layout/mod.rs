@@ -10,7 +10,6 @@ use crate::state::{
     AppState, ContextMenuKind, ContextMenuState, DialogState, PreviewPosition, ResizeState,
     ResizeTarget,
 };
-use crate::update::file_ops::current_dnd_operation;
 use crate::views::{conflict_dialog, dialogs, notifications, preview, theme};
 use crate::widgets::context_menu_overlay::ContextMenuOverlay;
 use iced::widget::{
@@ -276,7 +275,7 @@ fn drag_ghost_data(state: &AppState) -> Option<DragGhostData> {
     }
 
     let count = tr_with("dnd-ghost-items", &[("count", count.into())]);
-    let detail = match current_dnd_operation(state) {
+    let detail = match state.dnd_hint.operation {
         Some(operation) => format!("{} · {count}", dnd_operation_label(operation)),
         None => count,
     };
