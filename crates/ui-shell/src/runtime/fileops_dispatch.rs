@@ -67,14 +67,7 @@ impl AppRuntime {
     ) -> Result<PathBuf, String> {
         let resolved = self.resolve_backend(directory);
         let drive_source = is_google_drive_backend_id(&source.key.backend_id);
-        let path = &source.display_path;
-        // Preserve the existing native-path basename behavior for non-Drive transfers.
-        let path = if drive_source || is_google_drive_backend_id(&resolved.backend_id) {
-            path.as_str()
-        } else {
-            path.trim_end_matches(['/', '\\'])
-        };
-        let component = Path::new(path)
+        let component = Path::new(&source.display_path)
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| {

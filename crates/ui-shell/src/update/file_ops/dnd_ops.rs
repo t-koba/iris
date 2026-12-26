@@ -192,7 +192,7 @@ pub fn perform_external_drop(
 fn dnd_target_directory(state: &AppState, target: DndTarget) -> Result<Option<PathBuf>, String> {
     let directory = match target {
         DndTarget::PaneDirectory { pane } => state.pane_checked(pane).and_then(|pane| {
-            let current_path = pane.current_path.trim();
+            let current_path = pane.current_path.as_str();
             (!current_path.is_empty()).then(|| PathBuf::from(current_path))
         }),
         DndTarget::Entry { pane, index } => {
@@ -225,5 +225,27 @@ fn warn(state: &mut AppState, key: &str) {
         tr(&format!("{key}-title")),
         tr(&format!("{key}-body")),
         vec![NotificationAction::Dismiss],
+    );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn drop_preserves_the_exact_folder_and_filename() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("photo\\");
+    let folder = temp.path().join("album ");
+    std::fs::write(&source, b"image").unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    let mut state = AppState::default();
+    state.pane_mut(0).current_path = folder.to_str().unwrap().to_owned();
+    let _ = perform_external_drop(
+        &mut state,
+        vec![source],
+        Some(DndTarget::PaneDirectory { pane: 0 }),
+    );
+    let pending = state.pending_operation.unwrap();
+    assert_eq!(
+        Path::new(&pending.items[0].destination_path),
+        folder.join("photo\\")
     );
 }
