@@ -68,19 +68,31 @@ impl SftpClient {
                 writes.next().await.expect("full write window")?;
             }
             let count = (length - offset).min(write_size as u64) as usize;
-            reader.read_exact(&mut data[..count]).await?;
+            // A paused source must not hide a rejected WRITE or its timeout.
+            // Keep the same read across replies: read_exact can be partial.
+            {
+                let read = reader.read_exact(&mut data[..count]);
+                tokio::pin!(read);
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(reply) = writes.next(), if !writes.is_empty() => { reply?; }
+                        result = &mut read => { result?; break; }
+                    }
+                }
+            }
             // The session frames the borrowed bytes immediately. Only the
             // acknowledgements remain in flight, not a task per packet.
             writes.push(raw.write_nowait(id, offset, &data[..count])?);
+        }
+        while let Some(result) = writes.next().await {
+            result?;
         }
         if reader.read(&mut [0]).await? != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "upload source grew",
             ));
-        }
-        while let Some(result) = writes.next().await {
-            result?;
         }
         if raw.fstat(id).await?.attrs.size != Some(length) {
             return Err(io::Error::other("SFTP stage length changed"));
