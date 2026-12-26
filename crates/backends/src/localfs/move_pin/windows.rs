@@ -855,10 +855,11 @@ fn retain_parent(
 /// Holds every physical ancestor through the destination parent, not the leaf.
 #[must_use]
 pub struct MoveDestinationReservation {
+    // Drop the installed-file hold and its alias before the parent chain.
+    adapter: LocalFsAdapter,
     _chain: Vec<File>,
     _ancestors: Vec<File>,
     path: PathBuf,
-    adapter: LocalFsAdapter,
     leaf: ObjectRef,
 }
 
@@ -935,6 +936,17 @@ struct ShareAlias {
 }
 
 impl ShareAlias {
+    fn create(original: &Path, id: &str) -> io::Result<Option<Self>> {
+        let path = original.with_file_name(format!(".{}", new_recovery_name()?));
+        if std::fs::hard_link(original, &path).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            path,
+            id: id.to_owned(),
+        }))
+    }
+
     fn check(&self) -> io::Result<()> {
         let link = File::options()
             .read(true)
@@ -1060,8 +1072,6 @@ impl ShareSource {
         use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
         self.validate()?;
         let id = stable_id_string(&self.file)?;
-        let name = format!(".{}", new_recovery_name()?);
-        let path = self.original.with_file_name(&name);
         let anchor = File::options()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
@@ -1071,12 +1081,7 @@ impl ShareSource {
             return Err(io::Error::other("share source changed"));
         }
         self.file = anchor;
-        if std::fs::hard_link(&self.original, &path).is_ok() {
-            self.alias = Some(ShareAlias {
-                path,
-                id: id.clone(),
-            });
-        }
+        self.alias = ShareAlias::create(&self.original, &id)?;
         let pin = pin_file(&self.original)?;
         if stable_id_string(&pin)? != id {
             return Err(io::Error::other("share source replaced during SSH setup"));
@@ -1087,7 +1092,13 @@ impl ShareSource {
         }
         self.file = pin;
         self.validate()?;
-        Ok(self.alias.as_ref().map(|_| name))
+        Ok(self.alias.as_ref().map(|link| {
+            link.path
+                .file_name()
+                .expect("generated name")
+                .to_string_lossy()
+                .into_owned()
+        }))
     }
 
     pub fn paths(&self) -> (&Path, &Path) {
@@ -1112,20 +1123,81 @@ impl ShareSource {
     }
 }
 
+fn hold_install(path: &Path, expected: &StableId, sharing: FILE_SHARE_MODE) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .share_mode(sharing)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    require_plain_regular_file(&file)?;
+    if stable_id_string(&file)? != expected.0 {
+        return Err(io::Error::other("move destination changed"));
+    }
+    Ok(file)
+}
+
 impl MoveDestinationReservation {
     /// Keep the installed plain file read-only and non-replaceable through
     /// comparison and the final source rename.
     pub fn hold_install(&self, expected: &StableId) -> io::Result<File> {
-        let file = File::options()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&self.path)?;
-        require_plain_regular_file(&file)?;
-        if stable_id_string(&file)? != expected.0 {
-            return Err(io::Error::other("move destination changed"));
+        hold_install(&self.path, expected, FILE_SHARE_READ)
+    }
+}
+
+/// Owned by the per-proposal adapter through the journaled source handoff.
+/// The installed handle must close before alias cleanup requests DELETE.
+pub(in crate::localfs) struct InstalledShare {
+    file: File,
+    alias: Option<ShareAlias>,
+}
+
+impl InstalledShare {
+    pub(in crate::localfs) async fn read(
+        hold: &std::sync::OnceLock<Self>,
+        path: PathBuf,
+        expected: StableId,
+        transport: Option<&dyn crate::localfs::adapter::StageTransport>,
+    ) -> Result<iris_core_domain::types::read_handle::ReadHandle, BackendError> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+        let mapped = transport.is_some();
+        let (installed, meta) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let anchor = hold_install(&path, &expected, FILE_SHARE_READ | FILE_SHARE_DELETE)?;
+            require_single_link(file_link_count(&anchor)?)?;
+            let alias = if mapped {
+                ShareAlias::create(&path, &expected.0)?
+            } else {
+                None
+            };
+            let file = hold_install(&path, &expected, FILE_SHARE_READ)?;
+            drop(anchor);
+            if let Some(link) = &alias {
+                link.check()?;
+                if file_link_count(&file)? != 2 {
+                    return Err(io::Error::other("unexpected installed links"));
+                }
+            }
+            let meta = file.metadata()?;
+            Ok((Self { file, alias }, meta))
+        })
+        .await
+        .map_err(|e| map_pin_error(io::Error::other(e)))?
+        .map_err(map_pin_error)?;
+        hold.set(installed).map_err(|_| BackendError::Unsupported {
+            operation: "repeated retained upload verification",
+        })?;
+        let installed = hold.get().expect("installed hold");
+        if let (Some(transport), Some(link)) = (transport, &installed.alias) {
+            if let Some(remote) = transport.open_installed_link(&link.path, &meta).await {
+                return Ok(remote);
+            }
         }
-        Ok(file)
+        Ok(iris_core_domain::types::read_handle::ReadHandle {
+            stream: Box::pin(tokio::fs::File::from_std(
+                installed.file.try_clone().map_err(map_pin_error)?,
+            )),
+            content_length: Some(meta.len()),
+            content_range: None,
+        })
     }
 }
 
@@ -1164,7 +1236,10 @@ pub(in crate::localfs) fn reserve_move_destination(
         )
     };
     let path = parent.join(leaf);
-    let adapter = LocalFsAdapter::new(parent, backend_id.clone());
+    let mut adapter = LocalFsAdapter::new(parent, backend_id.clone());
+    if mapped_share {
+        adapter.installed_share = Some(Box::default());
+    }
     let leaf = adapter.make_object_ref(&path, None)?;
     Ok(MoveDestinationReservation {
         adapter,

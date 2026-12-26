@@ -14,6 +14,18 @@ pub(super) struct Upload {
 
 #[async_trait::async_trait]
 impl iris_backends::localfs::adapter::StageTransport for Upload {
+    #[cfg(windows)]
+    async fn open_installed_link(
+        &self,
+        path: &Path,
+        meta: &std::fs::Metadata,
+    ) -> Option<iris_core_domain::types::read_handle::ReadHandle> {
+        let remote = self.mapping.remote_path_for(path)?;
+        self.client
+            .open_mapped_read(&remote, meta.len(), meta.modified().ok()?)
+            .await
+    }
+
     async fn try_write(
         &self,
         path: &Path,

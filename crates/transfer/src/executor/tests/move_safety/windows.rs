@@ -519,6 +519,23 @@ async fn retained_proposal_success_restores_after_restart() {
     struct Upload(Arc<AtomicU32>);
     #[async_trait]
     impl iris_backends::localfs::adapter::StageTransport for Upload {
+        async fn open_installed_link(
+            &self,
+            path: &std::path::Path,
+            meta: &std::fs::Metadata,
+        ) -> Option<ReadHandle> {
+            assert_ne!(path.file_name().unwrap(), std::ffi::OsStr::new("moved.bin"));
+            assert!(fs::write(path.with_file_name("moved.bin"), b"changed")
+                .await
+                .is_err());
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(ReadHandle {
+                stream: Box::pin(fs::File::open(path).await.unwrap()),
+                content_length: Some(meta.len()),
+                content_range: None,
+            })
+        }
+
         async fn try_write(
             &self,
             _path: &std::path::Path,
@@ -539,7 +556,11 @@ async fn retained_proposal_success_restores_after_restart() {
     let (tx, _) = watch::channel(ProgressInfo::single_file(0, None, false));
     let result = proposal.confirm(&control, &tx).await.unwrap();
     assert!(result.removed_pinned_source);
-    assert_eq!(uploads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let share = std::env::var_os("IRIS_TEST_SHARE_DRIVE");
+    assert_eq!(
+        uploads.load(std::sync::atomic::Ordering::SeqCst),
+        if share.is_some() { 2 } else { 1 }
+    );
     assert!(!source_root.path().join("source.bin").try_exists().unwrap());
     assert_eq!(
         fs::read(dest_root.path().join("parent/moved.bin"))
@@ -547,7 +568,7 @@ async fn retained_proposal_success_restores_after_restart() {
             .unwrap(),
         payload
     );
-    if let Some(root) = std::env::var_os("IRIS_TEST_SHARE_DRIVE") {
+    if let Some(root) = share {
         use iris_backends::localfs::move_pin::windows::ShareSource;
         let root = std::path::PathBuf::from(root);
         let parent = dest_root.path().join("parent");

@@ -70,6 +70,17 @@ pub fn metadata_result(
 /// false requires an untouched reader and an empty, rewound file.
 #[async_trait]
 pub trait StageTransport: Send + Sync {
+    /// Windows retained Move verifies the installed file, not the stage.
+    /// Only the identity-checked, single-use link is offered to the transport.
+    #[cfg(windows)]
+    async fn open_installed_link(
+        &self,
+        _path: &Path,
+        _meta: &std::fs::Metadata,
+    ) -> Option<ReadHandle> {
+        None
+    }
+
     async fn try_write(
         &self,
         path: &Path,
@@ -88,6 +99,8 @@ pub struct LocalFsAdapter {
     /// NFS mount: no trash, range writes, reflink or unverified no-replace mutations.
     network_mount: bool,
     pub(super) transport: Option<Box<dyn StageTransport>>,
+    #[cfg(windows)]
+    pub(super) installed_share: Option<Box<std::sync::OnceLock<move_pin::windows::InstalledShare>>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     verification: Option<std::sync::Arc<super::verified_move::VerifiedMove>>,
     ticket_counter: AtomicU64,
@@ -229,6 +242,8 @@ impl LocalFsAdapter {
             can_clone: cfg!(any(target_os = "linux", target_os = "macos")),
             network_mount: false,
             transport: None,
+            #[cfg(windows)]
+            installed_share: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             verification: None,
             ticket_counter: AtomicU64::new(1),
@@ -245,6 +260,8 @@ impl LocalFsAdapter {
             can_clone: false,
             network_mount: true,
             transport: None,
+            #[cfg(windows)]
+            installed_share: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             verification: None,
             ticket_counter: AtomicU64::new(1),

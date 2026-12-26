@@ -121,6 +121,21 @@ impl BackendAdapter for LocalFsAdapter {
             });
         }
         let path = self.resolve(object)?;
+        #[cfg(windows)]
+        if let Some(hold) = &self.installed_share {
+            if range.is_some() {
+                return Err(BackendError::Unsupported {
+                    operation: "partial retained upload verification",
+                });
+            }
+            return move_pin::windows::InstalledShare::read(
+                hold,
+                path,
+                object.key.stable_id.clone(),
+                self.transport.as_deref(),
+            )
+            .await;
+        }
         debug!(
             backend_id = %self.backend_id,
             path_hash = %iris_core_domain::observability::path_hash(&object.display_path),
