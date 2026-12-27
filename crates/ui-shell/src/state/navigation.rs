@@ -158,7 +158,13 @@ pub struct PaneState {
     pub selected_indices: HashSet<EntryIndex>,
     pub selection_anchor_key: Option<ObjectKey>,
     pub focused_index: Option<EntryIndex>,
-    pub(crate) entry_indices_by_object_key: HashMap<ObjectKey, Vec<EntryIndex>>,
+    pub(crate) entry_indices_by_object_key: HashMap<ObjectKey, EntryIndex>,
+    /// Extra rows for object keys shared by several paths (hard links); most
+    /// files have exactly one row and need no list allocation.
+    pub(crate) entry_extra_indices_by_object_key: HashMap<ObjectKey, Vec<EntryIndex>>,
+    /// False while rows were assigned without replace_entries/append_entries,
+    /// so the maps above do not yet cover every row.
+    pub(crate) entries_indexed: bool,
     pub(crate) visible_entry_indices: Vec<EntryIndex>,
     pub(crate) visible_entry_positions: Vec<usize>,
     pub(crate) visible_folder_indices: Vec<EntryIndex>,
@@ -274,6 +280,8 @@ impl Default for PaneState {
             selection_anchor_key: None,
             focused_index: None,
             entry_indices_by_object_key: HashMap::new(),
+            entry_extra_indices_by_object_key: HashMap::new(),
+            entries_indexed: false,
             visible_entry_indices: Vec::new(),
             visible_entry_positions: Vec::new(),
             visible_folder_indices: Vec::new(),
@@ -508,6 +516,8 @@ impl PaneState {
     pub fn clear_entries(&mut self) {
         self.entries.clear();
         self.entry_indices_by_object_key.clear();
+        self.entry_extra_indices_by_object_key.clear();
+        self.entries_indexed = true;
         self.visible_entry_indices.clear();
         self.visible_entry_positions.clear();
         self.visible_folder_indices.clear();
@@ -530,6 +540,9 @@ impl PaneState {
         let first_new_index = self.entries.len();
         self.entries.extend(entries);
         self.index_entries_from(first_new_index);
+        if first_new_index == 0 {
+            self.entries_indexed = true;
+        }
         self.visible_entry_positions
             .resize(self.entries.len(), ENTRY_NOT_VISIBLE);
 
@@ -714,36 +727,67 @@ impl PaneState {
     }
 
     pub(crate) fn entry_index_by_object_key(&self, object_key: &ObjectKey) -> Option<EntryIndex> {
-        self.entry_indices_for_object_key(object_key)
-            .first()
-            .copied()
-    }
-
-    /// Every row for one object identity: hard links appear under several
-    /// paths, so a single indexed row cannot decide alias-sensitive checks.
-    pub(crate) fn entry_indices_for_object_key(&self, object_key: &ObjectKey) -> Vec<EntryIndex> {
-        if let Some(indices) = self.entry_indices_by_object_key.get(object_key) {
-            let valid: Vec<EntryIndex> = indices
-                .iter()
-                .copied()
-                .filter(|index| {
-                    self.entries
-                        .get(entry_offset(*index))
-                        .is_some_and(|entry| entry.object_ref.key == *object_key)
-                })
-                .collect();
-            if !valid.is_empty() {
-                return valid;
+        if let Some(&index) = self.entry_indices_by_object_key.get(object_key) {
+            if self
+                .entry(index)
+                .is_some_and(|entry| entry.object_ref.key == *object_key)
+            {
+                return Some(index);
+            }
+        }
+        if let Some(&index) = self
+            .entry_extra_indices_by_object_key
+            .get(object_key)
+            .and_then(|extra| extra.first())
+        {
+            if self
+                .entry(index)
+                .is_some_and(|entry| entry.object_ref.key == *object_key)
+            {
+                return Some(index);
             }
         }
         // Rows assigned without replace_entries leave the index absent or
-        // stale (tests do this); find every alias by identity instead.
+        // stale (tests do this); find the row by identity instead.
         self.entries
             .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.object_ref.key == *object_key)
-            .map(|(index, _)| entry_index(index))
-            .collect()
+            .position(|entry| entry.object_ref.key == *object_key)
+            .map(entry_index)
+    }
+
+    /// Whether any row for one object identity satisfies `matches`. Hard
+    /// links share an object key under several paths, so alias-sensitive
+    /// checks must consider every row, not just the indexed first one.
+    pub(crate) fn any_entry_for_object_key(
+        &self,
+        object_key: &ObjectKey,
+        mut matches: impl FnMut(&ListEntry) -> bool,
+    ) -> bool {
+        if self.entries_indexed {
+            let Some(&first) = self.entry_indices_by_object_key.get(object_key) else {
+                return false;
+            };
+            if self
+                .entry(first)
+                .is_some_and(|entry| entry.object_ref.key == *object_key && matches(entry))
+            {
+                return true;
+            }
+            return self
+                .entry_extra_indices_by_object_key
+                .get(object_key)
+                .is_some_and(|extra| {
+                    extra.iter().any(|&index| {
+                        self.entry(index).is_some_and(|entry| {
+                            entry.object_ref.key == *object_key && matches(entry)
+                        })
+                    })
+                });
+        }
+        self.entries
+            .iter()
+            .filter(|entry| entry.object_ref.key == *object_key)
+            .any(&mut matches)
     }
 
     pub(crate) fn entry_by_object_key(&self, key: &ObjectKey) -> Option<&ListEntry> {
@@ -921,17 +965,27 @@ impl PaneState {
 
     fn rebuild_entry_indices_by_object_key(&mut self) {
         self.entry_indices_by_object_key.clear();
+        self.entry_extra_indices_by_object_key.clear();
         self.entry_indices_by_object_key.reserve(self.entries.len());
         self.index_entries_from(0);
+        self.entries_indexed = true;
     }
 
     fn index_entries_from(&mut self, start: usize) {
         for (offset, entry) in self.entries[start..].iter().enumerate() {
-            let index = start + offset;
-            self.entry_indices_by_object_key
-                .entry(entry.object_ref.key.clone())
-                .or_default()
-                .push(entry_index(index));
+            let index = entry_index(start + offset);
+            if self
+                .entry_indices_by_object_key
+                .contains_key(&entry.object_ref.key)
+            {
+                self.entry_extra_indices_by_object_key
+                    .entry(entry.object_ref.key.clone())
+                    .or_default()
+                    .push(index);
+            } else {
+                self.entry_indices_by_object_key
+                    .insert(entry.object_ref.key.clone(), index);
+            }
         }
     }
 }

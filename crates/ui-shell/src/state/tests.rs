@@ -547,6 +547,8 @@ fn entry_object_key_index_tracks_replace_append_and_clear() {
     let bravo = tmp_entry("bravo.txt");
     let alpha_key = alpha.object_ref.key.clone();
     let bravo_key = bravo.object_ref.key.clone();
+    let mut alpha_alias = alpha.clone();
+    alpha_alias.name = "alpha-alias.txt".to_string();
     pane.replace_entries(vec![alpha, bravo]);
 
     assert_eq!(pane.entry_index_by_object_key(&alpha_key), Some(0));
@@ -557,6 +559,11 @@ fn entry_object_key_index_tracks_replace_append_and_clear() {
     pane.append_entries(vec![charlie]);
 
     assert_eq!(pane.entry_index_by_object_key(&charlie_key), Some(2));
+
+    pane.append_entries(vec![alpha_alias]);
+    assert_eq!(pane.entry_index_by_object_key(&alpha_key), Some(0));
+    assert!(pane.any_entry_for_object_key(&alpha_key, |entry| { entry.name == "alpha-alias.txt" }));
+    assert!(!pane.any_entry_for_object_key(&alpha_key, |entry| { entry.name == "missing.txt" }));
     pane.select_single(2);
     assert_eq!(pane.selection_anchor_index(), Some(2));
 

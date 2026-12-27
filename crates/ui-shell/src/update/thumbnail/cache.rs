@@ -160,19 +160,16 @@ pub fn thumbnail_cache_key_is_current(state: &AppState, key: &ThumbnailCacheKey)
     // identity while appearing under different paths. The pane index lists
     // every alias; the exact full key (path and revision stamp) still decides.
     state.active_panes().into_iter().any(|pane| {
-        pane.entry_indices_for_object_key(&key.object_key)
-            .into_iter()
-            .any(|index| {
-                pane.entry(index)
-                    .is_some_and(|entry| ThumbnailCacheKey::from_entry(entry) == *key)
-            })
+        pane.any_entry_for_object_key(&key.object_key, |entry| {
+            ThumbnailCacheKey::from_entry(entry) == *key
+        })
     })
 }
 
 /// Prunes the cache to the entries shown in any pane. Borrow listing keys;
 /// only stale work and cache entries need owned keys across the mutation.
 pub fn prune_thumbnail_cache(state: &mut AppState) {
-    let mut stale = state
+    let candidates = state
         .thumbnail_cache
         .keys()
         .chain(state.thumbnail_inflight.keys())
@@ -180,22 +177,20 @@ pub fn prune_thumbnail_cache(state: &mut AppState) {
         .chain(&state.thumbnail_generation_queue)
         .map(|key| ((&key.object_key, &key.path, key.size, key.mtime), key))
         .collect::<std::collections::HashMap<_, _>>();
-    for entry in state
-        .active_panes()
-        .into_iter()
-        .flat_map(|pane| &pane.entries)
-    {
-        if stale.is_empty() {
-            break;
-        }
-        stale.remove(&(
-            &entry.object_ref.key,
-            &entry.object_ref.display_path,
-            entry.size,
-            entry.mtime,
-        ));
-    }
-    let stale = stale.into_values().cloned().collect();
+    // Each candidate is checked against the rows for its own object identity
+    // instead of scanning both listings once per prune.
+    let stale: std::collections::HashSet<ThumbnailCacheKey> = candidates
+        .values()
+        .filter(|key| {
+            let key = **key;
+            !state.active_panes().into_iter().any(|pane| {
+                pane.any_entry_for_object_key(&key.object_key, |entry| {
+                    ThumbnailCacheKey::from_entry(entry) == *key
+                })
+            })
+        })
+        .map(|key| (*key).clone())
+        .collect();
     discard_thumbnails(state, stale);
 }
 
