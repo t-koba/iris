@@ -182,8 +182,10 @@ impl MediaWorkers {
                 .stderr(Stdio::null())
                 .kill_on_drop(true)
                 .spawn()?;
-            let mut input = child.stdin.take().unwrap();
-            let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
+            let (Some(mut input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+                return Err(io::Error::other("media worker pipes unavailable"));
+            };
+            let mut output = tokio::io::BufReader::new(output);
             input.write_all(&request).await?;
             // A range message is R and a big-endian offset. JSON metadata
             // begins with a digit or null, so it ends the request stream.
