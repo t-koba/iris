@@ -60,9 +60,6 @@ impl SftpClient {
         length: u64,
         upload: StageUpload<'_>,
     ) -> io::Result<bool> {
-        // Take the readback observer out once, up front: the overlapped
-        // verification future borrows it for the whole payload, and the
-        // sequential path below borrows it again after that future is done.
         let (is_move, readback) = match upload {
             StageUpload::Move { readback } => (true, readback),
             StageUpload::Copy => (false, None),
@@ -96,18 +93,28 @@ impl SftpClient {
         }
         getrandom::fill(&mut challenge)
             .map_err(|_| std::io::Error::other("cannot bind upload stage"))?;
+        // A truncate to zero can force the entire subsequent copy to disk
+        // at CLOSE (ext4 auto_da_alloc). For multi-packet copies put the
+        // challenge beyond the first packet instead. Shrinking away the
+        // challenge leaves a hole which the first WRITE fills; the stage
+        // must still grow to pass the final size check. Moves sync anyway.
+        let offset = if !is_move && length >= write_size as u64 + challenge.len() as u64 {
+            stage.seek(io::SeekFrom::Start(write_size as u64)).await?
+        } else {
+            0
+        };
         stage.write_all(&challenge).await?;
         stage.flush().await?;
         stage.sync_all().await?;
-        let matched = handle.read(0, challenge.len() as u32).await;
+        let matched = handle.read(offset, challenge.len() as u32).await;
         // Truncate through the mount to discard cached challenge bytes.
-        // We need the server to see the reset, not a durable empty file.
-        stage.set_len(0).await?;
         if !matches!(matched, Ok(bytes) if bytes == challenge) {
+            stage.set_len(0).await?;
             stage.rewind().await?;
             return Ok(false);
         }
-        if self.0.reply(raw.fstat(id).await)?.attrs.size != Some(0) {
+        stage.set_len(offset).await?;
+        if self.0.reply(raw.fstat(id).await)?.attrs.size != Some(offset) {
             return Err(io::Error::other("SFTP stage reset not visible"));
         }
 
