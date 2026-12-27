@@ -479,33 +479,23 @@ impl SftpHandle {
         size: u64,
         acked: Option<tokio::sync::watch::Receiver<u64>>,
     ) -> impl stream::Stream<Item = io::Result<Cursor<Vec<u8>>>> + Unpin {
-        use futures_util::TryStreamExt;
-        let chunk = self.session.read_size;
-        let offsets = (0..size).step_by(chunk).chain([size]);
-        // Only the earliest unacknowledged range can become readable next.
-        // Wait once before filling the READ window, not once per slot on
-        // every prefix advance. Include the EOF probe in the same ordering.
-        stream::try_unfold(
-            (offsets, acked),
-            move |(mut offsets, mut gate)| async move {
-                let Some(offset) = offsets.next() else {
-                    return Ok(None);
-                };
-                if let Some(rx) = &mut gate {
-                    let end = offset.saturating_add(chunk as u64).min(size);
-                    rx.wait_for(|prefix| *prefix >= end)
-                        .await
-                        .map_err(|_| io::Error::other("upload acknowledgement closed"))?;
+        let window = transfer_window(self.session.read_size);
+        let offsets = (0..size).step_by(self.session.read_size);
+        stream::iter(offsets.chain([size]))
+            .map(move |offset| {
+                let handle = Arc::clone(&self);
+                let gate = acked.clone();
+                async move {
+                    if let Some(mut gate) = gate {
+                        let end = (offset + handle.session.read_size as u64).min(size);
+                        if gate.wait_for(|prefix| *prefix >= end).await.is_err() {
+                            return Err(io::Error::other("upload acknowledgement closed"));
+                        }
+                    }
+                    handle.transfer_chunk(offset, size).await.map(Cursor::new)
                 }
-                Ok(Some((offset, (offsets, gate))))
-            },
-        )
-        .map_ok(move |offset| {
-            let handle = Arc::clone(&self);
-            async move { handle.transfer_chunk(offset, size).await.map(Cursor::new) }
-        })
-        .try_buffered(transfer_window(chunk))
-        .boxed()
+            })
+            .buffered(window)
     }
 
     async fn transfer_chunk(&self, offset: u64, size: u64) -> io::Result<Vec<u8>> {
