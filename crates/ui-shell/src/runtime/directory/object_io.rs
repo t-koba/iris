@@ -285,10 +285,14 @@ impl AppRuntime {
                 let full_path =
                     self.absolute_display_path(backend_id, &entry.object_ref.display_path);
                 if let Some(seen) = &mut seen {
-                    seen.insert((
+                    // Pages can overlap while a folder changes. Don't stage
+                    // or hydrate the same row twice; names alone aren't unique.
+                    if !seen.insert((
                         entry.object_ref.display_path.clone(),
                         entry.object_ref.key.stable_id.clone(),
-                    ));
+                    )) {
+                        continue;
+                    }
                 }
                 self.remember_listed_remote_object(
                     &entry.object_ref,

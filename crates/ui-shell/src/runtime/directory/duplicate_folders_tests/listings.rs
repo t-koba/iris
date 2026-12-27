@@ -213,6 +213,7 @@ async fn duplicate_folder_navigation_preserves_object_identity() {
             )),
         )
         .await;
+        assert_eq!(state.pane(pane).entries.len(), 2);
         let a = folder_index(&state, "a");
         let b = folder_index(&state, "b");
         let path = state

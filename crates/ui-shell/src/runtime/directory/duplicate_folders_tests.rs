@@ -75,8 +75,8 @@ impl BackendAdapter for DuplicateFolders {
                 let listing = self.0.lock().unwrap().clone();
                 match (listing, cursor.is_some()) {
                     (RootListing::Both, false) => (&[("a", "same")], true),
-                    (RootListing::Both, true)
-                    | (RootListing::SurvivorOnly | RootListing::EmptySurvivor, false) => {
+                    (RootListing::Both, true) => (&[("a", "same"), ("b", "same")], false),
+                    (RootListing::SurvivorOnly | RootListing::EmptySurvivor, false) => {
                         (&[("b", "same")], false)
                     }
                     (RootListing::Paused(resume), false) => {
