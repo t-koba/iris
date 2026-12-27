@@ -37,14 +37,6 @@ fn pane_is_scrolling_fast(state: &AppState, pane_idx: usize) -> bool {
             .is_some_and(|last| last.elapsed() <= FAST_SCROLL_GATE_WINDOW)
 }
 
-fn request_priority_rank(priority: RequestPriority) -> u8 {
-    match priority {
-        RequestPriority::Visible => 0,
-        RequestPriority::Nearby => 1,
-        RequestPriority::Background => 2,
-    }
-}
-
 /// Thumbnail candidates in the prefetch range of every grid pane, as
 /// `(pane_idx, index, distance from the visible rows, key)`.
 fn prefetch_candidates(state: &AppState) -> Vec<(usize, EntryIndex, usize, ThumbnailCacheKey)> {
@@ -89,49 +81,37 @@ fn prefetch_candidates(state: &AppState) -> Vec<(usize, EntryIndex, usize, Thumb
 }
 
 /// Deduplicated by cache key, keeping the best priority.
-pub(super) fn collect_missing_candidates(
-    state: &AppState,
-) -> Vec<(usize, u8, RequestPriority, EntryIndex, usize)> {
-    let mut best = std::collections::HashMap::<
-        ThumbnailCacheKey,
-        (usize, u8, RequestPriority, EntryIndex, usize),
-    >::new();
-    for (pane_idx, index, distance, key) in prefetch_candidates(state) {
+pub(super) fn collect_missing_candidates(state: &AppState) -> Vec<ThumbnailCacheKey> {
+    let mut best = std::collections::HashMap::new();
+    for (pane, index, distance, key) in prefetch_candidates(state) {
         if state.thumbnail_cache.contains_key(&key)
             || state.thumbnail_inflight.contains_key(&key)
             || state.thumbnail_unsupported.contains(&key)
         {
             continue;
         }
-        let media_priority = thumbnail_priority_rank(key.path());
-        let request_priority = request_priority_for(distance, key.path());
-        let candidate = (distance, media_priority, request_priority, index, pane_idx);
-        let rank = |(distance, media, priority, _, _): &(usize, u8, RequestPriority, _, _)| {
-            (request_priority_rank(*priority), *distance, *media)
-        };
-        best.entry(key)
-            .and_modify(|existing| {
-                if rank(&candidate) < rank(existing) {
-                    *existing = candidate;
-                }
-            })
-            .or_insert(candidate);
+        let rank = (
+            request_priority_for(distance, key.path()),
+            distance,
+            thumbnail_priority_rank(key.path()),
+            pane,
+            index,
+        );
+        let current = best.entry(key).or_insert(rank);
+        *current = (*current).min(rank);
     }
-
-    let mut result: Vec<_> = best.into_values().collect();
-    result.sort_by_key(|(distance, media_priority, priority, _, _)| {
-        (request_priority_rank(*priority), *distance, *media_priority)
-    });
-    result
+    let mut result: Vec<_> = best.into_iter().collect();
+    result.sort_unstable_by_key(|(_, rank)| *rank);
+    result.into_iter().map(|(key, _)| key).collect()
 }
 
 /// Paths inside every pane's prefetch range.
 pub(super) fn collect_desired_paths(
     state: &AppState,
-) -> std::collections::HashSet<ThumbnailCacheKey> {
+) -> std::collections::HashMap<ThumbnailCacheKey, (usize, EntryIndex)> {
     prefetch_candidates(state)
         .into_iter()
-        .map(|(_, _, _, key)| key)
+        .map(|(pane, index, _, key)| (key, (pane, index)))
         .collect()
 }
 
@@ -158,7 +138,6 @@ mod tests {
     use iris_core_domain::types::list::ListEntry;
     use iris_core_domain::types::metadata::MetadataLevel;
     use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
-    use iris_thumb_preview::scheduler::RequestPriority;
 
     #[test]
     fn pdf_candidate_tracks_feature_support() {
@@ -230,14 +209,14 @@ mod tests {
 
         let candidates = collect_missing_candidates(&state);
         assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].3, 0);
+        assert_eq!(candidates[0].path(), "/tmp/keep-photo.jpg");
 
         let desired = collect_desired_paths(&state);
         assert!(desired
-            .iter()
+            .keys()
             .any(|key| key.path() == "/tmp/keep-photo.jpg"));
         assert!(!desired
-            .iter()
+            .keys()
             .any(|key| key.path() == "/tmp/hidden-photo.jpg"));
     }
 
@@ -270,7 +249,7 @@ mod tests {
             pane.rebuild_visible_indices();
         }
 
-        let normal_count = collect_missing_candidates(&state).len();
+        let normal = collect_missing_candidates(&state);
         {
             let pane = state.pane_mut(0);
             pane.scroll_velocity_y = FAST_SCROLL_VELOCITY_PX_PER_SEC + 1.0;
@@ -278,9 +257,8 @@ mod tests {
         }
         let fast_candidates = collect_missing_candidates(&state);
 
-        assert!(fast_candidates.len() < normal_count);
-        assert!(fast_candidates
-            .iter()
-            .all(|candidate| candidate.2 == RequestPriority::Visible));
+        assert!(!fast_candidates.is_empty());
+        assert!(fast_candidates.len() < normal.len());
+        assert!(normal.starts_with(&fast_candidates));
     }
 }

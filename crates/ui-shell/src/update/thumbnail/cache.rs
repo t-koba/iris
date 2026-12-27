@@ -92,12 +92,6 @@ fn discard_thumbnails(state: &mut AppState, stale_keys: HashSet<ThumbnailCacheKe
         .thumbnail_inflight
         .retain(|key, _| !stale_keys.contains(key));
     state
-        .thumbnail_generation_queued
-        .retain(|key| !stale_keys.contains(key));
-    state
-        .thumbnail_generation_requests
-        .retain(|key, _| !stale_keys.contains(key));
-    state
         .thumbnail_unsupported
         .retain(|key| !stale_keys.contains(key));
     state
@@ -107,10 +101,7 @@ fn discard_thumbnails(state: &mut AppState, stale_keys: HashSet<ThumbnailCacheKe
 
 pub fn stop_thumbnail_work(state: &mut AppState) {
     state.thumbnail_generation_queue.clear();
-    state.thumbnail_generation_queued.clear();
-    state.thumbnail_generation_requests.clear();
     state.thumbnail_inflight.clear();
-    state.thumbnail_schedulers.clear();
 }
 
 pub fn insert_thumbnail_cache(
@@ -183,9 +174,7 @@ pub fn prune_thumbnail_cache(state: &mut AppState) {
         .keys()
         .chain(state.thumbnail_inflight.keys())
         .chain(&state.thumbnail_unsupported)
-        .chain(&state.thumbnail_generation_queued)
         .chain(&state.thumbnail_generation_queue)
-        .chain(state.thumbnail_generation_requests.keys())
         .map(|key| ((&key.object_key, &key.path, key.size, key.mtime), key))
         .collect::<std::collections::HashMap<_, _>>();
     for entry in state
@@ -205,7 +194,6 @@ pub fn prune_thumbnail_cache(state: &mut AppState) {
     }
     let stale = stale.into_values().cloned().collect();
     discard_thumbnails(state, stale);
-    state.thumbnail_schedulers.clear();
 }
 
 #[cfg(test)]
@@ -361,21 +349,7 @@ mod tests {
             crate::state::ThumbnailJob::new("local".into()),
         );
         state.thumbnail_unsupported.insert(stale_key.clone());
-        state
-            .thumbnail_generation_queue
-            .push_back(stale_key.clone());
-        state.thumbnail_generation_queued.insert(stale_key.clone());
-        state.thumbnail_generation_requests.insert(
-            stale_key.clone(),
-            crate::state::QueuedThumbnailRequest {
-                object_key: ObjectKey {
-                    backend_id: BackendId("local".to_string()),
-                    stable_id: StableId("/tmp/b.jpg".to_string()),
-                },
-                backend_type: "local".to_string(),
-                priority: RequestPriority::Nearby,
-            },
-        );
+        state.thumbnail_generation_queue.push(stale_key.clone());
 
         prune_thumbnail_cache(&mut state);
 
@@ -384,8 +358,6 @@ mod tests {
         assert!(!state.thumbnail_inflight.contains_key(&stale_key));
         assert!(!state.thumbnail_unsupported.contains(&stale_key));
         assert!(!state.thumbnail_generation_queue.contains(&stale_key));
-        assert!(!state.thumbnail_generation_queued.contains(&stale_key));
-        assert!(!state.thumbnail_generation_requests.contains_key(&stale_key));
     }
 
     #[test]
@@ -415,16 +387,7 @@ mod tests {
                     .thumbnail_inflight
                     .insert(key.clone(), crate::state::ThumbnailJob::new("s3".into()));
                 state.thumbnail_unsupported.insert(key.clone());
-                state.thumbnail_generation_queue.push_back(key.clone());
-                state.thumbnail_generation_queued.insert(key.clone());
-                state.thumbnail_generation_requests.insert(
-                    key.clone(),
-                    crate::state::QueuedThumbnailRequest {
-                        object_key: key.object_key.clone(),
-                        backend_type: "s3".into(),
-                        priority: RequestPriority::Nearby,
-                    },
-                );
+                state.thumbnail_generation_queue.push(key.clone());
             }
 
             let should_invalidate = new_path == "Café.jpg";
@@ -439,11 +402,6 @@ mod tests {
                 assert_eq!(state.thumbnail_inflight.contains_key(key), retained);
                 assert_eq!(state.thumbnail_unsupported.contains(key), retained);
                 assert_eq!(state.thumbnail_generation_queue.contains(key), retained);
-                assert_eq!(state.thumbnail_generation_queued.contains(key), retained);
-                assert_eq!(
-                    state.thumbnail_generation_requests.contains_key(key),
-                    retained
-                );
             }
             let expected_keys = keys
                 .into_iter()

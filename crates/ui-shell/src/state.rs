@@ -11,17 +11,15 @@ use crate::remote_transport::RemoteTransportMapping;
 use crate::undo::UndoJournal;
 use iced::keyboard::Modifiers;
 use iris_core_domain::types::object::ObjectKey;
-use iris_thumb_preview::scheduler::ThumbnailScheduler;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use cache::{
     memory_budget_limit_input_from_bytes, parse_memory_budget_limit_input_mib,
     parse_thumbnail_cache_limit_input_mib, thumbnail_cache_limit_input_from_bytes, CachedThumbnail,
-    EntryCacheStamp, FolderStats, PreviewData, QueuedThumbnailRequest, StorageUsage,
-    ThumbnailCacheKey, ThumbnailCacheLru, DEFAULT_MEMORY_BUDGET_LIMIT_BYTES,
-    DEFAULT_THUMBNAIL_CACHE_LIMIT_BYTES,
+    EntryCacheStamp, FolderStats, PreviewData, StorageUsage, ThumbnailCacheKey, ThumbnailCacheLru,
+    DEFAULT_MEMORY_BUDGET_LIMIT_BYTES, DEFAULT_THUMBNAIL_CACHE_LIMIT_BYTES,
 };
 pub use layout::{
     ListColumnKind, ListColumnSpec, PreviewPosition, PropertiesPosition, ResizeState, ResizeTarget,
@@ -229,10 +227,7 @@ pub struct AppState {
     pub thumbnail_cache_bytes: usize,
     pub thumbnail_cache_limit_bytes: usize,
     pub memory_budget_limit_bytes: usize,
-    pub thumbnail_generation_queue: VecDeque<ThumbnailCacheKey>,
-    pub thumbnail_generation_queued: HashSet<ThumbnailCacheKey>,
-    pub thumbnail_generation_requests: HashMap<ThumbnailCacheKey, QueuedThumbnailRequest>,
-    pub thumbnail_schedulers: HashMap<String, ThumbnailScheduler>,
+    pub thumbnail_generation_queue: Vec<ThumbnailCacheKey>,
     pub thumbnail_inflight: HashMap<ThumbnailCacheKey, ThumbnailJob>,
     pub thumbnail_unsupported: HashSet<ThumbnailCacheKey>,
 
@@ -373,10 +368,7 @@ impl Default for AppState {
             thumbnail_cache_bytes: 0,
             thumbnail_cache_limit_bytes: DEFAULT_THUMBNAIL_CACHE_LIMIT_BYTES,
             memory_budget_limit_bytes: DEFAULT_MEMORY_BUDGET_LIMIT_BYTES,
-            thumbnail_generation_queue: VecDeque::new(),
-            thumbnail_generation_queued: HashSet::new(),
-            thumbnail_generation_requests: HashMap::new(),
-            thumbnail_schedulers: HashMap::new(),
+            thumbnail_generation_queue: Vec::new(),
             thumbnail_inflight: HashMap::new(),
             thumbnail_unsupported: HashSet::new(),
             sidebar_visible: true,

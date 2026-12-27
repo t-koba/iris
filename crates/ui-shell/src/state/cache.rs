@@ -3,7 +3,6 @@ use iris_core_domain::memory_budget::MemoryBudgetPermit;
 use iris_core_domain::types::list::ListEntry;
 use iris_core_domain::types::metadata::MediaMetadata;
 use iris_core_domain::types::object::ObjectKey;
-use iris_thumb_preview::scheduler::RequestPriority;
 use std::collections::HashMap;
 use std::time::SystemTime;
 
@@ -84,13 +83,6 @@ impl ThumbnailCacheKey {
     pub fn path(&self) -> &str {
         &self.path
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct QueuedThumbnailRequest {
-    pub object_key: ObjectKey,
-    pub backend_type: String,
-    pub priority: RequestPriority,
 }
 
 #[derive(Clone, Debug)]

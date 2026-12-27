@@ -35,9 +35,6 @@ pub fn reset_directory_state(state: &mut AppState) {
     reset_pane_directory_state(state, 0);
     clear_thumbnail_cache(state);
     clear_preview_state(state);
-    state.thumbnail_generation_queue.clear();
-    state.thumbnail_generation_queued.clear();
-    state.thumbnail_generation_requests.clear();
 }
 
 pub fn reset_pane_directory_state(state: &mut AppState, pane_idx: usize) {

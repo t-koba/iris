@@ -4,9 +4,8 @@ use crate::state::{AppState, CachedThumbnail, EntryIndex, ThumbnailCacheKey, Vie
 use crate::update::helpers::grid_items_per_row_for_pane;
 use iced::Task;
 use iris_core_domain::types::list::ListEntry;
-use iris_core_domain::types::object::ObjectKey;
 use iris_core_domain::types::thumbnail::{ImageFormat, ThumbnailHint};
-use iris_thumb_preview::scheduler::{RequestPriority, ThumbnailRequest, ThumbnailScheduler};
+use iris_thumb_preview::scheduler::RequestPriority;
 use std::path::Path;
 
 mod cache;

@@ -4,7 +4,7 @@ Iris is a cross-platform file manager for local disks, SMB/NFS shares, read-only
 
 - **Browse** two folders side by side. Drag tabs to reorder them or drag files over a folder to see whether dropping will copy or move them.
 - **Organize** large folders as details load. Size and date filters update automatically. Sort by creation or modification date on Google Drive and pCloud. Batch rename checks for missing modification dates instead of using today’s date.
-- **Preview** photos, embedded RAW images, videos, PDFs and text (up to 2,000 characters). Iris skips automatic previews for online-only files. Large images may exceed your memory budget.
+- **Preview** photos, embedded RAW images, videos, PDFs and text (up to 2,000 characters). Scrolling schedules thumbnails for the visible area and nearby rows without searching the whole folder for each image. Iris skips automatic previews for online-only files. Large images may exceed your memory budget.
 - **Search** subfolders by name, file details, GPS area or PDF text without a saved index. PDF search can miss text and doesn’t perform OCR.
 
 Video and PDF previews, including duration and page counts, and native image fallback decoding run in separate processes. If a decoder crashes, Iris won’t retry that preview until the file changes or you restart Iris. This applies to local files and to remote files read in ranges when Iris can identify their revision. On Linux, desktop thumbnail sharing requires unencrypted caching.
@@ -58,7 +58,7 @@ Iris はローカルディスク、SMB/NFS 共有、読み取り専用の SFTP�
 
 - **閲覧:** 2 つのフォルダーを並べて表示し、タブをドラッグして並べ替えられます。ファイルをフォルダーの上にドラッグすると、コピーか移動かを確認できます。
 - **整理:** 大きなフォルダーでも、サイズや日時が判明するたびに絞り込み結果が更新されます。Google Drive と pCloud では作成日時や更新日時で並べ替えられます。一括リネームでは不明な更新日時を今日の日付で代用せず、取得してからプレビューします。
-- **プレビュー:** 写真、RAW の埋め込み画像、動画、PDF、テキスト（先頭 2,000 文字まで）を表示できます。オンライン専用のファイルは自動プレビューしません。大きな画像はメモリの上限を超えると表示できない場合があります。
+- **プレビュー:** 写真、RAW の埋め込み画像、動画、PDF、テキスト（先頭 2,000 文字まで）を表示できます。スクロール時は画像ごとにフォルダー全体を探さず、表示範囲とその周辺のサムネイルを優先します。オンライン専用のファイルは自動プレビューしません。大きな画像はメモリの上限を超えると表示できない場合があります。
 - **検索:** インデックスを保存せず、名前、ファイル情報、GPS の範囲、PDF 本文でサブフォルダーを検索します。PDF の文字を検出できない場合があります。OCR は行いません。
 
 動画・PDF のプレビュー（再生時間・ページ数の取得を含む）と静止画の補助デコードは別プロセスで実行します。異常終了した場合、同じローカルファイルや範囲読み取りで版を識別できるリモートファイルは、変更されるか Iris を再起動するまで再処理しません。Linux でデスクトップとサムネイルを共有するには暗号化しないキャッシュが必要です。
