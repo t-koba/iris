@@ -533,42 +533,50 @@ impl SftpHandle {
     // busy. Dropping the reader drops all outstanding request futures.
     // During upload no READ is issued for a range whose WRITE
     // has not been acknowledged yet. `acked` is the contiguous acknowledged
-    // prefix of the payload on the writing channel; ranges are supplied in
-    // offset order so the consumer verifies while later writes are in flight.
+    // prefix on the writing channel; one offset stream gates ranges before
+    // bounded read futures so each watch update has a single waiter rather
+    // than waking one receiver per in-flight range.
     fn transfer_chunks(
         self: Arc<Self>,
         size: u64,
         acked: Option<tokio::sync::watch::Receiver<u64>>,
     ) -> impl stream::Stream<Item = io::Result<Cursor<Vec<u8>>>> + Unpin {
-        let window = transfer_window(self.session.read_size);
-        let offsets = (0..size).step_by(self.session.read_size);
-        stream::iter(offsets.chain([size]))
+        let read_size = self.session.read_size;
+        let window = transfer_window(read_size);
+        let offsets = (0..size).step_by(read_size).chain([size]);
+        let offsets = Box::pin(stream::try_unfold(
+            (offsets, acked),
+            move |(mut offsets, mut gate)| async move {
+                let Some(offset) = offsets.next() else {
+                    return Ok::<_, io::Error>(None);
+                };
+                if let Some(gate) = gate.as_mut() {
+                    let end = offset.saturating_add(read_size as u64).min(size);
+                    #[cfg(feature = "sftp-perf-diagnostics")]
+                    let mut false_predicates = 0_u64;
+                    let ready = gate
+                        .wait_for(|prefix| {
+                            let ready = *prefix >= end;
+                            #[cfg(feature = "sftp-perf-diagnostics")]
+                            if !ready {
+                                false_predicates += 1;
+                            }
+                            ready
+                        })
+                        .await;
+                    #[cfg(feature = "sftp-perf-diagnostics")]
+                    ACK_GATE_FALSE_PREDICATES.fetch_add(false_predicates, Ordering::Relaxed);
+                    if ready.is_err() {
+                        return Err(io::Error::other("upload acknowledgement closed"));
+                    }
+                }
+                Ok(Some((offset, (offsets, gate))))
+            },
+        ));
+        offsets
             .map(move |offset| {
                 let handle = Arc::clone(&self);
-                let gate = acked.clone();
-                async move {
-                    if let Some(mut gate) = gate {
-                        let end = (offset + handle.session.read_size as u64).min(size);
-                        #[cfg(feature = "sftp-perf-diagnostics")]
-                        let mut false_predicates = 0_u64;
-                        let ready = gate
-                            .wait_for(|prefix| {
-                                let ready = *prefix >= end;
-                                #[cfg(feature = "sftp-perf-diagnostics")]
-                                if !ready {
-                                    false_predicates += 1;
-                                }
-                                ready
-                            })
-                            .await;
-                        #[cfg(feature = "sftp-perf-diagnostics")]
-                        ACK_GATE_FALSE_PREDICATES.fetch_add(false_predicates, Ordering::Relaxed);
-                        if ready.is_err() {
-                            return Err(io::Error::other("upload acknowledgement closed"));
-                        }
-                    }
-                    handle.transfer_chunk(offset, size).await.map(Cursor::new)
-                }
+                async move { handle.transfer_chunk(offset?, size).await.map(Cursor::new) }
             })
             .buffered(window)
     }
