@@ -186,16 +186,27 @@ impl SftpClient {
             if let (Some(gate), Ok(mount_stage)) = (gate.as_ref(), stage.try_clone().await) {
                 let mut acknowledged = gate.clone();
                 // Clone the already-open mount handle, never reopen the staging
-                // pathname. This best-effort flush can drain early dirty data
-                // while later SFTP writes continue; the final server fsync below
-                // remains mandatory before the stage can be published.
+                // pathname. Hint writeback for each acknowledged range while
+                // later writes continue; the final server fsync below remains
+                // mandatory before the stage can be published.
                 Box::pin(async move {
-                    if acknowledged
-                        .wait_for(|prefix| *prefix >= EARLY_STAGE_SYNC_BYTES)
-                        .await
-                        .is_ok()
-                    {
-                        let _ = mount_stage.sync_data().await;
+                    let mut scheduled = 0_u64;
+                    while scheduled < length {
+                        // Copy the prefix out before awaiting the hint.
+                        let prefix = match acknowledged.wait_for(|p| *p > scheduled).await {
+                            Ok(prefix) => *prefix,
+                            // The upload finished or failed; its mandatory
+                            // final sync (or the error) settles the stage.
+                            Err(_) => break,
+                        };
+                        let end = prefix.min(scheduled + EARLY_STAGE_SYNC_BYTES).min(length);
+                        iris_platform_integration::copy::hint_writeback(
+                            &mount_stage,
+                            scheduled,
+                            end,
+                        )
+                        .await;
+                        scheduled = end;
                     }
                     Ok(())
                 })

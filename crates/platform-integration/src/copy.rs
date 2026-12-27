@@ -66,11 +66,9 @@ pub async fn stream_to_stage(
 }
 
 #[cfg(target_os = "linux")]
-fn start_writeback(file: std::os::fd::OwnedFd, start: u64, end: u64) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: the owned descriptor stays live, and both offsets are bounded
-    // by the bytes already written to the regular file. No cursor movement.
-    let fd = file.as_raw_fd();
+fn sync_file_range_write(fd: std::os::fd::RawFd, start: u64, end: u64) -> io::Result<()> {
+    // SAFETY: the caller owns the descriptor, and both offsets are bounded
+    // by bytes already placed in the regular file. No cursor movement.
     if unsafe {
         libc::sync_file_range(
             fd,
@@ -80,13 +78,57 @@ fn start_writeback(file: std::os::fd::OwnedFd, start: u64, end: u64) -> io::Resu
         )
     } == 0
     {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        // Unavailable on some filesystems and in restricted sandboxes.
-        Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM) => Ok(()),
-        _ => Err(error),
+}
+
+#[cfg(target_os = "linux")]
+fn start_writeback(file: std::os::fd::OwnedFd, start: u64, end: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    match sync_file_range_write(file.as_raw_fd(), start, end) {
+        Ok(()) => Ok(()),
+        Err(error) => match error.raw_os_error() {
+            // Unavailable on some filesystems and in restricted sandboxes.
+            Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM) => Ok(()),
+            _ => Err(error),
+        },
+    }
+}
+
+/// Best-effort writeback for a range another writer has already placed in the
+/// held file. Linux initiates range writeback without waiting for completion
+/// (falling back to a data sync where range hints are unsupported); other
+/// platforms sync file data. Callers still verify and sync before publishing.
+pub async fn hint_writeback(file: &tokio::fs::File, start: u64, end: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsFd;
+        if start >= end {
+            return;
+        }
+        if let Ok(fd) = file.as_fd().try_clone_to_owned() {
+            let std_file = std::fs::File::from(fd);
+            let _ = tokio::task::spawn_blocking(move || {
+                use std::os::fd::AsRawFd;
+                match sync_file_range_write(std_file.as_raw_fd(), start, end) {
+                    Ok(()) => Ok(()),
+                    Err(error) => match error.raw_os_error() {
+                        Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM) => {
+                            std_file.sync_data()
+                        }
+                        _ => Err(error),
+                    },
+                }
+            })
+            .await;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (start, end);
+        let _ = file.sync_data().await;
     }
 }
 
