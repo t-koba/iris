@@ -3,6 +3,8 @@ use super::*;
 use std::collections::BTreeMap;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+const EARLY_STAGE_SYNC_BYTES: u64 = 8 * 1024 * 1024;
+
 pub enum StageUpload<'a> {
     Copy,
     /// Windows verifies the held installation instead of the private stage.
@@ -120,10 +122,7 @@ impl SftpClient {
 
         // The bound writer supports positional READs too. Pipeline them behind
         // acknowledged WRITEs without opening another subsystem or pathname.
-        let (progress, gate) = readback
-            .as_ref()
-            .map(|_| tokio::sync::watch::channel(0_u64))
-            .unzip();
+        let (progress, gate) = is_move.then(|| tokio::sync::watch::channel(0_u64)).unzip();
         let upload = async move {
             let mut pending = BTreeMap::new();
             let mut prefix = 0;
@@ -183,12 +182,35 @@ impl SftpClient {
             }
             Ok(())
         };
-        if let Some(observe) = readback {
-            let chunks = Arc::clone(&handle).transfer_chunks(length, gate);
-            let mut stream = StreamReader::new(chunks);
-            tokio::try_join!(upload, observe.verify(stage, &mut stream))?;
+        let early_stage_sync: BoxFuture<'_, io::Result<()>> = if length > EARLY_STAGE_SYNC_BYTES {
+            if let (Some(gate), Ok(mount_stage)) = (gate.as_ref(), stage.try_clone().await) {
+                let mut acknowledged = gate.clone();
+                // Clone the already-open mount handle, never reopen the staging
+                // pathname. This best-effort flush can drain early dirty data
+                // while later SFTP writes continue; the final server fsync below
+                // remains mandatory before the stage can be published.
+                Box::pin(async move {
+                    if acknowledged
+                        .wait_for(|prefix| *prefix >= EARLY_STAGE_SYNC_BYTES)
+                        .await
+                        .is_ok()
+                    {
+                        let _ = mount_stage.sync_data().await;
+                    }
+                    Ok(())
+                })
+            } else {
+                Box::pin(async { Ok(()) })
+            }
         } else {
-            upload.await?;
+            Box::pin(async { Ok(()) })
+        };
+        if let Some(observe) = readback {
+            let chunks = Arc::clone(&handle).transfer_chunks(length, gate.clone());
+            let mut stream = StreamReader::new(chunks);
+            tokio::try_join!(upload, early_stage_sync, observe.verify(stage, &mut stream))?;
+        } else {
+            tokio::try_join!(upload, early_stage_sync)?;
         }
         handle.finish_transfer().await?;
         Ok(true)
