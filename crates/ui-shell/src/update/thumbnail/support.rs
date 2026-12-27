@@ -12,7 +12,7 @@ pub(super) fn preview_throttled_thumbnail_backend(state: &AppState) -> Option<St
     }
     let key = state.preview_target_key.as_ref()?;
     let backend_type = backend_type_from_backend_id(&key.backend_id);
-    is_network_backend_type(backend_type).then(|| backend_type.to_owned())
+    is_remote_backend_type(backend_type).then(|| backend_type.to_owned())
 }
 
 pub(super) fn backend_type_from_backend_id(
@@ -25,8 +25,10 @@ pub(super) fn backend_type_from_backend_id(
         .unwrap_or(backend_id.0.as_str())
 }
 
-pub(super) fn is_network_backend_type(backend_type: &str) -> bool {
-    matches!(backend_type, "smb" | "nfs" | "s3" | "pcloud")
+/// Anything that is not the local backend downloads over a network or a
+/// cloud API, including providers added after this check was written.
+pub(super) fn is_remote_backend_type(backend_type: &str) -> bool {
+    backend_type != "local"
 }
 
 pub(super) async fn generate_one_thumbnail(

@@ -22,7 +22,7 @@ pub fn observe_thumbnail_latency(backend_type: &str, latency: Duration) -> usize
 
 fn base_workers_for_backend(backend_type: &str) -> usize {
     match backend_type {
-        "localfs" | "s3" | "pcloud" => 8,
+        "local" | "s3" | "pcloud" => 8,
         // SMB/NFS latency is hidden by parallelism; header reads are cheap for the server.
         "smb" | "nfs" => 6,
         _ => 4,

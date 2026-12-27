@@ -1,7 +1,7 @@
 use super::cache::touch_thumbnail_cache_entry;
 use super::candidates::{collect_desired_paths, collect_missing_candidates};
 use super::support::{
-    backend_type_from_backend_id, generate_one_thumbnail, is_network_backend_type,
+    backend_type_from_backend_id, generate_one_thumbnail, is_remote_backend_type,
     preview_throttled_thumbnail_backend,
 };
 use super::*;
@@ -79,7 +79,7 @@ pub fn sync_thumbnail_generation_queue(state: &mut AppState) {
     // Keep in-flight remote downloads to avoid wasting bandwidth.
     state
         .thumbnail_inflight
-        .retain(|key, job| desired.contains_key(key) || is_network_backend_type(&job.backend));
+        .retain(|key, job| desired.contains_key(key) || is_remote_backend_type(&job.backend));
     seed_thumbnail_generation_queue(state);
 }
 
@@ -185,6 +185,22 @@ mod tests {
 
         assert!(state.thumbnail_inflight.contains_key(&shown_key));
         assert!(!state.thumbnail_inflight.contains_key(&hidden_key));
+    }
+
+    #[test]
+    fn remote_backend_types_cover_sftp_and_cloud_providers() {
+        for backend in [
+            "sftp",
+            "webdav",
+            "google-drive",
+            "smb",
+            "nfs",
+            "s3",
+            "pcloud",
+        ] {
+            assert!(is_remote_backend_type(backend), "{backend}");
+        }
+        assert!(!is_remote_backend_type("local"));
     }
 
     #[test]
