@@ -157,12 +157,15 @@ pub fn touch_thumbnail_cache_entry(state: &mut AppState, key: &ThumbnailCacheKey
 
 pub fn thumbnail_cache_key_is_current(state: &AppState, key: &ThumbnailCacheKey) -> bool {
     // An object key is not necessarily unique: hard links share one object
-    // identity while appearing under different paths. Validate the exact full
-    // key against every entry for that object instead of a single indexed hit.
+    // identity while appearing under different paths. The pane index lists
+    // every alias; the exact full key (path and revision stamp) still decides.
     state.active_panes().into_iter().any(|pane| {
-        pane.entries.iter().any(|entry| {
-            entry.object_ref.key == key.object_key && ThumbnailCacheKey::from_entry(entry) == *key
-        })
+        pane.entry_indices_for_object_key(&key.object_key)
+            .into_iter()
+            .any(|index| {
+                pane.entry(index)
+                    .is_some_and(|entry| ThumbnailCacheKey::from_entry(entry) == *key)
+            })
     })
 }
 

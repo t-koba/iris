@@ -158,7 +158,7 @@ pub struct PaneState {
     pub selected_indices: HashSet<EntryIndex>,
     pub selection_anchor_key: Option<ObjectKey>,
     pub focused_index: Option<EntryIndex>,
-    pub(crate) entry_indices_by_object_key: HashMap<ObjectKey, EntryIndex>,
+    pub(crate) entry_indices_by_object_key: HashMap<ObjectKey, Vec<EntryIndex>>,
     pub(crate) visible_entry_indices: Vec<EntryIndex>,
     pub(crate) visible_entry_positions: Vec<usize>,
     pub(crate) visible_folder_indices: Vec<EntryIndex>,
@@ -714,20 +714,36 @@ impl PaneState {
     }
 
     pub(crate) fn entry_index_by_object_key(&self, object_key: &ObjectKey) -> Option<EntryIndex> {
-        if let Some(index) = self.entry_indices_by_object_key.get(object_key).copied() {
-            if self
-                .entries
-                .get(entry_offset(index))
-                .is_some_and(|entry| entry.object_ref.key == *object_key)
-            {
-                return Some(index);
+        self.entry_indices_for_object_key(object_key)
+            .first()
+            .copied()
+    }
+
+    /// Every row for one object identity: hard links appear under several
+    /// paths, so a single indexed row cannot decide alias-sensitive checks.
+    pub(crate) fn entry_indices_for_object_key(&self, object_key: &ObjectKey) -> Vec<EntryIndex> {
+        if let Some(indices) = self.entry_indices_by_object_key.get(object_key) {
+            let valid: Vec<EntryIndex> = indices
+                .iter()
+                .copied()
+                .filter(|index| {
+                    self.entries
+                        .get(entry_offset(*index))
+                        .is_some_and(|entry| entry.object_ref.key == *object_key)
+                })
+                .collect();
+            if !valid.is_empty() {
+                return valid;
             }
         }
-
+        // Rows assigned without replace_entries leave the index absent or
+        // stale (tests do this); find every alias by identity instead.
         self.entries
             .iter()
-            .position(|entry| entry.object_ref.key == *object_key)
-            .map(entry_index)
+            .enumerate()
+            .filter(|(_, entry)| entry.object_ref.key == *object_key)
+            .map(|(index, _)| entry_index(index))
+            .collect()
     }
 
     pub(crate) fn entry_by_object_key(&self, key: &ObjectKey) -> Option<&ListEntry> {
@@ -914,7 +930,8 @@ impl PaneState {
             let index = start + offset;
             self.entry_indices_by_object_key
                 .entry(entry.object_ref.key.clone())
-                .or_insert(entry_index(index));
+                .or_default()
+                .push(entry_index(index));
         }
     }
 }
