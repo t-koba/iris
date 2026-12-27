@@ -1,7 +1,7 @@
 use iris_path_service::{canonical_pcloud_api_base, DEFAULT_PCLOUD_API_BASE};
 use reqwest::Client;
 use serde::Deserialize;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub const DEFAULT_PCLOUD_TRANSFER_IDLE_TIMEOUT_SECS: u64 = 30;
 /// Default buffered pCloud list-folder response cap (16 MiB).
@@ -33,10 +33,24 @@ pub struct PCloudMetadata {
     #[serde(rename = "isfolder")]
     pub is_folder: bool,
     pub size: Option<u64>,
+    #[serde(default, deserialize_with = "optional_date")]
+    pub modified: Option<SystemTime>,
+    #[serde(default, deserialize_with = "optional_date")]
+    pub created: Option<SystemTime>,
     #[serde(rename = "contenttype")]
     pub content_type: Option<String>,
     pub hash: Option<u64>,
     pub contents: Option<Vec<PCloudMetadata>>,
+}
+
+// pCloud's default timeformat is RFC 2822. An unreadable optional date
+// must not hide the rest of the directory or substitute the current time.
+fn optional_date<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<SystemTime>, D::Error> {
+    Ok(Option::<String>::deserialize(input)?
+        .as_deref()
+        .and_then(crate::common::rfc2822_time))
 }
 
 pub struct PCloudApiClient {

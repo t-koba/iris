@@ -823,7 +823,13 @@ mod tests {
                         "name": format!("file-{index}"),
                         "fileid": index + 1,
                         "isfolder": false,
-                        "size": index
+                        "size": index,
+                        "created": "Thu, 01 Jan 1970 00:00:00 +0000",
+                        "modified": match index {
+                            0 => "Thu, 01 Jan 1970 01:00:01 +0100",
+                            1 => "Fri, 02 Jan 1970 00:00:00 +0000",
+                            _ => "unknown",
+                        }
                     })
                 })
                 .collect::<Vec<_>>();
@@ -870,6 +876,16 @@ mod tests {
             .await
             .expect("initial folder listing");
         assert_eq!(first.entries.len(), 250);
+        for (entry, seconds) in first.entries.iter().zip([Some(1), Some(86400), None]) {
+            let ListedEntry::WithMeta(meta) = entry else {
+                panic!("missing listing metadata")
+            };
+            assert_eq!(meta.ctime, Some(std::time::UNIX_EPOCH));
+            assert_eq!(
+                meta.mtime,
+                seconds.map(|n| std::time::UNIX_EPOCH + Duration::from_secs(n))
+            );
+        }
         assert!(first.next_cursor.is_none());
 
         server.await.expect("mock server task");

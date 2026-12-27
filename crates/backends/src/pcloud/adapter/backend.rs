@@ -32,26 +32,25 @@ impl BackendAdapter for PCloudAdapter {
         let entries = metadata
             .contents
             .unwrap_or_default()
-            .iter()
+            .into_iter()
             .map(|item| {
-                let name = item.name.clone();
                 let obj_ref = self.metadata_to_object_ref(
-                    item,
+                    &item,
                     Some(parent_stable_id.clone()),
                     &dir.display_path,
                 )?;
                 Ok(ListedEntry::WithMeta(EntryWithMeta {
                     name: EntryNameOnly {
                         object_ref: obj_ref,
-                        name,
+                        name: item.name,
                         is_dir: item.is_folder,
                         is_type_known: true,
                         is_symlink: false,
                         is_inaccessible: false,
                     },
                     size: item.size,
-                    mtime: None, // pCloud dates are strings and are not parsed
-                    ctime: None,
+                    mtime: item.modified,
+                    ctime: item.created,
                 }))
             })
             .collect::<Result<Vec<_>, BackendError>>()?;
@@ -64,31 +63,29 @@ impl BackendAdapter for PCloudAdapter {
 
     async fn stat(&self, object: &ObjectRef) -> Result<MetadataResult, BackendError> {
         let (is_folder, id) = Self::parse_id(object)?;
-        if is_folder {
-            // Fails when the folder does not exist.
-            self.api().await?.list_folder(id).await?;
-            return Ok(MetadataResult {
-                level: MetadataLevel::L1,
-                is_dir: true,
-                is_type_known: true,
-                size: None,
-                mtime: None,
-                ctime: None,
-                content_type: None,
-                etag: None,
-            });
-        }
-
-        let metadata = self.api().await?.stat_file(id).await?;
+        let api = self.api().await?;
+        let metadata = if is_folder {
+            api.list_folder(id).await?
+        } else {
+            api.stat_file(id).await?
+        };
         Ok(MetadataResult {
             level: MetadataLevel::L1,
-            is_dir: false,
+            is_dir: is_folder,
             is_type_known: true,
-            size: metadata.size,
-            mtime: None,
-            ctime: None,
-            content_type: metadata.content_type.clone(),
-            etag: metadata.hash.map(|h| h.to_string()),
+            size: if is_folder { None } else { metadata.size },
+            mtime: metadata.modified,
+            ctime: metadata.created,
+            content_type: if is_folder {
+                None
+            } else {
+                metadata.content_type
+            },
+            etag: if is_folder {
+                None
+            } else {
+                metadata.hash.map(|h| h.to_string())
+            },
         })
     }
 

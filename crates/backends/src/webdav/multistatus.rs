@@ -5,10 +5,7 @@ use iris_core_domain::types::{
     object::ObjectRef,
 };
 use reqwest::StatusCode;
-use std::{
-    collections::HashSet,
-    time::{Duration, SystemTime},
-};
+use std::collections::HashSet;
 use xml::reader::{ParserConfig2, XmlEvent};
 
 pub(super) const PROPERTIES: &str = r#"<?xml version="1.0" encoding="utf-8"?>
@@ -136,16 +133,8 @@ fn metadata(
                     set_once(&mut meta.size, size)?;
                 }
                 "getlastmodified" => {
-                    let time = chrono::DateTime::parse_from_rfc2822(field.value()?)
-                        .map_err(|_| invalid_data("invalid DAV:getlastmodified"))?;
-                    let secs = time.timestamp();
-                    let delta = Duration::from_secs(secs.unsigned_abs());
-                    let time = if secs < 0 {
-                        SystemTime::UNIX_EPOCH.checked_sub(delta)
-                    } else {
-                        SystemTime::UNIX_EPOCH.checked_add(delta)
-                    }
-                    .ok_or_else(|| invalid_data("DAV:getlastmodified is out of range"))?;
+                    let time = crate::common::rfc2822_time(field.value()?)
+                        .ok_or_else(|| invalid_data("invalid DAV:getlastmodified"))?;
                     set_once(&mut meta.mtime, time)?;
                 }
                 "getcontenttype" => set_once(&mut meta.content_type, field.value()?.to_owned())?,

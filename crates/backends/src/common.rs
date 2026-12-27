@@ -5,6 +5,19 @@ use std::pin::Pin;
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
 
+pub(crate) fn rfc2822_time(value: &str) -> Option<std::time::SystemTime> {
+    use std::time::{Duration, UNIX_EPOCH};
+    let seconds = chrono::DateTime::parse_from_rfc2822(value)
+        .ok()?
+        .timestamp();
+    let delta = Duration::from_secs(seconds.unsigned_abs());
+    if seconds < 0 {
+        UNIX_EPOCH.checked_sub(delta)
+    } else {
+        UNIX_EPOCH.checked_add(delta)
+    }
+}
+
 pub fn open_file_for_read(path: &Path, sequential: bool) -> std::io::Result<fs::File> {
     let std_file = open_std_file_for_read(path, sequential)?;
     apply_platform_read_hints(&std_file, sequential);

@@ -496,7 +496,7 @@ fn json_response_body(padding_bytes: usize) -> Vec<u8> {
 
 fn synthetic_folder_response_body(entry_count: usize) -> Vec<u8> {
     let mut body = br#"{"result":0,"metadata":{"name":"/photos/2026/annual-roll","folderid":123456,"isfolder":true,"contents":["#.to_vec();
-    let timestamp = "Tue, 10 Dec 2026 14:00:00 +0000";
+    let timestamp = "Thu, 10 Dec 2026 14:00:00 +0000";
     for index in 0..entry_count {
         if index != 0 {
             body.push(b',');
