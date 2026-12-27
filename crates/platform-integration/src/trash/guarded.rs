@@ -181,10 +181,17 @@ impl TrashSource {
 #[cfg(target_os = "macos")]
 impl TrashSource {
     pub fn reader(&self) -> io::Result<File> {
-        use std::io::Seek;
-        // Both reads are sequential: relay first, independent comparison next.
-        let mut file = self.file.try_clone()?;
-        file.rewind()?;
+        // A duplicate would share its cursor with the upload while SSH
+        // readback is comparing earlier ranges. Open relative to the held
+        // parent without following links, and check the held inode before I/O.
+        let name = self
+            .path
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing filename"))?;
+        let file = File::from(fs::openat(&self.parent, name, ENTRY, Mode::empty())?);
+        if !self.original.is_file() || !unchanged(&file.metadata()?, &self.original) {
+            return Err(io::Error::other("move source changed before read"));
+        }
         Ok(file)
     }
 
@@ -435,6 +442,28 @@ fn trash_preserves_original_location_and_refuses_a_swapped_name() {
         fs::read(dir.path().join("files").join(record.file_stem().unwrap())).unwrap(),
         b"replacement"
     );
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn move_readers_have_independent_cursors_and_reject_a_replacement() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source");
+    std::fs::write(&path, b"abcd").unwrap();
+    let source = TrashSource::open(&path).unwrap();
+    let mut upload = source.reader().unwrap();
+    let mut verify = source.reader().unwrap();
+    let mut pair = [0; 2];
+    for expected in [b"ab", b"cd"] {
+        for reader in [&mut upload, &mut verify] {
+            reader.read_exact(&mut pair).unwrap();
+            assert_eq!(&pair, expected);
+        }
+    }
+    std::fs::rename(&path, dir.path().join("original")).unwrap();
+    std::fs::write(&path, b"abcd").unwrap();
+    assert!(source.reader().is_err());
 }
 
 #[cfg(all(test, target_os = "macos"))]
