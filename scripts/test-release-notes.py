@@ -43,29 +43,41 @@ class ReleaseNotes(unittest.TestCase):
 
     def test_first_release_notes_answer_new_user_questions(self):
         notes = release_notes_source()
-        for marker in (
+        english = (
             "Iris is a cross-platform file manager",
-            "Iris's first public release",
-            "macOS 14 or later", "Apple Silicon (arm64) only",
-            "Ubuntu 24.04 LTS x86_64", "Windows x64",
-            "Release-package startup checks passed on Ubuntu 24.04 LTS (x86_64)",
-            "macOS 26.7.3 (Apple Silicon/arm64)", "Windows Server 2025 (x64)",
-            "the general CI suite also ran on Ubuntu 26.04 LTS",
-            "macOS 14.0 is the minimum deployment target for this build",
-            "Iris-macos.zip", "Iris-linux-appdir.tar.gz", "Iris-windows-setup.exe",
+            "macOS 14+ on Apple Silicon", "Linux x86_64", "Windows x64",
+            "Search folders by name, file details, GPS area, or PDF text",
+            "PDF search does not perform OCR",
+            "Online-only files are not downloaded for automatic previews",
+            "Canceling leaves completed files in place",
+            "check both locations before retrying an interrupted move",
+            "Windows mapped-share moves use **Jobs → View Move records**",
+            "With an SSH mapping configured for a mounted SMB/NFS share",
+            "copies and moves can use SFTP in either direction",
+            "both paths refer to the same files and changes are visible both ways",
+            "Direct SFTP connections are read-only",
             "Native screen-reader support is not available yet",
-            "Keep backups of irreplaceable data",
-            "macOS 14 以降、Apple Silicon（arm64）のみ",
-            "リリース用パッケージの起動チェックは Ubuntu 24.04 LTS（x86_64）",
-            "macOS 26.7.3（Apple Silicon／arm64）", "Windows Server 2025（x64）で成功しました",
-            "通常の CI テストは Ubuntu 26.04 LTS でも実行しました",
-            "macOS 14.0 はこのビルドの最低デプロイメント対象",
-            "macOS 14 自体では直接実行確認していません",
-            "初めての公開リリースです", "ネイティブのスクリーンリーダー対応はまだありません",
-            "重要なデータはバックアップ", "Iris-windows-setup.exe",
-        ):
+            "Back up irreplaceable files",
+        )
+        japanese = (
+            "Iris の最初の公開リリースです",
+            "macOS 14 以降の Apple Silicon、Linux x86_64、Windows x64",
+            "PDF の OCR は行いません",
+            "オンライン専用ファイルは自動プレビューのためにダウンロードしません",
+            "キャンセルしても完了済みのファイルは残ります",
+            "Windows の共有移動ではローカルの原本を「ジョブ」→「移動記録を表示」",
+            "マウントした SMB/NFS 共有に SSH マッピングを設定すると",
+            "通常ファイルのコピーや移動を双方向で SFTP 経由にできます",
+            "両方のパスが同じファイルを指し、変更が双方向に反映される場合だけ有効にしてください",
+            "SFTP への直接接続は読み取り専用",
+            "Linux の「システム」外観はダークテーマです",
+            "ネイティブのスクリーンリーダーにはまだ対応していません",
+            "重要なファイルはバックアップし",
+        )
+        for marker in (*english, *japanese):
             with self.subTest(marker=marker):
                 self.assertIn(marker, notes)
+        self.assertIn("## 日本語\n\nIris は", notes)
 
     def test_complete_release_body_is_repeatable_and_keeps_both_sections(self):
         warning = step(self.text, "Write unsigned-release warning")
