@@ -14,9 +14,9 @@ of photos, RAW images, video, and PDFs.
   SFTP, S3, pCloud, Google Drive, OneDrive, and HTTPS WebDAV. See the [Google Drive guides](docs/google-drive.md) for OAuth scopes
   and limits, the [OneDrive guide](docs/onedrive.md), the [WebDAV guide](docs/webdav.md), and the [SFTP guide](docs/sftp.md). On Linux, shares mounted through
   GIO (`gio mount` or the desktop file manager) also appear as volumes.
-- **Mapped transfers:** enable an SFTP mapping to copy regular files between a mounted
+- **Mapped transfers:** enable an SFTP mapping to copy or move regular files between a mounted
   SMB/NFS share and a separate local disk over SSH. The deepest enabled mount path wins. If multiple enabled mappings match at that depth, Iris uses the mount instead. Verify that the SSH folder
-  points to the same files: size and modification time are checked, not content identity.
+  points to the same files: when copying from a share, Iris checks size and modification time, not content identity.
   Uploads use a checked sibling stage. Iris uses the mount if SSH setup fails or, for moves to a share,
   the server lacks `fsync@openssh.com` v1.
   On Linux and macOS, moving to a new name verifies the staged file before sending the original
