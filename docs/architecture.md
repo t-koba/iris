@@ -82,6 +82,16 @@ graph TD
 
 保存済み SFTP 接続先は、マウント済み共有の転送対応表とは別に `connections.json` に保存します。パスワードと鍵のパスフレーズは OS の資格情報ストアの `iris-sftp` サービスに保存し、必要なときだけ読み込みます。資格情報を読み込めなくても接続先は残ります。使われなくなった資格情報の参照は削除待ちとして同じファイルに記録し、設定の読み込み・保存時に削除を再試行します。「設定 → 接続」で保存するとサイドバーの「SFTP」に表示されます。開くときに SSH ホスト鍵を検証して接続し、サーバーで解決したルートを表示します。接続済みならセッションを再利用します。開く操作はキャンセルでき、接続先の変更・削除後は、その接続先を表示していたタブがホームに戻ります。接続中のタブのパスはレイアウトに保存しません。
 
+### アクセシビリティ
+
+Iced 0.14 は AccessKit の意味ツリーを統合していません。Kudelma の [2026-11 spike](https://github.com/brylie/Kudelma/blob/main/docs/research/2026-11-a11y-beside-iced-spike.md) は `window::run` と macOS の `SubclassingAdapter` で Iced を fork せず既存ウィンドウに接続し、支援技術の操作をアプリの通常メッセージへ戻せることを示しています。ただし、その UI は Iris と異なり単一の plain-data snapshot から描画し、spike 自身も VoiceOver の名前・値の問題、フォーカス、モーダル、未対応ウィジェットを残し、Windows と Linux は未検証です。これは接続方法の実現可能性であり、Iris の完成した支援技術対応ではありません。
+
+Iris には別の UI snapshot がなく、`AppState` から複数の view 関数が通常ウィジェットと仮想化リストを組み立てます。将来の意味ツリーはこの同じ状態・描画経路から名前、役割、選択、フォーカス、操作を導き、モーダルが入力を受け持つ間は背後の項目を無効化または隠す必要があります。別に手入れするツリーや定期的な全再構築は、画面と食い違い、更新コストも増やすため採用しません。
+
+[AccessKit](https://accesskit.dev/) には Windows UI Automation、macOS NSAccessibility、Linux AT-SPI の adapter がありますが、現在の Linux adapter `accesskit_unix` 0.24.2 は `zbus` 5.19 系を要求します。これは [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html) の修正済み版 6.9.0 未満であり、Linux の配布ゲートが拒否します。Iris は同じ理由で Linux の Iced system-theme integration から `zbus` を外しています。したがって macOS/Windows だけの adapter を完成品とは扱わず、脆弱な依存の例外や自前 D-Bus adapter も追加しません。
+
+**判断:** app-local adapter は可能ですが、現在の Iris では三つの配布 OS を覆う安全な adapter と、仮想リスト・選択・フォーカス・ダイアログを一致させる意味モデルの両方が揃っていないため、まだ production UI に導入しません。AccessKit の修正済み Linux adapter が公開されるか、それを使う Iced 統合が利用できる時点で、既存 view から導く共有 projection を作り、すべての操作 widget の役割と action routing、focus/modal 状態を検査してから各 OS の支援技術で確認します。Iced の upstream 状況は [issue #552](https://github.com/iced-rs/iced/issues/552) を参照します。
+
 ## 主な処理の流れ
 
 ### フォルダの表示
