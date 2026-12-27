@@ -10,7 +10,7 @@ pub struct ReadHandle {
     pub content_range: Option<ByteRange>,
 }
 
-const FILE_BUFFER_BYTES: usize = 1024 * 1024;
+const FILE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 /// Keep small file and range buffers proportional, with room to probe EOF even for empty files.
 pub fn file_buffer_capacity(length: Option<u64>) -> usize {
