@@ -303,7 +303,7 @@ impl GraphClient {
         self.collection(
             &[scope, drive, "items", id, "children"],
             cursor,
-            Some(("$select", LIST_FIELDS)),
+            Some(("$select", STAT_FIELDS)),
             DriveItem::validate,
         )
         .await

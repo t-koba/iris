@@ -3,7 +3,7 @@ use iris_core_domain::{
     backend_adapter::BackendAdapter,
     types::{
         error::BackendError,
-        list::ListCursor,
+        list::{ListCursor, ListedEntry},
         metadata::MetadataLevel,
         object::{BackendId, ObjectKey, ObjectRef, StableId},
         options::ConflictResolution,
@@ -317,7 +317,7 @@ async fn discovers_root_and_pages_with_unmodified_next_link() {
     let server = mock.serve(vec![
         json(ROOT), json(ROOT),
         json(&format!(r#"{{"value":[{{"id":"disk!dir","name":"Photos","folder":{{"childCount":1}}}},{{"id":"disk!special","name":"OneNote","package":{{}}}}],"@odata.nextLink":"{next}"}}"#)),
-        json(&format!(r#"{{"value":[{FILE}]}}"#)),
+        json(r#"{"value":[{"id":"disk!file","name":"雪 #1.raw","file":{"mimeType":"image/example"},"size":1234,"lastModifiedDateTime":"2024-01-02T03:04:05Z","createdDateTime":"2024-01-01T00:00:00Z"}]}"#),
         json(r#"{"id":"disk!file","name":"雪 #1.raw","parentReference":{"id":"disk!root"}}"#),
     ]);
     assert_eq!(adapter.connect().await.unwrap().display_name, "OneDrive");
@@ -335,6 +335,19 @@ async fn discovers_root_and_pages_with_unmodified_next_link() {
     assert_eq!(first.next_cursor.as_ref().unwrap().0, next);
     let last = adapter.list_names(&root, first.next_cursor).await.unwrap();
     assert!(last.next_cursor.is_none());
+    assert_eq!(first.entries[0].metadata_level(), MetadataLevel::L0);
+    let ListedEntry::WithMeta(listed) = &last.entries[0] else {
+        panic!("children page metadata missing");
+    };
+    assert_eq!(listed.size, Some(1234));
+    assert_eq!(
+        listed.mtime,
+        Some(UNIX_EPOCH + Duration::from_secs(1_704_164_645))
+    );
+    assert_eq!(
+        listed.ctime,
+        Some(UNIX_EPOCH + Duration::from_secs(1_704_067_200))
+    );
     let file = last.entries[0].name();
     assert_eq!(file.name, "雪 #1.raw");
     assert!(!file.is_dir);

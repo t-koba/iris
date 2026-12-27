@@ -47,7 +47,7 @@ impl BackendAdapter for OneDriveAdapter {
                 let display_path = child_path(&dir.display_path, &item.name);
                 let is_dir = item.folder.is_some();
                 let is_type_known = is_dir || item.file.is_some();
-                ListedEntry::NameOnly(EntryNameOnly {
+                let name = EntryNameOnly {
                     object_ref: self.object_ref(
                         item.id,
                         Some(dir.key.stable_id.clone()),
@@ -58,6 +58,22 @@ impl BackendAdapter for OneDriveAdapter {
                     is_type_known,
                     is_symlink: false,
                     is_inaccessible: !is_type_known,
+                };
+                // Children pages request the stat fields (STAT_FIELDS), so a
+                // complete record needs no per-item lookup. Incomplete or
+                // untyped records keep the NameOnly path.
+                let mtime = timestamp(item.last_modified_date_time.as_deref())
+                    .ok()
+                    .flatten();
+                let complete = is_type_known && mtime.is_some() && (is_dir || item.size.is_some());
+                if !complete {
+                    return ListedEntry::NameOnly(name);
+                }
+                ListedEntry::WithMeta(EntryWithMeta {
+                    size: (!is_dir).then_some(item.size).flatten(),
+                    mtime,
+                    ctime: timestamp(item.created_date_time.as_deref()).ok().flatten(),
+                    name,
                 })
             })
             .collect();

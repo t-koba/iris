@@ -9,7 +9,7 @@ use iris_core_domain::{
     types::{
         capability::CapabilitySet,
         error::{AuthErrorDetail, BackendError, NetworkErrorDetail},
-        list::{EntryNameOnly, ListCursor, ListPage, ListedEntry},
+        list::{EntryNameOnly, EntryWithMeta, ListCursor, ListPage, ListedEntry},
         metadata::{is_strong_http_etag, MetadataLevel, MetadataResult},
         object::{BackendId, ObjectKey, ObjectRef, StableId},
         operation::{
