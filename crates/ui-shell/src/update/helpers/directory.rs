@@ -194,19 +194,15 @@ async fn read_directory_with_guidance(
     let parent_stable_id = app_runtime().stable_id_for_path(&path);
     let mut snapshot_write =
         app_runtime().begin_directory_snapshot_for_path(path.to_string_lossy().as_ref());
-    let mut snapshot_batch = Vec::with_capacity(DIRECTORY_BATCH_LIMIT);
     while let Some(de) = rd.next_entry().await.map_err(|e| e.to_string())? {
         let name = de.file_name().to_string_lossy().to_string();
         let hidden = name.starts_with('.');
         let entry = build_local_l0_entry_safe(de, name, &backend_id, &parent_stable_id).await;
-        snapshot_batch.push(entry.clone());
-        if snapshot_batch.len() >= DIRECTORY_BATCH_LIMIT {
-            if snapshot_write.as_ref().is_some_and(|write| {
-                !app_runtime().append_directory_snapshot_entries(write, &snapshot_batch)
-            }) {
-                snapshot_write = None;
-            }
-            snapshot_batch.clear();
+        if snapshot_write
+            .as_mut()
+            .is_some_and(|write| !write.push(&entry))
+        {
+            snapshot_write = None;
         }
         if !show_hidden && hidden {
             continue;
@@ -215,15 +211,8 @@ async fn read_directory_with_guidance(
         entries.push(entry);
     }
 
-    if !snapshot_batch.is_empty()
-        && snapshot_write.as_ref().is_some_and(|write| {
-            !app_runtime().append_directory_snapshot_entries(write, &snapshot_batch)
-        })
-    {
-        snapshot_write = None;
-    }
     if let Some(write) = snapshot_write {
-        let _ = app_runtime().complete_directory_snapshot(write);
+        let _ = write.complete();
     }
 
     Ok(entries)
@@ -450,7 +439,6 @@ async fn stream_path_directory(
     let backend_id = app_runtime().backend_id_for_path(&local_path);
     let parent_stable_id = app_runtime().stable_id_for_path(&local_path);
     let mut snapshot_write = app_runtime().begin_directory_snapshot_for_path(path);
-    let mut snapshot_batch = Vec::with_capacity(DIRECTORY_BATCH_LIMIT);
     let mut batch = Vec::with_capacity(DIRECTORY_HEAD_LIMIT);
     let mut pending = ProjectionBatch::default();
     let mut head_sent = false;
@@ -509,14 +497,11 @@ async fn stream_path_directory(
         let name = de.file_name().to_string_lossy().to_string();
         let hidden = name.starts_with('.');
         let entry = build_local_l0_entry_safe(de, name, &backend_id, &parent_stable_id).await;
-        snapshot_batch.push(entry.clone());
-        if snapshot_batch.len() >= DIRECTORY_BATCH_LIMIT {
-            if snapshot_write.as_ref().is_some_and(|write| {
-                !app_runtime().append_directory_snapshot_entries(write, &snapshot_batch)
-            }) {
-                snapshot_write = None;
-            }
-            snapshot_batch.clear();
+        if snapshot_write
+            .as_mut()
+            .is_some_and(|write| !write.push(&entry))
+        {
+            snapshot_write = None;
         }
         if !show_hidden && hidden {
             continue;
@@ -553,15 +538,8 @@ async fn stream_path_directory(
         }
     }
 
-    if !snapshot_batch.is_empty()
-        && snapshot_write.as_ref().is_some_and(|write| {
-            !app_runtime().append_directory_snapshot_entries(write, &snapshot_batch)
-        })
-    {
-        snapshot_write = None;
-    }
     if let Some(write) = snapshot_write {
-        let _ = app_runtime().complete_directory_snapshot(write);
+        let _ = write.complete();
     }
 
     if !head_sent {

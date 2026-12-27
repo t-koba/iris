@@ -168,11 +168,12 @@ fn cancelled_snapshot_write_reclaims_its_staging_rows() {
         is_inaccessible: false,
         annotation: None,
     };
-    let write = runtime
+    let mut write = runtime
         .begin_directory_snapshot_for_path(&root)
         .expect("snapshot generation");
     let generation = write.generation;
-    assert!(runtime.append_directory_snapshot_entries(&write, &[entry]));
+    assert!(write.push(&entry));
+    assert!(write.flush());
     drop(write);
 
     // Generations come from a durable counter and are never reused. A cancelled write
@@ -214,11 +215,11 @@ fn cached_s3_entries_restore_size_hints_into_object_context() {
     );
     entry.metadata_level = MetadataLevel::L1;
     entry.size = Some(12);
-    let write = runtime
+    let mut write = runtime
         .begin_directory_snapshot(&backend_id, &parent_stable_id)
         .expect("snapshot generation");
-    assert!(runtime.append_directory_snapshot_entries(&write, &[entry]));
-    assert!(runtime.complete_directory_snapshot(write));
+    assert!(write.push(&entry));
+    assert!(write.complete());
 
     let cached_entries = runtime.cached_entries_for_key(&key, true);
     let [cached] = cached_entries.as_slice() else {
@@ -269,15 +270,15 @@ fn cached_directory_entries_restore_completed_generation_and_filter_hidden_items
         is_inaccessible: false,
         annotation: None,
     };
-    let entries = vec![
+    let entries = [
         entry("visible.txt", "visible-id"),
         entry(".hidden", "hidden-id"),
     ];
-    let write = runtime
+    let mut write = runtime
         .begin_directory_snapshot_for_path(&root)
         .expect("snapshot generation");
-    assert!(runtime.append_directory_snapshot_entries(&write, &entries));
-    assert!(runtime.complete_directory_snapshot(write));
+    assert!(entries.iter().all(|entry| write.push(entry)));
+    assert!(write.complete());
     let key = ObjectKey {
         backend_id: backend_id.clone(),
         stable_id: parent_stable_id.clone(),

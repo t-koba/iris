@@ -277,7 +277,6 @@ impl AppRuntime {
                 .list_names(&dir, cursor.clone())
                 .await
                 .map_err(|error| guidance.format_backend(error))?;
-            let mut snapshot_page = Vec::with_capacity(page.entries.len());
             let mut metadata_page = Vec::with_capacity(page.entries.len());
             for listed_entry in page.entries {
                 listed_count += 1;
@@ -295,28 +294,22 @@ impl AppRuntime {
                     &entry.object_ref,
                     &entry.object_ref.display_path,
                 );
-                entry.object_ref.display_path = full_path.clone();
+                entry.object_ref.display_path = full_path;
                 if !entry.metadata_pending() {
-                    metadata_page.push(CachedObject {
-                        backend_id: entry.object_ref.key.backend_id.0.clone(),
-                        stable_id: entry.object_ref.key.stable_id.0.clone(),
-                        display_path: entry.object_ref.display_path.clone(),
-                        size: if entry.is_dir && entry.is_type_known {
-                            None
-                        } else {
-                            entry.size
-                        },
-                        mtime: entry.mtime,
-                        content_type: mime_guess::from_path(&entry.name)
+                    metadata_page.push(cached_object(
+                        &entry,
+                        mime_guess::from_path(&entry.name)
                             .first()
                             .map(|mime| mime.to_string()),
-                        etag: None,
-                        cached_level: MetadataLevel::L1,
-                        last_accessed: SystemTime::now(),
-                    });
+                    ));
                 }
                 let hidden = entry.name.starts_with('.');
-                snapshot_page.push(entry.clone());
+                if snapshot_write
+                    .as_mut()
+                    .is_some_and(|write| !write.push(&entry))
+                {
+                    snapshot_write = None;
+                }
                 if !show_hidden && hidden {
                     continue;
                 }
@@ -339,13 +332,6 @@ impl AppRuntime {
                 let _ = self.catalog().upsert_objects(&metadata_page);
             }
 
-            if snapshot_write
-                .as_ref()
-                .is_some_and(|write| !self.append_directory_snapshot_entries(write, &snapshot_page))
-            {
-                snapshot_write = None;
-            }
-
             if let Some(stream) = &mut stream {
                 if !stream.flush().await {
                     return Ok(Vec::new());
@@ -366,7 +352,7 @@ impl AppRuntime {
             self.clear_negative_path(backend_id, path);
         }
         if let Some(write) = snapshot_write {
-            let _ = self.complete_directory_snapshot(write);
+            let _ = write.complete();
         }
 
         Ok(entries)

@@ -535,7 +535,9 @@ fn seed_move_cache(runtime: &AppRuntime, resolved: &ResolvedBackend) -> ObjectRe
             parent_stable_id: Some(StableId(parent.into())),
             display_path: runtime.absolute_display_path(backend, relative),
         };
-        runtime.cache_list_entry_metadata(&object, None, None, None);
+        runtime.cache_list_entry_metadata(std::iter::once(
+            &iris_core_domain::types::list::ListEntry::new(object.clone(), relative.into(), true),
+        ));
         runtime.record_directory_snapshot(backend, &object.key.stable_id, 0, true);
         runtime.remember_negative_path(
             backend,

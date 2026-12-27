@@ -1,6 +1,6 @@
 use crate::i18n::tr;
 use crate::messages::{DirectoryMessage, Message, PaneMessage};
-use crate::runtime::{app_runtime, BackendErrorGuidance, StorageCategory};
+use crate::runtime::{app_runtime, BackendErrorGuidance, StorageCategory, DIRECTORY_BATCH_LIMIT};
 use crate::state::{AppState, DirectoryTarget, PaneLoadState, StorageUsage};
 use crate::update::preview::clear_preview_state;
 use crate::update::thumbnail::clear_thumbnail_cache;
@@ -15,7 +15,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 const DIRECTORY_HEAD_LIMIT: usize = 100;
-const DIRECTORY_BATCH_LIMIT: usize = 500;
 const PROJECTION_BATCH_LIMIT: usize = 2_000;
 const PROJECTION_BATCH_DELAY: Duration = Duration::from_millis(16);
 

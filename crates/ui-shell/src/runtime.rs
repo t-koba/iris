@@ -196,9 +196,12 @@ impl From<&str> for TransferFailure {
     }
 }
 
+pub(crate) const DIRECTORY_BATCH_LIMIT: usize = 500;
+
 /// Owns an in-progress directory snapshot generation. Dropping it before completion
 /// reclaims its staging rows so a cancelled listing cannot leave permanent cache debris.
 pub struct DirectorySnapshotWrite {
+    pending: Vec<CachedDirectoryEntry>,
     backend_id: BackendId,
     dir_stable_id: StableId,
     generation: u64,

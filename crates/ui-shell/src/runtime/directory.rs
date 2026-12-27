@@ -199,60 +199,13 @@ impl AppRuntime {
             }
         };
         Some(DirectorySnapshotWrite {
+            pending: Vec::new(),
             backend_id: backend_id.clone(),
             dir_stable_id: dir_stable_id.clone(),
             generation,
             catalog: Arc::clone(&self.catalog),
             completed: false,
         })
-    }
-
-    pub(crate) fn append_directory_snapshot_entries(
-        &self,
-        write: &DirectorySnapshotWrite,
-        entries: &[iris_core_domain::types::list::ListEntry],
-    ) -> bool {
-        let cached = entries
-            .iter()
-            .map(|entry| CachedDirectoryEntry {
-                local_path_is_lossy: entry.object_ref.local_path_is_lossy,
-                stable_id: entry.object_ref.key.stable_id.0.clone(),
-                display_path: entry.object_ref.display_path.clone(),
-                name: entry.name.clone(),
-                is_dir: entry.is_dir,
-                is_type_known: entry.is_type_known,
-                metadata_level: entry.metadata_level,
-                size: entry.size,
-                mtime: entry.mtime,
-                ctime: entry.ctime,
-                is_symlink: entry.is_symlink,
-                symlink_target: entry.symlink_target.clone(),
-                is_inaccessible: entry.is_inaccessible,
-            })
-            .collect::<Vec<_>>();
-        self.catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .append_snapshot_entries(
-                &write.backend_id.0,
-                &write.dir_stable_id.0,
-                write.generation,
-                &cached,
-            )
-            .is_ok()
-    }
-
-    pub(crate) fn complete_directory_snapshot(&self, mut write: DirectorySnapshotWrite) -> bool {
-        let completed = self
-            .catalog()
-            .complete_snapshot_generation(
-                &write.backend_id.0,
-                &write.dir_stable_id.0,
-                write.generation,
-            )
-            .is_ok();
-        write.completed = completed;
-        completed
     }
 
     pub fn backend_id_for_path(&self, path: &Path) -> BackendId {
@@ -521,29 +474,24 @@ impl AppRuntime {
         get_local_stable_id(path).unwrap_or_else(|_| StableId(path.to_string_lossy().to_string()))
     }
 
-    pub fn cache_list_entry_metadata(
+    pub(crate) fn cache_list_entry_metadata<'a>(
         &self,
-        object: &ObjectRef,
-        size: Option<u64>,
-        mtime: Option<SystemTime>,
-        content_type: Option<String>,
+        entries: impl Iterator<Item = &'a iris_core_domain::types::list::ListEntry>,
     ) {
-        if let Some((_, relative_path)) = self.parse_virtual_display_path(&object.display_path) {
-            self.remember_remote_object(object, &relative_path);
+        let cached: Vec<_> = entries
+            .map(|entry| {
+                let object = &entry.object_ref;
+                if let Some((_, relative_path)) =
+                    self.parse_virtual_display_path(&object.display_path)
+                {
+                    self.remember_remote_object(object, &relative_path);
+                }
+                cached_object(entry, None)
+            })
+            .collect();
+        if !cached.is_empty() {
+            let _ = self.catalog().upsert_objects(&cached);
         }
-
-        let cached = CachedObject {
-            backend_id: object.key.backend_id.0.clone(),
-            stable_id: object.key.stable_id.0.clone(),
-            display_path: object.display_path.clone(),
-            size,
-            mtime,
-            content_type,
-            etag: None,
-            cached_level: MetadataLevel::L1,
-            last_accessed: SystemTime::now(),
-        };
-        let _ = self.catalog().upsert_object(&cached);
     }
 
     pub(super) fn record_directory_snapshot(
@@ -669,6 +617,83 @@ impl AppRuntime {
 fn component_path_suffix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     path.strip_prefix(prefix)
         .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+}
+
+fn cached_object(
+    entry: &iris_core_domain::types::list::ListEntry,
+    content_type: Option<String>,
+) -> CachedObject {
+    let object = &entry.object_ref;
+    CachedObject {
+        backend_id: object.key.backend_id.0.clone(),
+        stable_id: object.key.stable_id.0.clone(),
+        display_path: object.display_path.clone(),
+        size: if entry.is_dir && entry.is_type_known {
+            None
+        } else {
+            entry.size
+        },
+        mtime: entry.mtime,
+        content_type,
+        etag: None,
+        cached_level: MetadataLevel::L1,
+        last_accessed: SystemTime::now(),
+    }
+}
+
+impl DirectorySnapshotWrite {
+    pub(crate) fn push(&mut self, entry: &iris_core_domain::types::list::ListEntry) -> bool {
+        self.pending.push(CachedDirectoryEntry {
+            local_path_is_lossy: entry.object_ref.local_path_is_lossy,
+            stable_id: entry.object_ref.key.stable_id.0.clone(),
+            display_path: entry.object_ref.display_path.clone(),
+            name: entry.name.clone(),
+            is_dir: entry.is_dir,
+            is_type_known: entry.is_type_known,
+            metadata_level: entry.metadata_level,
+            size: entry.size,
+            mtime: entry.mtime,
+            ctime: entry.ctime,
+            is_symlink: entry.is_symlink,
+            symlink_target: entry.symlink_target.clone(),
+            is_inaccessible: entry.is_inaccessible,
+        });
+        self.pending.len() < DIRECTORY_BATCH_LIMIT || self.flush()
+    }
+
+    fn flush(&mut self) -> bool {
+        if self.pending.is_empty() {
+            return true;
+        }
+        let ok = self
+            .catalog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .append_snapshot_entries(
+                &self.backend_id.0,
+                &self.dir_stable_id.0,
+                self.generation,
+                &self.pending,
+            )
+            .is_ok();
+        self.pending.clear();
+        ok
+    }
+
+    pub(crate) fn complete(mut self) -> bool {
+        self.completed = self.flush()
+            && self
+                .catalog
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .complete_snapshot_generation(
+                    &self.backend_id.0,
+                    &self.dir_stable_id.0,
+                    self.generation,
+                )
+                .is_ok();
+        self.completed
+    }
 }
 
 fn stat_local_path_sync(path: &Path) -> Result<MetadataResult, String> {

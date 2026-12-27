@@ -293,17 +293,10 @@ async fn list_entries_for_paths_with_annotations(
             .unwrap_or_else(|| StableId(path.clone()));
         let mut entry =
             crate::runtime::local_list_entry(full_path, name, &backend_id, &parent_stable_id).await;
-        if !entry.is_inaccessible {
-            app_runtime().cache_list_entry_metadata(
-                &entry.object_ref,
-                entry.size,
-                entry.mtime,
-                None,
-            );
-        }
         entry.annotation = annotation;
         entries.push(entry);
     }
+    app_runtime().cache_list_entry_metadata(entries.iter().filter(|e| !e.is_inaccessible));
     entries
 }
 

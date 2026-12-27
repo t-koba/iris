@@ -33,6 +33,7 @@ pub(crate) fn apply_metadata_hydration(
     updates: Vec<EntryMetadataUpdate>,
 ) -> Task<Message> {
     let mut updated_indices = Vec::new();
+    let mut hydrated = Vec::new();
     let mut has_updates = false;
 
     {
@@ -63,16 +64,7 @@ pub(crate) fn apply_metadata_hydration(
                     {
                         updated_indices.push(index);
                     }
-                    app_runtime().cache_list_entry_metadata(
-                        &entry.object_ref,
-                        if entry.is_dir && entry.is_type_known {
-                            None
-                        } else {
-                            entry.size
-                        },
-                        entry.mtime,
-                        None,
-                    );
+                    hydrated.push(index);
                     pane.facet_counts
                         .remove_values(old_kind, old_is_dir, old_size);
                     pane.facet_counts.add_values(new_kind, new_is_dir, new_size);
@@ -83,6 +75,8 @@ pub(crate) fn apply_metadata_hydration(
             }
         }
 
+        app_runtime()
+            .cache_list_entry_metadata(hydrated.into_iter().filter_map(|index| pane.entry(index)));
         pane.update_visible_entries(&updated_indices);
     }
 
