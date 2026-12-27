@@ -132,14 +132,14 @@ impl BackendAdapter for GoogleDriveAdapter {
             Some(&file)
         };
         let export = content.and_then(|file| workspace_export(&file.mime_type));
-        let (size, mtime) = content_metadata(&file, content, export.is_some());
+        let (size, mtime, ctime) = content_metadata(&file, content, export.is_some());
         Ok(MetadataResult {
             level: MetadataLevel::L1,
             is_dir: content.is_some_and(|file| file.mime_type == FOLDER_MIME_TYPE),
             is_type_known: true,
             size,
             mtime,
-            ctime: None,
+            ctime,
             content_type: Some(match export {
                 Some((mime, _)) => mime.into(),
                 None => content.unwrap_or(&file).mime_type.clone(),

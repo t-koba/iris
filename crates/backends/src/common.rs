@@ -6,16 +6,23 @@ use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
 
 pub(crate) fn rfc2822_time(value: &str) -> Option<std::time::SystemTime> {
+    system_time(chrono::DateTime::parse_from_rfc2822(value).ok()?)
+}
+
+pub(crate) fn rfc3339_time(value: &str) -> Option<std::time::SystemTime> {
+    system_time(chrono::DateTime::parse_from_rfc3339(value).ok()?)
+}
+
+fn system_time(date: chrono::DateTime<chrono::FixedOffset>) -> Option<std::time::SystemTime> {
     use std::time::{Duration, UNIX_EPOCH};
-    let seconds = chrono::DateTime::parse_from_rfc2822(value)
-        .ok()?
-        .timestamp();
+    let seconds = date.timestamp();
     let delta = Duration::from_secs(seconds.unsigned_abs());
-    if seconds < 0 {
+    let whole = if seconds < 0 {
         UNIX_EPOCH.checked_sub(delta)
     } else {
         UNIX_EPOCH.checked_add(delta)
-    }
+    }?;
+    whole.checked_add(Duration::from_nanos(date.timestamp_subsec_nanos().into()))
 }
 
 pub fn open_file_for_read(path: &Path, sequential: bool) -> std::io::Result<fs::File> {

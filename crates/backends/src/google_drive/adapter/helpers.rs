@@ -1,6 +1,7 @@
 //! Cursor, path, mime and listing helpers for the Google Drive adapter.
 
 use super::*;
+use std::time::SystemTime;
 
 pub(super) fn list_cursor(token: Option<String>) -> Option<ListCursor> {
     token.filter(|token| !token.is_empty()).map(ListCursor)
@@ -77,7 +78,7 @@ pub(super) fn map_drive_children(
             }
             let is_shortcut = shortcut_mime(&file.mime_type);
             let export = workspace_export(&file.mime_type);
-            let (size, mtime) =
+            let (size, mtime, ctime) =
                 content_metadata(&file, (!is_shortcut).then_some(&file), export.is_some());
             file.name = listed_name(&file, &file.name).into_owned();
             let is_dir = display_mime(&file) == Some(FOLDER_MIME_TYPE);
@@ -101,7 +102,7 @@ pub(super) fn map_drive_children(
                 name,
                 size,
                 mtime,
-                ctime: None,
+                ctime,
             }))
         })
         .collect()
@@ -314,7 +315,7 @@ pub(super) fn content_metadata(
     alias: &DriveFile,
     content: Option<&DriveFile>,
     is_export: bool,
-) -> (Option<u64>, Option<std::time::SystemTime>) {
+) -> (Option<u64>, Option<SystemTime>, Option<SystemTime>) {
     // The native size does not describe the export and must not trigger ranged transfers.
     let size = if is_export {
         None
@@ -323,13 +324,12 @@ pub(super) fn content_metadata(
             .and_then(|file| file.size.as_deref())
             .and_then(decimal)
     };
-    let mtime = content
-        .unwrap_or(alias)
-        .modified_time
-        .as_deref()
-        .and_then(|mtime| DateTime::parse_from_rfc3339(mtime).ok())
-        .map(Into::into);
-    (size, mtime)
+    let file = content.unwrap_or(alias);
+    (
+        size,
+        file.modified_time.as_deref().and_then(rfc3339_time),
+        file.created_time.as_deref().and_then(rfc3339_time),
+    )
 }
 
 pub(super) fn invalid_data(message: &'static str) -> BackendError {

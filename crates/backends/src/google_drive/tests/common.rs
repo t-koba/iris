@@ -17,7 +17,7 @@ use tokio::{
 pub(super) const TOKEN: &str = "synthetic-drive-token";
 pub(super) const FILES_PATH: &str = "/drive/v3/files";
 pub(super) const PAGE_FIELDS: &str =
-    "nextPageToken,incompleteSearch,files(id,name,mimeType,size,modifiedTime,driveId,resourceKey,shortcutDetails(targetMimeType,targetResourceKey))";
+    "nextPageToken,incompleteSearch,files(id,name,mimeType,size,createdTime,modifiedTime,driveId,resourceKey,shortcutDetails(targetMimeType,targetResourceKey))";
 pub(super) const ALL_DRIVES: (&str, &str) = ("supportsAllDrives", "true");
 pub(super) const METADATA_QUERY: [(&str, &str); 2] = [("fields", FILE_FIELDS), ALL_DRIVES];
 pub(super) const MEDIA_QUERY: [(&str, &str); 2] = [("alt", "media"), ALL_DRIVES];

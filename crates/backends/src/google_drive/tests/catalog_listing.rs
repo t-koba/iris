@@ -350,6 +350,7 @@ async fn adapter_lists_escaped_parent_pages_using_drive_ids_not_names() {
             };
             assert!(!file.name.is_dir);
             assert_eq!(file.size, Some(42));
+            assert_eq!(folder.ctime, Some(SystemTime::UNIX_EPOCH - Duration::from_millis(250)));
             assert!(folder.name.is_dir);
             assert_eq!(folder.size, None);
             assert!(!normal.name.is_dir);
@@ -390,7 +391,7 @@ async fn adapter_lists_escaped_parent_pages_using_drive_ids_not_names() {
             reply(socket, 200, br#"{"files":[],"nextPageToken":"next+/=&%"}"#).await;
             ordinary_folder(&listener, &dir.key.stable_id.0).await;
             let socket = accept(&listener, FILES_PATH, &query).await;
-            reply(socket, 200, br#"{"files":[{"id":"file-id","name":"Sales/EMEA","mimeType":"application/octet-stream","size":"42"},{"id":"folder-id","name":"Sales%2FEMEA","mimeType":"application/vnd.google-apps.folder"},{"id":"normal-id","name":"Projects","mimeType":"application/octet-stream","size":"7"}]}"#).await;
+            reply(socket, 200, br#"{"files":[{"id":"file-id","name":"Sales/EMEA","mimeType":"application/octet-stream","size":"42"},{"id":"folder-id","name":"Sales%2FEMEA","createdTime":"1969-12-31T23:59:59.750Z","mimeType":"application/vnd.google-apps.folder"},{"id":"normal-id","name":"Projects","mimeType":"application/octet-stream","size":"7"}]}"#).await;
         },
     ).await;
 }
@@ -406,7 +407,7 @@ async fn adapter_returns_only_l1_metadata_with_optional_fields() {
             assert_eq!(file.size, Some(123));
             assert_eq!(file.mtime, Some(SystemTime::UNIX_EPOCH + Duration::from_millis(1250)));
             assert_eq!(file.content_type.as_deref(), Some("image/jpeg"));
-            assert_eq!(file.ctime, None);
+            assert_eq!(file.ctime, Some(SystemTime::UNIX_EPOCH));
             assert_eq!(file.etag, None);
             let folder = adapter.get_metadata(&object("folder-id", "ignored"), MetadataLevel::L3).await.unwrap();
             assert_eq!(folder.level, MetadataLevel::L1);
@@ -416,7 +417,7 @@ async fn adapter_returns_only_l1_metadata_with_optional_fields() {
         },
         async {
             let socket = accept(&listener, "/drive/v3/files/object%2F%25%3F", &METADATA_QUERY).await;
-            reply(socket, 200, br#"{"id":"object/%?","name":"photo","mimeType":"image/jpeg","size":"123","modifiedTime":"1970-01-01T01:00:01.250+01:00"}"#).await;
+            reply(socket, 200, br#"{"id":"object/%?","name":"photo","mimeType":"image/jpeg","size":"123","createdTime":"1970-01-01T00:00:00Z","modifiedTime":"1970-01-01T01:00:01.250+01:00"}"#).await;
             let socket = accept(&listener, "/drive/v3/files/folder-id", &METADATA_QUERY).await;
             reply(socket, 200, br#"{"id":"folder-id","name":"folder","mimeType":"application/vnd.google-apps.folder"}"#).await;
         },

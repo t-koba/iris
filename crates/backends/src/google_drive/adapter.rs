@@ -11,8 +11,8 @@ use super::{
     FILE_FIELDS, FOLDER_MIME_TYPE, MOVE_FIELDS, MOVE_METADATA_FIELDS, SHORTCUT_MIME_TYPE,
     WRITE_FIELDS,
 };
+use crate::common::rfc3339_time;
 use async_trait::async_trait;
-use chrono::DateTime;
 use futures_util::TryStreamExt;
 use iris_core_domain::backend_adapter::BackendAdapter;
 use iris_core_domain::types::capability::CapabilitySet;

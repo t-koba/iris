@@ -233,11 +233,7 @@ fn conflict(object: &ObjectRef) -> BackendError {
 
 fn timestamp(value: Option<&str>) -> Result<Option<SystemTime>, GraphError> {
     value
-        .map(|raw| {
-            chrono::DateTime::parse_from_rfc3339(raw)
-                .map(SystemTime::from)
-                .map_err(|_| GraphError::InvalidItem)
-        })
+        .map(|raw| crate::common::rfc3339_time(raw).ok_or(GraphError::InvalidItem))
         .transpose()
 }
 

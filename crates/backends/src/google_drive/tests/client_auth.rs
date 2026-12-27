@@ -287,7 +287,7 @@ async fn gets_metadata_downloads_binary_and_exports_requested_mime() {
         assert_eq!(length, Some(6));
         assert_eq!(collect(stream).await, b"<svg/>");
     }, async {
-        let socket = accept(&listener, path, &[("fields", "id,name,mimeType,parents,size,modifiedTime,driveId,trashed,capabilities(canDownload),resourceKey,shortcutDetails(targetId,targetResourceKey)"), ALL_DRIVES]).await;
+        let socket = accept(&listener, path, &[("fields", "id,name,mimeType,parents,size,createdTime,modifiedTime,driveId,trashed,capabilities(canDownload),resourceKey,shortcutDetails(targetId,targetResourceKey)"), ALL_DRIVES]).await;
         reply(socket, 200, br#"{"id":"one/%?#","name":"test.bin","mimeType":"application/octet-stream","size":"257","modifiedTime":"2026-01-01T00:00:00Z","driveId":"shared-1"}"#).await;
         let socket = accept(&listener, path, &MEDIA_QUERY).await;
         reply(socket, 200, &binary).await;

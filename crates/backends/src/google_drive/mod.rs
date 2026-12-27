@@ -25,9 +25,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 const FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
 const LIST_FIELDS: &str =
-    "id,name,mimeType,size,modifiedTime,driveId,resourceKey,shortcutDetails(targetMimeType,targetResourceKey)";
+    "id,name,mimeType,size,createdTime,modifiedTime,driveId,resourceKey,shortcutDetails(targetMimeType,targetResourceKey)";
 const FILE_FIELDS: &str =
-    "id,name,mimeType,parents,size,modifiedTime,driveId,trashed,capabilities(canDownload),resourceKey,shortcutDetails(targetId,targetResourceKey)";
+    "id,name,mimeType,parents,size,createdTime,modifiedTime,driveId,trashed,capabilities(canDownload),resourceKey,shortcutDetails(targetId,targetResourceKey)";
 const SUPPORTS_ALL_DRIVES: (&str, &str) = ("supportsAllDrives", "true");
 const MOVE_FIELDS: &str =
     "id,name,mimeType,parents,driveId,trashed,resourceKey,shortcutDetails(targetMimeType,targetResourceKey)";
@@ -95,6 +95,7 @@ pub struct DriveFile {
     pub mime_type: String,
     /// The API represents this byte count as a decimal string and can omit it.
     pub size: Option<String>,
+    pub created_time: Option<String>,
     pub modified_time: Option<String>,
     pub drive_id: Option<String>,
     resource_key: Option<String>,
