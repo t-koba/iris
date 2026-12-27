@@ -4,6 +4,14 @@ use std::{io, path::Path};
 /// Coalesce progressive stage writeback hints over this many contiguous bytes.
 pub const WRITEBACK_HINT_INTERVAL_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Result of attempting a best-effort stage writeback hint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WritebackHint {
+    Ranged,
+    FullSync,
+    Unavailable,
+}
+
 /// Batch file writes even when the network reader repeatedly goes pending.
 /// Unlike a duplex stream, a stage need not flush to unblock its reader.
 /// Request Linux writeback only for whole local Moves starting at offset zero;
@@ -104,35 +112,40 @@ fn start_writeback(file: std::os::fd::OwnedFd, start: u64, end: u64) -> io::Resu
 /// Best-effort writeback for a range another writer has already placed in the
 /// held file. Linux initiates range writeback without waiting for completion
 /// (falling back to a data sync where range hints are unsupported); other
-/// platforms sync file data. Callers still verify and sync before publishing.
-pub async fn hint_writeback(file: &tokio::fs::File, start: u64, end: u64) {
+/// platforms sync file data. The result lets callers coalesce only full-sync
+/// attempts; callers still verify and sync before publishing.
+pub async fn hint_writeback(file: &tokio::fs::File, start: u64, end: u64) -> WritebackHint {
+    if start >= end {
+        return WritebackHint::Unavailable;
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsFd;
-        if start >= end {
-            return;
-        }
-        if let Ok(fd) = file.as_fd().try_clone_to_owned() {
-            let std_file = std::fs::File::from(fd);
-            let _ = tokio::task::spawn_blocking(move || {
-                use std::os::fd::AsRawFd;
-                match sync_file_range_write(std_file.as_raw_fd(), start, end) {
-                    Ok(()) => Ok(()),
-                    Err(error) => match error.raw_os_error() {
-                        Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM) => {
-                            std_file.sync_data()
-                        }
-                        _ => Err(error),
-                    },
-                }
-            })
-            .await;
-        }
+        let Ok(fd) = file.as_fd().try_clone_to_owned() else {
+            return WritebackHint::Unavailable;
+        };
+        let std_file = std::fs::File::from(fd);
+        tokio::task::spawn_blocking(move || {
+            use std::os::fd::AsRawFd;
+            match sync_file_range_write(std_file.as_raw_fd(), start, end) {
+                Ok(()) => WritebackHint::Ranged,
+                Err(error) => match error.raw_os_error() {
+                    Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM) => {
+                        let _ = std_file.sync_data();
+                        WritebackHint::FullSync
+                    }
+                    _ => WritebackHint::Unavailable,
+                },
+            }
+        })
+        .await
+        .unwrap_or(WritebackHint::Unavailable)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (start, end);
         let _ = file.sync_data().await;
+        WritebackHint::FullSync
     }
 }
 

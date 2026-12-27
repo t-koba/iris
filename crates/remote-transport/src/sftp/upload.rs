@@ -3,6 +3,28 @@ use super::*;
 use std::collections::BTreeMap;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+const EARLY_STAGE_SYNC_BYTES: u64 = iris_platform_integration::copy::WRITEBACK_HINT_INTERVAL_BYTES;
+
+fn next_writeback_end(
+    scheduled: u64,
+    acknowledged: u64,
+    length: u64,
+    full_sync_seen: bool,
+) -> Option<u64> {
+    if scheduled >= length || acknowledged <= scheduled {
+        return None;
+    }
+    let interval_end = scheduled.saturating_add(EARLY_STAGE_SYNC_BYTES).min(length);
+    if full_sync_seen && acknowledged < interval_end {
+        return None;
+    }
+    Some(if full_sync_seen {
+        interval_end
+    } else {
+        acknowledged.min(interval_end)
+    })
+}
+
 pub enum StageUpload<'a> {
     Copy,
     /// Windows verifies the held installation instead of the private stage.
@@ -152,9 +174,7 @@ impl SftpClient {
             return Ok(false);
         }
         let raw = &self.0.raw;
-        let wants_parallel = is_move
-            && readback.is_some()
-            && length > iris_platform_integration::copy::WRITEBACK_HINT_INTERVAL_BYTES;
+        let wants_parallel = is_move && readback.is_some() && length > EARLY_STAGE_SYNC_BYTES;
         let open_parallel = async {
             if wants_parallel {
                 self.open_parallel_readback(path).await
@@ -345,35 +365,41 @@ impl SftpClient {
             }
             Ok(())
         };
-        let early_stage_sync: BoxFuture<'_, io::Result<()>> = if length
-            > iris_platform_integration::copy::WRITEBACK_HINT_INTERVAL_BYTES
-        {
+        let early_stage_sync: BoxFuture<'_, io::Result<()>> = if length > EARLY_STAGE_SYNC_BYTES {
             if let (Some(gate), Ok(mount_stage)) = (gate.as_ref(), stage.try_clone().await) {
                 let mut acknowledged = gate.clone();
                 // Clone the already-open mount handle, never reopen the staging
-                // pathname. Hint each full interval of contiguous acknowledged
-                // bytes while later writes continue; existing completion checks
-                // and the move-only final server fsync still gate publication.
+                // pathname. Hint writeback for each acknowledged range while
+                // later writes continue; existing completion checks and the
+                // move-only final server fsync still gate publication.
                 Box::pin(async move {
                     let mut scheduled = 0_u64;
-                    let interval = iris_platform_integration::copy::WRITEBACK_HINT_INTERVAL_BYTES;
-                    while length.saturating_sub(scheduled) >= interval {
-                        let end = scheduled.saturating_add(interval);
-                        if acknowledged
-                            .wait_for(|prefix| *prefix >= end)
-                            .await
-                            .is_err()
-                        {
-                            // The upload finished or failed; its mandatory
-                            // final sync (or the error) settles the stage.
+                    let mut full_sync_seen = false;
+                    while scheduled < length {
+                        let target = if full_sync_seen {
+                            scheduled.saturating_add(EARLY_STAGE_SYNC_BYTES).min(length)
+                        } else {
+                            scheduled.saturating_add(1)
+                        };
+                        // Copy the prefix out before awaiting the hint.
+                        let prefix = match acknowledged.wait_for(|p| *p >= target).await {
+                            Ok(prefix) => *prefix,
+                            // Upload completion or its error settles the stage.
+                            Err(_) => break,
+                        };
+                        let Some(end) =
+                            next_writeback_end(scheduled, prefix, length, full_sync_seen)
+                        else {
                             break;
-                        }
-                        iris_platform_integration::copy::hint_writeback(
+                        };
+                        let hint = iris_platform_integration::copy::hint_writeback(
                             &mount_stage,
                             scheduled,
                             end,
                         )
                         .await;
+                        full_sync_seen |=
+                            hint == iris_platform_integration::copy::WritebackHint::FullSync;
                         scheduled = end;
                     }
                     Ok(())
@@ -413,5 +439,46 @@ impl SftpClient {
         transfer_result?;
         writer_result?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod writeback_tests {
+    use super::{next_writeback_end, EARLY_STAGE_SYNC_BYTES};
+
+    #[test]
+    fn ranged_hints_follow_acknowledged_prefixes() {
+        let length = EARLY_STAGE_SYNC_BYTES * 3;
+        assert_eq!(
+            next_writeback_end(0, 256 * 1024, length, false),
+            Some(256 * 1024)
+        );
+        assert_eq!(
+            next_writeback_end(256 * 1024, EARLY_STAGE_SYNC_BYTES * 2, length, false),
+            Some(EARLY_STAGE_SYNC_BYTES + 256 * 1024)
+        );
+    }
+
+    #[test]
+    fn full_sync_hints_wait_for_intervals_and_one_tail() {
+        let start = 256 * 1024;
+        let interval_end = start + EARLY_STAGE_SYNC_BYTES;
+        let length = interval_end + 512 * 1024;
+        assert_eq!(
+            next_writeback_end(start, interval_end - 1, length, true),
+            None
+        );
+        assert_eq!(
+            next_writeback_end(start, interval_end, length, true),
+            Some(interval_end)
+        );
+        assert_eq!(
+            next_writeback_end(interval_end, length - 1, length, true),
+            None
+        );
+        assert_eq!(
+            next_writeback_end(interval_end, length, length, true),
+            Some(length)
+        );
     }
 }
