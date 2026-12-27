@@ -14,7 +14,6 @@ keep="${IRIS_PERF_KEEP_CONTAINERS:-0}"
 sftp_image="${IRIS_PERF_SFTP_IMAGE:-atmoz/sftp:alpine}"
 sftp_port="${IRIS_PERF_SFTP_PORT:-2222}"
 sftp_security_smoke="${IRIS_PERF_SFTP_SECURITY_SMOKE:-0}"
-sftp_gate_diagnostics="${IRIS_PERF_SFTP_GATE_DIAGNOSTICS:-0}"
 ready_timeout="${IRIS_PERF_READY_TIMEOUT_SECONDS:-60}"
 ssh_keyscan_timeout="${IRIS_PERF_SSH_KEYSCAN_TIMEOUT_SECONDS:-5}"
 smb_image="${IRIS_PERF_SAMBA_IMAGE:-}"
@@ -79,7 +78,6 @@ Environment:
   IRIS_PERF_SMB_MOUNT        Existing SMB mount path to benchmark. If unset,
                              macOS is auto-mounted; Linux prints mount guidance.
   IRIS_PERF_SFTP_BASELINE    Compare to a trusted dev sftp_perf_transfer binary.
-  IRIS_PERF_SFTP_GATE_DIAGNOSTICS=1 with baseline: count false ACK-gate predicates; ratios are diagnostic only.
   IRIS_PERF_APP_COPY=1       Run the Linux application copy test instead of SFTP benchmarks.
   IRIS_PERF_SKIP_SMB=1       Run only SFTP benchmarks.
   IRIS_PERF_SKIP_SFTP=1      Run only SMB integration/benchmarks.
@@ -340,11 +338,7 @@ run_sftp_benchmarks() {
   if [[ -n "${IRIS_PERF_SFTP_BASELINE:-}" ]]; then
     (
       cd "$repo_root"
-      if [[ "$sftp_gate_diagnostics" == "1" ]]; then
-        cargo build --locked -p iris-remote-transport --release --example sftp_perf_transfer --features sftp-perf-diagnostics
-      else
-        cargo build --locked -p iris-remote-transport --release --example sftp_perf_transfer
-      fi
+      cargo build --locked -p iris-remote-transport --release --example sftp_perf_transfer
       IRIS_FIXTURE_USER=iris IRIS_FIXTURE_PASSWORD=iris \
         python3 scripts/compare-sftp.py "$work_root" "$sftp_port" \
           "${CARGO_TARGET_DIR:-target}/release/examples/sftp_perf_transfer" "$IRIS_PERF_SFTP_BASELINE" \

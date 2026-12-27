@@ -1,13 +1,7 @@
 //! Round-trip fixtures through an SSH server sharing the mounted stage directory.
 use blake3::Hasher;
 use iris_core_domain::types::read_handle::{file_buffer_capacity, ReadHandle, StageReadback};
-#[cfg(feature = "sftp-perf-diagnostics")]
-use iris_remote_transport::take_ack_gate_false_predicates;
 use iris_remote_transport::{SftpClient, SftpConnectionOptions, SshAuthKind, StageUpload};
-#[cfg(not(feature = "sftp-perf-diagnostics"))]
-fn take_ack_gate_false_predicates() -> u64 {
-    0
-}
 use std::{
     env,
     path::Path,
@@ -84,7 +78,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let mut bytes = 0;
         for (source, target, _) in &files {
-            let _ = take_ack_gate_false_predicates();
             let length = source.metadata()?.len();
             let mut input = UploadInput {
                 file: ReadHandle::buffered_file(tokio::fs::File::open(source).await?, length, None),
@@ -120,7 +113,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let eof = input.eof.ok_or("missing upload EOF")?;
             phases.payload += eof.duration_since(first);
             phases.remote_finish += finished.duration_since(eof);
-            phases.ack_gate_false_predicates += take_ack_gate_false_predicates();
             if let Some(observed) = readback {
                 phases.readback += observed.elapsed.ok_or("missing upload readback")?;
                 phases.sync(&writer).await?;
@@ -219,7 +211,6 @@ struct Phases {
     stage_stream: Duration,
     verify: Duration,
     sync: Duration,
-    ack_gate_false_predicates: u64,
 }
 
 impl Phases {
@@ -314,7 +305,7 @@ fn remote(mount: &Path, path: &Path) -> Result<String, &'static str> {
 fn report(direction: &str, bytes: u64, started: Instant, phases: Phases) {
     let elapsed = started.elapsed();
     println!(
-        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} bind_ms={} upload_payload_ms={} remote_finish_ms={} readback_ms={} stage_stream_ms={} verify_ms={} sync_ms={} ack_gate_false_predicates={}",
+        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} bind_ms={} upload_payload_ms={} remote_finish_ms={} readback_ms={} stage_stream_ms={} verify_ms={} sync_ms={}",
         elapsed.as_millis(),
         bytes as f64 / 1048576.0 / elapsed.as_secs_f64(),
         phases.login.as_millis(),
@@ -324,7 +315,6 @@ fn report(direction: &str, bytes: u64, started: Instant, phases: Phases) {
         phases.readback.as_millis(),
         phases.stage_stream.as_millis(),
         phases.verify.as_millis(),
-        phases.sync.as_millis(),
-        phases.ack_gate_false_predicates
+        phases.sync.as_millis()
     );
 }

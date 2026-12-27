@@ -8,9 +8,6 @@ use std::path::Path;
 
 mod sftp;
 
-#[cfg(feature = "sftp-perf-diagnostics")]
-pub use sftp::take_ack_gate_false_predicates;
-
 pub use sftp::{
     SftpAdapter, SftpClient, SftpConnectionOptions, SftpDirCursor, SftpDirEntry, SftpError,
     SftpMetadata, SftpStatusCode, StageUpload,
