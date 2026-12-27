@@ -66,18 +66,47 @@ async fn read_stage_challenge(
 }
 
 impl SftpClient {
+    // Pool one verifier connection per session: a second login gets an
+    // independent server process and crypto stream instead of sharing this
+    // connection's, and later files in the job reuse it. A timed-out session
+    // is terminal for the job, so never spend a login on its verifier.
+    async fn verifier_client(&self) -> Option<SftpClient> {
+        let options = self.0.connection_options.as_ref()?;
+        if self.has_timed_out() {
+            return None;
+        }
+        let mut slot = self.0.verifier.lock().await;
+        if let Some(client) = slot.as_ref().filter(|client| !client.is_retired()) {
+            return Some(client.clone());
+        }
+        *slot = None;
+        let client = Self::connect_inner(options, None, None, Arc::clone(&self.0.timed_out))
+            .await
+            .ok()?;
+        *slot = Some(client.clone());
+        Some(client)
+    }
+
     // A separate subsystem gets an independent server request loop for the
     // readback stream. The caller binds its opened handle to the mounted stage
-    // with the same fresh challenge used by the upload handle.
+    // with the same fresh challenge used by the upload handle. Prefer the
+    // pooled verifier connection; fall back to another subsystem channel on
+    // this connection when a second login is unavailable.
     async fn open_parallel_readback(&self, path: &str) -> Option<Arc<SftpHandle>> {
-        let ssh = self.0.ssh.as_ref()?;
         tokio::time::timeout(self.0.setup_timeout, async {
+            if let Some(client) = self.verifier_client().await {
+                if let Ok(handle) = client.open_handle(path, Some(OpenFlags::READ)).await {
+                    return Some(Arc::new(handle));
+                }
+            }
+            let ssh = self.0.ssh.as_ref()?;
             let stream = open_sftp_channel(ssh).await.ok()?;
             let client = SftpClient::init_with_timeout(
                 stream,
                 None,
                 self.0.setup_timeout,
                 Arc::clone(&self.0.timed_out),
+                None,
             )
             .await
             .ok()?;
@@ -122,36 +151,7 @@ impl SftpClient {
         if is_move && !self.0.fsync {
             return Ok(false);
         }
-        if !matches!(self.lstat(path).await, Ok(attrs) if attrs.file_type().is_file() && attrs.size == Some(0))
-        {
-            return Ok(false);
-        }
-        let Some(handle) = self.open_empty_stage(path).await else {
-            return Ok(false);
-        };
-        let id = handle.id.as_ref().ok_or(SftpError::UnexpectedPacket)?;
         let raw = &self.0.raw;
-        let mut challenge = [0; 32];
-        let limits = self.0.limits;
-        let header = DATA_HEADER + 4 + id.as_bytes().len() as u64 + 8;
-        let Some(write_size) = payload_size(limits.packet_len, limits.write_len, header) else {
-            return Ok(false);
-        };
-        if self.0.read_size < challenge.len() {
-            return Ok(false);
-        }
-        let window = transfer_window(write_size);
-        if self.has_timed_out() {
-            return Ok(false);
-        }
-        getrandom::fill(&mut challenge)
-            .map_err(|_| std::io::Error::other("cannot bind upload stage"))?;
-        // A truncate to zero can force the entire subsequent copy to disk
-        // at CLOSE (ext4 auto_da_alloc). For multi-packet copies put the
-        // challenge beyond the first packet instead. Shrinking away the
-        // challenge leaves a hole which the first WRITE fills; the stage
-        // must still grow to pass the final size check. Move uploads sync
-        // the completed remote file.
         let wants_parallel = is_move && readback.is_some() && length > EARLY_STAGE_SYNC_BYTES;
         let open_parallel = async {
             if wants_parallel {
@@ -160,7 +160,44 @@ impl SftpClient {
                 None
             }
         };
-        let bind_stage = async {
+        // Bind the mounted stage while the verifier connection is still
+        // being set up: neither side waits for the other until both handles
+        // must observe the challenge. `None` leaves the input untouched and
+        // the stage empty for mount I/O.
+        let prelude = async {
+            if !matches!(self.lstat(path).await, Ok(attrs) if attrs.file_type().is_file() && attrs.size == Some(0))
+            {
+                return Ok(None);
+            }
+            let Some(handle) = self.open_empty_stage(path).await else {
+                return Ok(None);
+            };
+            let id = handle.id.as_ref().ok_or(SftpError::UnexpectedPacket)?;
+            let header = DATA_HEADER + 4 + id.as_bytes().len() as u64 + 8;
+            let Some(write_size) =
+                payload_size(self.0.limits.packet_len, self.0.limits.write_len, header)
+            else {
+                let _ = handle.finish_transfer().await;
+                return Ok(None);
+            };
+            let mut challenge = [0; 32];
+            if self.0.read_size < challenge.len() {
+                let _ = handle.finish_transfer().await;
+                return Ok(None);
+            }
+            let window = transfer_window(write_size);
+            if self.has_timed_out() {
+                let _ = handle.finish_transfer().await;
+                return Ok(None);
+            }
+            getrandom::fill(&mut challenge)
+                .map_err(|_| std::io::Error::other("cannot bind upload stage"))?;
+            // A truncate to zero can force the entire subsequent copy to disk
+            // at CLOSE (ext4 auto_da_alloc). For multi-packet copies put the
+            // challenge beyond the first packet instead. Shrinking away the
+            // challenge leaves a hole which the first WRITE fills; the stage
+            // must still grow to pass the final size check. Move uploads sync
+            // the completed remote file.
             let offset = if !is_move && length >= write_size as u64 + challenge.len() as u64 {
                 stage.seek(io::SeekFrom::Start(write_size as u64)).await?
             } else {
@@ -168,14 +205,17 @@ impl SftpClient {
             };
             stage.write_all(&challenge).await?;
             stage.flush().await?;
-            Ok::<_, io::Error>(offset)
+            Ok(Some((handle, offset, window, write_size, challenge)))
         };
-        // Opening the readback channel while the mount handle writes the
-        // challenge keeps setup off the payload's critical path. Both SFTP
-        // handles must observe the challenge before either can carry data.
-        let (parallel_candidate, bind_result) = tokio::join!(open_parallel, bind_stage);
-        let offset = match bind_result {
-            Ok(offset) => offset,
+        let (parallel_candidate, prelude_result) = tokio::join!(open_parallel, prelude);
+        let (handle, offset, window, write_size, challenge) = match prelude_result {
+            Ok(Some(parts)) => parts,
+            Ok(None) => {
+                if let Some(reader) = parallel_candidate {
+                    let _ = reader.finish_transfer().await;
+                }
+                return Ok(false);
+            }
             Err(error) => {
                 if let Some(reader) = parallel_candidate {
                     // Report the bind error, but still await this CLOSE attempt
@@ -185,6 +225,7 @@ impl SftpClient {
                 return Err(error);
             }
         };
+        let id = handle.id.as_ref().ok_or(SftpError::UnexpectedPacket)?;
         // The peer read proves the mount challenge reached the bound handle.
         // On incoherent mounts, force writeback only after stale bytes or EOF,
         // then retry before falling back without touching the input.
@@ -351,13 +392,19 @@ impl SftpClient {
             tokio::try_join!(upload, early_stage_sync).map(|_| ())
         };
         // CLOSE must precede publication, for the parallel handle too: await
-        // it (and surface its error) instead of dropping it into a detached
-        // task while the caller renames the stage through the mount.
-        if let Some(reader) = parallel_handle.take() {
-            reader.finish_transfer().await?;
-        }
+        // both (and surface their errors) instead of dropping them into a
+        // detached task while the caller renames the stage through the mount.
+        let parallel_close = async {
+            match parallel_handle.take() {
+                Some(reader) => reader.finish_transfer().await,
+                None => Ok(()),
+            }
+        };
+        let (parallel_result, writer_result) =
+            tokio::join!(parallel_close, handle.finish_transfer());
+        parallel_result?;
         transfer_result?;
-        handle.finish_transfer().await?;
+        writer_result?;
         Ok(true)
     }
 }

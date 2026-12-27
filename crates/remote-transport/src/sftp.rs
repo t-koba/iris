@@ -64,6 +64,10 @@ struct SftpSession {
     ssh: Option<SshHandle>,
     runtime: RuntimeHandle,
     setup_timeout: std::time::Duration,
+    // Retained only so a move upload can pool a separate verifier
+    // connection on the same terms as this session. Test sessions have none.
+    connection_options: Option<SftpConnectionOptions>,
+    verifier: tokio::sync::Mutex<Option<SftpClient>>,
 }
 
 impl SftpSession {
@@ -119,6 +123,21 @@ impl SftpClient {
         known_hosts_path: Option<&Path>,
         home_override: Option<&Path>,
     ) -> Result<Self, String> {
+        Self::connect_inner(
+            options,
+            known_hosts_path,
+            home_override,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+    }
+
+    async fn connect_inner(
+        options: &SftpConnectionOptions,
+        known_hosts_path: Option<&Path>,
+        home_override: Option<&Path>,
+        timed_out: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
         options.validate()?;
         tokio::time::timeout(options.setup_timeout, async {
             let ssh = connect_ssh_with(
@@ -133,7 +152,8 @@ impl SftpClient {
                 stream,
                 Some(ssh),
                 options.setup_timeout,
-                Arc::new(AtomicBool::new(false)),
+                timed_out,
+                Some(options.clone()),
             )
             .await
             .map_err(|error| format!("failed to initialize SFTP session: {error}"))
@@ -152,6 +172,7 @@ impl SftpClient {
             ssh,
             SftpConnectionOptions::DEFAULT_SETUP_TIMEOUT,
             Arc::new(AtomicBool::new(false)),
+            None,
         )
         .await
     }
@@ -161,6 +182,7 @@ impl SftpClient {
         ssh: Option<SshHandle>,
         setup_timeout: std::time::Duration,
         timed_out: Arc<AtomicBool>,
+        connection_options: Option<SftpConnectionOptions>,
     ) -> Result<Self, SftpError> {
         // The peer can end just the SFTP subsystem. The raw session owns
         // both halves of the channel but exposes no liveness query. Signal
@@ -201,6 +223,8 @@ impl SftpClient {
             ssh,
             runtime: RuntimeHandle::current(),
             setup_timeout,
+            connection_options,
+            verifier: tokio::sync::Mutex::new(None),
         })))
     }
 
