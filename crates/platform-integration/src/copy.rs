@@ -1,6 +1,9 @@
 use crate::file_times::preserve_modified_time_of;
 use std::{io, path::Path};
 
+/// Coalesce progressive stage writeback hints over this many contiguous bytes.
+pub const WRITEBACK_HINT_INTERVAL_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Batch file writes even when the network reader repeatedly goes pending.
 /// Unlike a duplex stream, a stage need not flush to unblock its reader.
 /// Request Linux writeback only for whole local Moves starting at offset zero;
@@ -16,11 +19,11 @@ pub async fn stream_to_stage(
     #[cfg(target_os = "linux")]
     let mut pending: Option<tokio::task::JoinHandle<io::Result<()>>> = None;
     #[cfg(target_os = "linux")]
-    let mut scheduled = 0;
+    let mut scheduled = 0_u64;
     #[cfg(not(target_os = "linux"))]
     let _ = local_move;
     let mut buffer = Vec::with_capacity(capacity.max(1));
-    let mut copied = 0;
+    let mut copied = 0_u64;
     let mut eof = false;
     loop {
         buffer.clear();
@@ -30,13 +33,14 @@ pub async fn stream_to_stage(
             }
         }
         #[cfg(target_os = "linux")]
-        // Tokio can write the previous buffer while we fill this one. Only
-        // flush completed ranges for a new hint when the prior hint is done;
-        // a slow filesystem then gets one combined range instead of stalling
-        // the network reader at every buffer boundary. At EOF drain the
-        // coalesced tail too, so verification can overlap its writeback.
+        // Tokio can write the previous buffer while we fill this one. Coalesce
+        // hints until an interval is complete, and issue any short tail at EOF.
+        // Keep one outstanding hint so a slow filesystem does not stall the
+        // network reader at every buffer boundary.
         if local_move
             && copied > scheduled
+            && (buffer.is_empty()
+                || copied.saturating_sub(scheduled) >= WRITEBACK_HINT_INTERVAL_BYTES)
             && (buffer.is_empty() || pending.as_ref().is_none_or(|task| task.is_finished()))
         {
             use std::os::fd::AsFd;

@@ -3,8 +3,6 @@ use super::*;
 use std::collections::BTreeMap;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-const EARLY_STAGE_SYNC_BYTES: u64 = 8 * 1024 * 1024;
-
 pub enum StageUpload<'a> {
     Copy,
     /// Windows verifies the held installation instead of the private stage.
@@ -154,7 +152,9 @@ impl SftpClient {
             return Ok(false);
         }
         let raw = &self.0.raw;
-        let wants_parallel = is_move && readback.is_some() && length > EARLY_STAGE_SYNC_BYTES;
+        let wants_parallel = is_move
+            && readback.is_some()
+            && length > iris_platform_integration::copy::WRITEBACK_HINT_INTERVAL_BYTES;
         let open_parallel = async {
             if wants_parallel {
                 self.open_parallel_readback(path).await
@@ -345,24 +345,29 @@ impl SftpClient {
             }
             Ok(())
         };
-        let early_stage_sync: BoxFuture<'_, io::Result<()>> = if length > EARLY_STAGE_SYNC_BYTES {
+        let early_stage_sync: BoxFuture<'_, io::Result<()>> = if length
+            > iris_platform_integration::copy::WRITEBACK_HINT_INTERVAL_BYTES
+        {
             if let (Some(gate), Ok(mount_stage)) = (gate.as_ref(), stage.try_clone().await) {
                 let mut acknowledged = gate.clone();
                 // Clone the already-open mount handle, never reopen the staging
-                // pathname. Hint writeback for each acknowledged range while
-                // later writes continue; the final server fsync below remains
-                // mandatory before the stage can be published.
+                // pathname. Hint each full interval of contiguous acknowledged
+                // bytes while later writes continue; existing completion checks
+                // and the move-only final server fsync still gate publication.
                 Box::pin(async move {
                     let mut scheduled = 0_u64;
-                    while scheduled < length {
-                        // Copy the prefix out before awaiting the hint.
-                        let prefix = match acknowledged.wait_for(|p| *p > scheduled).await {
-                            Ok(prefix) => *prefix,
+                    let interval = iris_platform_integration::copy::WRITEBACK_HINT_INTERVAL_BYTES;
+                    while length.saturating_sub(scheduled) >= interval {
+                        let end = scheduled.saturating_add(interval);
+                        if acknowledged
+                            .wait_for(|prefix| *prefix >= end)
+                            .await
+                            .is_err()
+                        {
                             // The upload finished or failed; its mandatory
                             // final sync (or the error) settles the stage.
-                            Err(_) => break,
-                        };
-                        let end = prefix.min(scheduled + EARLY_STAGE_SYNC_BYTES).min(length);
+                            break;
+                        }
                         iris_platform_integration::copy::hint_writeback(
                             &mount_stage,
                             scheduled,
