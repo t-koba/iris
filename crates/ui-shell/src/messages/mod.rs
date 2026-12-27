@@ -415,6 +415,10 @@ pub enum Message {
     Rename(crate::state::EntryIndex),
     BatchRenameSelected,
     BatchRenameModeChanged(BatchRenameMode),
+    BatchRenameDates(
+        Arc<()>,
+        std::collections::HashMap<ObjectKey, std::time::SystemTime>,
+    ),
     BatchRenamePatternChanged(String),
     BatchRenameReplacementChanged(String),
     BatchRenameStartChanged(String),

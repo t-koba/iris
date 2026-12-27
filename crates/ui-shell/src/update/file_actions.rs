@@ -146,9 +146,10 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             begin_batch_rename(state);
         }
         Message::BatchRenameModeChanged(mode) => {
-            update_batch_rename_dialog(state, |dialog| {
-                dialog.mode = mode;
-            });
+            return batch_rename::change_mode(state, mode);
+        }
+        Message::BatchRenameDates(request, dates) => {
+            batch_rename::apply_dates(state, request, dates);
         }
         Message::BatchRenamePatternChanged(value) => {
             update_batch_rename_dialog(state, |dialog| {
@@ -182,13 +183,13 @@ pub(super) fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             });
         }
         Message::PerformBatchRename => {
-            let Some(dialog) = active_batch_rename_dialog(state).cloned() else {
+            let Some(dialog) = active_batch_rename_dialog(state) else {
                 return Task::none();
             };
             if !dialog.can_apply() {
                 return Task::none();
             }
-            let operations = batch_rename_operations(&dialog);
+            let operations = batch_rename_operations(dialog);
             if operations.is_empty() {
                 return Task::none();
             }

@@ -134,6 +134,7 @@ pub struct BatchRenameDialogState {
     pub separator_input: String,
     pub padding_input: String,
     pub max_padding: u16,
+    pub date_request: Option<(std::sync::Arc<()>, iced::task::Handle)>,
     pub date_format_input: String,
     pub preview: Vec<BatchRenamePreviewItem>,
     pub error_message: Option<String>,

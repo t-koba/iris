@@ -55,6 +55,7 @@ pub(super) fn begin_batch_rename(state: &mut AppState) {
         separator_input: String::new(),
         padding_input: "2".to_string(),
         max_padding: state.batch_rename_max_padding,
+        date_request: None,
         date_format_input: "%Y%m%d".to_string(),
         preview: Vec::new(),
         error_message: None,
@@ -77,6 +78,71 @@ fn active_batch_rename_dialog_mut(state: &mut AppState) -> Option<&mut BatchRena
     }
 }
 
+pub(super) fn change_mode(state: &mut AppState, mode: BatchRenameMode) -> Task<Message> {
+    let Some(dialog) = active_batch_rename_dialog_mut(state) else {
+        return Task::none();
+    };
+    if dialog.date_request.is_some() && mode == BatchRenameMode::Date {
+        return Task::none();
+    }
+    dialog.mode = mode;
+    dialog.date_request = None;
+    let mut task = Task::none();
+    if mode == BatchRenameMode::Date {
+        let targets: Vec<_> = dialog
+            .items
+            .iter()
+            .filter(|item| item.mtime.is_none())
+            .map(|item| item.target.clone())
+            .collect();
+        if !targets.is_empty() {
+            let request = Arc::new(());
+            let id = request.clone();
+            let guidance = app_runtime().backend_error_guidance();
+            let (load, handle) = Task::perform(
+                async move {
+                    app_runtime()
+                        .stat_objects(targets, &guidance)
+                        .await
+                        .into_iter()
+                        .filter_map(|(target, metadata)| Some((target.key, metadata.ok()?.mtime?)))
+                        .collect()
+                },
+                move |dates| Message::BatchRenameDates(id, dates),
+            )
+            .abortable();
+            dialog.date_request = Some((request, handle.abort_on_drop()));
+            task = load;
+        }
+    }
+    refresh_batch_rename_preview(dialog);
+    task
+}
+
+pub(super) fn apply_dates(
+    state: &mut AppState,
+    request: Arc<()>,
+    dates: HashMap<iris_core_domain::types::object::ObjectKey, SystemTime>,
+) {
+    let Some(dialog) = active_batch_rename_dialog_mut(state) else {
+        return;
+    };
+    if !dialog
+        .date_request
+        .as_ref()
+        .is_some_and(|(id, _)| Arc::ptr_eq(id, &request))
+    {
+        return;
+    }
+    dialog.date_request = None;
+    for item in &mut dialog.items {
+        if item.mtime.is_none() {
+            item.mtime = dates.get(&item.target.key).copied();
+        }
+    }
+    refresh_batch_rename_preview(dialog);
+}
+
 pub(super) fn update_batch_rename_dialog(
     state: &mut AppState,
     update: impl FnOnce(&mut BatchRenameDialogState),
@@ -89,6 +155,11 @@ pub(super) fn update_batch_rename_dialog(
 }
 
 pub(super) fn refresh_batch_rename_preview(dialog: &mut BatchRenameDialogState) {
+    if dialog.date_request.is_some() {
+        dialog.preview.clear();
+        dialog.error_message = None;
+        return;
+    }
     let (preview, error_message) = build_batch_rename_preview(dialog);
     dialog.preview = preview;
     dialog.error_message = error_message;
@@ -272,7 +343,9 @@ impl BatchRenameGenerator {
             Self::Date { base, format } => {
                 let (stem, ext) = split_file_name(&item.original_name);
                 let mut name = if base.is_empty() { stem } else { base.clone() };
-                let timestamp = item.mtime.unwrap_or_else(SystemTime::now);
+                let timestamp = item
+                    .mtime
+                    .ok_or_else(|| tr("batch-rename-error-missing-date"))?;
                 let date: DateTime<Local> = DateTime::from(timestamp);
                 date.format(format)
                     .write_to(&mut name)

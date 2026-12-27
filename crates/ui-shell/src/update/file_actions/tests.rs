@@ -41,6 +41,7 @@ fn dialog_with_items(items: Vec<BatchRenameEntry>) -> BatchRenameDialogState {
         separator_input: String::new(),
         padding_input: "2".to_string(),
         max_padding: crate::config::default_batch_rename_max_padding(),
+        date_request: None,
         date_format_input: "%Y%m%d".to_string(),
         preview: Vec::new(),
         error_message: None,
@@ -263,6 +264,12 @@ fn batch_rename_invalid_regex_is_reported_without_panicking() {
 fn batch_rename_date_preview_recovers_from_invalid_edits() {
     let mut dialog = dialog_with_items(vec![batch_item("/tmp/a.txt", "a.txt")]);
     dialog.mode = BatchRenameMode::Date;
+    refresh_batch_rename_preview(&mut dialog);
+    assert!(!dialog.can_apply());
+    assert_eq!(
+        dialog.error_message,
+        Some(tr("batch-rename-error-missing-date"))
+    );
     dialog.items[0].mtime = Some(SystemTime::UNIX_EPOCH);
     for pattern in ["%", "%Y%", "%#z"] {
         dialog.date_format_input = pattern.into();

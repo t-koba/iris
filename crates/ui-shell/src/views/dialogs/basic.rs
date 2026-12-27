@@ -170,6 +170,9 @@ pub fn view_batch_rename_dialog(dialog: &BatchRenameDialogState) -> Element<'_, 
     content = content.push(mode_row);
 
     content = content.push(view_batch_rename_inputs(dialog));
+    if dialog.date_request.is_some() {
+        content = content.push(text(tr("pane-loading")).size(11));
+    }
 
     if let Some(error) = &dialog.error_message {
         content = content.push(text(error).size(11).color(iced::Color {
