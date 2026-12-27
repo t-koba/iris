@@ -40,7 +40,7 @@ This is Iris's first public release. **Keep backups of irreplaceable data** and 
 
 **Direct SFTP is read-only.** If a connection drops or a request times out, select the location again. Connection setup times out after 30 seconds. Some servers leave file types unknown.
 
-**Mounted SMB/NFS:** Enable SSH transfers only if both paths refer to the same files and changes are visible in both directions. Eligible copies and moves use SFTP in either direction. When copying from a share, Iris checks size and modification time, not contents. For uploads, it checks the temporary file through both paths first. On Linux and macOS, Iris can verify uploads during a move. On Linux, downloads during a move can continue while earlier data is written to disk. Waiting for the destination to save the file can make a move slower than a copy.
+**Mounted SMB/NFS:** Enable SSH transfers only if both paths refer to the same files and changes are visible in both directions. Eligible copies and moves use SFTP in either direction. When copying from a share, Iris checks size and modification time, not contents. For uploads, it checks the temporary file through both paths first. On Linux and macOS, Iris can verify uploads during a move. On Linux, Iris starts writing downloaded data to disk during the move so the last writes can run alongside verification. Waiting for the destination to save the file can make a move slower than a copy.
 
 - Verification can double network traffic on moves. If saving fails after upload, Iris keeps the original.
 - Iris uses the mount if multiple mappings match equally well, a required hard link is inaccessible or the server lacks required write synchronization. After a request timeout, later files in that job use the mount for that connection.
@@ -94,7 +94,7 @@ Iris はローカルディスク、SMB/NFS 共有、読み取り専用の SFTP�
 
 **SFTP への直接接続は読み取り専用です。** 切断やタイムアウトの後は接続先を選び直してください。接続開始から 30 秒でタイムアウトします。サーバーによってはファイルの種類を判定できません。
 
-**マウントした SMB/NFS 共有:** 両方のパスが同じファイルを指し、変更が双方向に反映される場合に限り SSH 転送を有効にしてください。条件を満たすコピーや移動では双方向に SFTP を使います。共有からのコピーではサイズと更新日時だけを照合し、内容までは確認しません。送信前には一時ファイルを両方のパスから確認します。Linux・macOS では移動中に送信済みのデータを並行して照合できます。Linux では共有からの移動時にディスクへの書き込みと受信を並行して進めます。移動では保存先への書き込み完了を待つため、コピーより時間がかかる場合があります。
+**マウントした SMB/NFS 共有:** 両方のパスが同じファイルを指し、変更が双方向に反映される場合に限り SSH 転送を有効にしてください。条件を満たすコピーや移動では双方向に SFTP を使います。共有からのコピーではサイズと更新日時だけを照合し、内容までは確認しません。送信前には一時ファイルを両方のパスから確認します。Linux・macOS では移動中に送信済みのデータを並行して照合できます。Linux では共有からの移動時に受信中からディスクへの書き込みを始め、末尾の書き込みと照合を並行して進められます。移動では保存先への書き込み完了を待つため、コピーより時間がかかる場合があります。
 
 - 移動では照合のため通信量が 2 倍になることがあります。アップロード後の保存に失敗した場合は原本を残します。
 - 接続先を一意に決められない場合、必要なハードリンクを開けない場合、サーバーが必要な書き込み同期に対応しない場合はマウントを使います。要求のタイムアウト後は、そのジョブの同じ接続先への以降の転送にマウントを使います。

@@ -21,21 +21,23 @@ pub async fn stream_to_stage(
     let _ = local_move;
     let mut buffer = Vec::with_capacity(capacity.max(1));
     let mut copied = 0;
+    let mut eof = false;
     loop {
         buffer.clear();
-        while buffer.len() < buffer.capacity() {
+        while !eof && buffer.len() < buffer.capacity() {
             if input.read_buf(&mut buffer).await? == 0 {
-                break;
+                eof = true;
             }
         }
         #[cfg(target_os = "linux")]
         // Tokio can write the previous buffer while we fill this one. Only
         // flush completed ranges for a new hint when the prior hint is done;
         // a slow filesystem then gets one combined range instead of stalling
-        // the network reader at every buffer boundary.
+        // the network reader at every buffer boundary. At EOF drain the
+        // coalesced tail too, so verification can overlap its writeback.
         if local_move
             && copied > scheduled
-            && pending.as_ref().is_none_or(|task| task.is_finished())
+            && (buffer.is_empty() || pending.as_ref().is_none_or(|task| task.is_finished()))
         {
             use std::os::fd::AsFd;
             output.flush().await?;
@@ -54,9 +56,6 @@ pub async fn stream_to_stage(
         observe(&buffer);
         output.write_all(&buffer).await?;
         copied += buffer.len() as u64;
-        if buffer.len() < buffer.capacity() {
-            break; // EOF with a partial final buffer
-        }
     }
     output.flush().await?;
     #[cfg(target_os = "linux")]
