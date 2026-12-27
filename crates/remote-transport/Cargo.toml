@@ -5,6 +5,9 @@ edition = "2021"
 description = "Read-only SFTP browsing and direct transfers for mounted SMB/NFS shares."
 publish = false
 
+[features]
+sftp-perf-diagnostics = []
+
 [dependencies]
 futures-util.workspace = true
 getrandom.workspace = true

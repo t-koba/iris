@@ -3,6 +3,8 @@ use std::io::{self, Cursor};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::pin::Pin;
+#[cfg(feature = "sftp-perf-diagnostics")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -28,6 +30,15 @@ pub use russh_sftp::protocol::{FileAttributes as SftpMetadata, StatusCode as Sft
 
 // SFTP v3 recommends support for packets carrying 32 KiB reads/writes.
 const SFTP_READ_CHUNK_BYTES: usize = 32 * 1024;
+
+#[cfg(feature = "sftp-perf-diagnostics")]
+static ACK_GATE_FALSE_PREDICATES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "sftp-perf-diagnostics")]
+#[doc(hidden)]
+pub fn take_ack_gate_false_predicates() -> u64 {
+    ACK_GATE_FALSE_PREDICATES.swap(0, Ordering::Relaxed)
+}
 
 // Bound both the request count and the in-flight payload budget when the
 // peer advertises other packet sizes. 16 MiB in flight keeps a 256 KiB
@@ -538,7 +549,21 @@ impl SftpHandle {
                 async move {
                     if let Some(mut gate) = gate {
                         let end = (offset + handle.session.read_size as u64).min(size);
-                        if gate.wait_for(|prefix| *prefix >= end).await.is_err() {
+                        #[cfg(feature = "sftp-perf-diagnostics")]
+                        let mut false_predicates = 0_u64;
+                        let ready = gate
+                            .wait_for(|prefix| {
+                                let ready = *prefix >= end;
+                                #[cfg(feature = "sftp-perf-diagnostics")]
+                                if !ready {
+                                    false_predicates += 1;
+                                }
+                                ready
+                            })
+                            .await;
+                        #[cfg(feature = "sftp-perf-diagnostics")]
+                        ACK_GATE_FALSE_PREDICATES.fetch_add(false_predicates, Ordering::Relaxed);
+                        if ready.is_err() {
                             return Err(io::Error::other("upload acknowledgement closed"));
                         }
                     }
