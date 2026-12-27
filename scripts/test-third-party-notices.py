@@ -107,6 +107,44 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.assertEqual(manifest["artifact_sha256"], notices.sha256(document))
         self.assertEqual(manifest["artifact_bytes"], len(document))
 
+    def test_embedded_vendor_license_is_pinned_and_selection_is_reported(self):
+        copying = b"Dual license: AFL-2.1 or GPL-2.0-or-later\n"
+        (self.package_root / "vendor" / "dbus").mkdir(parents=True)
+        (self.package_root / "vendor" / "dbus" / "COPYING").write_bytes(copying)
+        policy = json.loads(notices.POLICY.read_text(encoding="utf-8"))
+        policy["allowed_licenses"].append("AFL-2.1")
+        policy["cargo_embedded_notices"]["alpha"] = {
+            "version": "1.0.0",
+            "files": {"vendor/dbus/COPYING": notices.sha256(copying)},
+            "license_choice": "AFL-2.1",
+            "source_note": "Iris uses the vendored source under AFL-2.1.",
+        }
+        path = self.root / "policy.json"
+        path.write_text(json.dumps(policy), encoding="utf-8")
+        with patch.object(notices, "POLICY", path):
+            document, manifest = notices.render(self.data, TARGET, self.tree_output)
+        text = document.decode("utf-8")
+        self.assertIn(copying.decode(), text)
+        self.assertIn("Selected license for vendored source: AFL-2.1", text)
+        self.assertEqual(
+            next(row for row in manifest["package_notices"]
+                 if row["file"] == "Vendored source license selection")["name"],
+            "alpha",
+        )
+
+        policy["cargo_embedded_notices"]["alpha"]["license_choice"] = "GPL-2.0-or-later"
+        path.write_text(json.dumps(policy), encoding="utf-8")
+        with patch.object(notices, "POLICY", path), self.assertRaisesRegex(
+                ValueError, "invalid embedded source license selection"):
+            notices.render(self.data, TARGET, self.tree_output)
+
+        policy["cargo_embedded_notices"]["alpha"]["license_choice"] = "AFL-2.1"
+        path.write_text(json.dumps(policy), encoding="utf-8")
+        (self.package_root / "vendor" / "dbus" / "COPYING").write_bytes(b"changed")
+        with patch.object(notices, "POLICY", path), self.assertRaisesRegex(
+                ValueError, "changed embedded notice"):
+            notices.render(self.data, TARGET, self.tree_output)
+
     def test_canonical_public_dedication_is_allowed_only_for_an_exact_declaration(self):
         self.license_path.unlink()
         self.package.update(license="CC0-1.0", repository="https://github.com/example/alpha")

@@ -3,6 +3,7 @@
   "cargo_notice_retry_seconds": [3, 10, 30, 60],
   "allowed_licenses": [
     "0BSD",
+    "AFL-2.1",
     "Apache-2.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
@@ -162,6 +163,14 @@
       "files": {
         "protocols/COPYING": "f1a2b233e8a9a71c40f4aa885be08a0842ac85bb8588703c1dd7e6e6502e3124"
       }
+    },
+    "libdbus-sys": {
+      "version": "0.2.7",
+      "files": {
+        "vendor/dbus/COPYING": "e61807cd1c32ff4e7bd5b4b61dd21997c6dc5642cf19316124fe38d50e1f9fa3"
+      },
+      "license_choice": "AFL-2.1",
+      "source_note": "The vendored libdbus 1.14.4 sources are used under the Academic Free License 2.1. The exact source is included in the libdbus-sys 0.2.7 crate: https://crates.io/crates/libdbus-sys/0.2.7."
     }
   },
   "cargo_apache_package_evidence": {

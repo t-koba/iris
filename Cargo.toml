@@ -78,7 +78,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "que
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 # OS integration
-keyring = "4"
+keyring-core = "1"
 trash = "5"
 notify = "8"
 open = "5"
@@ -118,7 +118,8 @@ aws-config = { version = "1", default-features = false, features = ["rt-tokio", 
 aws-smithy-http-client = { version = "1", default-features = false, features = ["default-client", "rustls-ring"] }
 
 # GUI
-iced = { version = "0.14", features = ["tokio", "image-without-codecs", "canvas", "advanced"] }
+# Keep Iced system integrations except Linux theme detection, whose upstream zbus dependency is vulnerable.
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "thread-pool", "x11", "wayland", "tokio", "image-without-codecs", "canvas", "advanced"] }
 
 # Crypto (for VerifyStrong)
 aes = "0.9"

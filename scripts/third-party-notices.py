@@ -371,7 +371,9 @@ def package_license_files(root: Path):
 
 
 def collect_package_notices(package_ids: set[str], catalog: dict) -> list[dict]:
-    embedded = json.loads(POLICY.read_text(encoding="utf-8"))["cargo_embedded_notices"]
+    policy = json.loads(POLICY.read_text(encoding="utf-8"))
+    embedded = policy["cargo_embedded_notices"]
+    allowed_license_choices = set(policy["allowed_licenses"])
     packages_by_id = {package["id"]: package for package in catalog.get("packages", [])}
     require(package_ids <= packages_by_id.keys(), "Cargo notice packages are absent from the package catalog")
     result = []
@@ -418,6 +420,21 @@ def collect_package_notices(package_ids: set[str], catalog: dict) -> list[dict]:
                 "version": package["version"],
                 "file": name,
                 "sha256": digest,
+                "text": text,
+            })
+        if pin and ("license_choice" in pin or "source_note" in pin):
+            license_choice = pin.get("license_choice")
+            source_note = pin.get("source_note")
+            require(isinstance(license_choice, str) and license_choice in allowed_license_choices
+                    and isinstance(source_note, str) and source_note.strip(),
+                    f"invalid embedded source license selection: {package['name']}")
+            text = f"Selected license for vendored source: {license_choice}\n{source_note.strip()}"
+            result.append({
+                "package_id": package_id,
+                "name": package["name"],
+                "version": package["version"],
+                "file": "Vendored source license selection",
+                "sha256": sha256(text.encode("utf-8")),
                 "text": text,
             })
     return result
