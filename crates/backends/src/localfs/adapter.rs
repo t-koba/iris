@@ -512,14 +512,9 @@ impl LocalFsAdapter {
         let Some(read_dir) = state.read_dir.take() else {
             return Ok(());
         };
-        let (read_dir, raw, error) = tokio::task::spawn_blocking(move || {
-            let mut read_dir = read_dir;
-            let mut raw = Vec::with_capacity(want);
-            let error = read_directory_batch(&mut read_dir, want, &mut raw);
-            (read_dir, raw, error)
-        })
-        .await
-        .map_err(|e| BackendError::Internal(Box::new(e)))?;
+        let (read_dir, raw, error) = next_batch(read_dir, want)
+            .await
+            .map_err(|e| BackendError::Internal(Box::new(e)))?;
         state.read_dir = Some(read_dir);
         if let Some(error) = error {
             return Err(BackendError::Internal(Box::new(error)));
@@ -595,6 +590,53 @@ impl LocalFsAdapter {
         .map_err(|e| BackendError::Internal(Box::new(e)))??;
         Ok(metadata_result(&path, &metadata, level))
     }
+}
+
+async fn next_batch(
+    mut reader: DirectoryReader,
+    want: usize,
+) -> std::io::Result<(DirectoryReader, Vec<RawListEntry>, Option<std::io::Error>)> {
+    Ok(tokio::task::spawn_blocking(move || {
+        let mut raw = Vec::with_capacity(want);
+        let error = read_directory_batch(&mut reader, want, &mut raw);
+        (reader, raw, error)
+    })
+    .await?)
+}
+
+/// Native browsing uses absolute display paths, not adapter-relative ones.
+/// Keep the cursor in the stream so dropping a pane load stops after at most
+/// one in-flight batch and never leaves a cursor in the adapter registry.
+pub async fn local_directory_entries(
+    path: PathBuf,
+    backend: BackendId,
+    parent: StableId,
+) -> std::io::Result<futures_util::stream::BoxStream<'static, std::io::Result<ListedEntry>>> {
+    use futures_util::{stream, StreamExt, TryStreamExt};
+    let reader = tokio::task::spawn_blocking(move || open_directory(path)).await??;
+    let batches = stream::try_unfold(Some(reader), |reader| async move {
+        let Some(reader) = reader else {
+            return Ok::<_, std::io::Error>(None);
+        };
+        let (reader, raw, error) = next_batch(reader, LOCAL_LIST_PAGE_SIZE).await?;
+        let more = raw.len() == LOCAL_LIST_PAGE_SIZE && error.is_none();
+        let rows = raw.into_iter().map(Ok).chain(error.map(Err));
+        Ok(Some((stream::iter(rows), more.then_some(reader))))
+    });
+    Ok(batches
+        .try_flatten()
+        .map_ok(move |entry| {
+            local_name_entry(
+                &backend,
+                &entry.path,
+                entry.path.to_string_lossy().into_owned(),
+                &parent,
+                entry.name,
+                entry.entry_type,
+                entry.bulk_attrs,
+            )
+        })
+        .boxed())
 }
 
 fn local_name_entry(

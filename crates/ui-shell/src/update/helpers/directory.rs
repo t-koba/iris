@@ -1,4 +1,5 @@
 use super::*;
+use iced::futures::TryStreamExt;
 
 async fn send_directory_batch(
     output: &mut iced::futures::channel::mpsc::Sender<Message>,
@@ -28,6 +29,7 @@ type DirectorySignatureRow<'a> = (
     (bool, bool, bool, bool),
     MetadataLevel,
     Option<u64>,
+    Option<SystemTime>,
     Option<SystemTime>,
 );
 
@@ -63,6 +65,7 @@ pub fn directory_signature(entries: &[ListEntry]) -> Vec<DirectorySignatureRow<'
                 entry.metadata_level,
                 entry.size,
                 entry.mtime,
+                entry.ctime,
             )
         })
         .collect();
@@ -180,38 +183,47 @@ async fn read_directory_with_guidance(
             .await;
     }
 
-    let path = PathBuf::from(target.display_path());
-    let mut rd = tokio::fs::read_dir(&path)
+    visible_local_entries(target.display_path(), show_hidden)
         .await
-        .map_err(|error| folder_open_error(&error, guidance))?;
+        .map_err(|error| folder_open_error(&error, guidance))?
+        .try_collect()
+        .await
+        .map_err(|error| error.to_string())
+}
 
-    let mut entries = Vec::new();
-    let backend_id = app_runtime().backend_id_for_path(&path);
-    let parent_stable_id = app_runtime().stable_id_for_path(&path);
-    let mut snapshot_write =
-        app_runtime().begin_directory_snapshot_for_path(path.to_string_lossy().as_ref());
-    while let Some(de) = rd.next_entry().await.map_err(|e| e.to_string())? {
-        let name = de.file_name().to_string_lossy().to_string();
-        let hidden = name.starts_with('.');
-        let entry = build_local_l0_entry_safe(de, name, &backend_id, &parent_stable_id).await;
-        if snapshot_write
-            .as_mut()
-            .is_some_and(|write| !write.push(&entry))
-        {
-            snapshot_write = None;
-        }
-        if !show_hidden && hidden {
-            continue;
-        }
-
-        entries.push(entry);
-    }
-
-    if let Some(write) = snapshot_write {
-        let _ = write.complete();
-    }
-
-    Ok(entries)
+async fn visible_local_entries(
+    path: &str,
+    show_hidden: bool,
+) -> std::io::Result<iced::futures::stream::BoxStream<'static, std::io::Result<ListEntry>>> {
+    use iced::futures::{stream, StreamExt};
+    let runtime = app_runtime();
+    let local = Path::new(path);
+    let rows = iris_backends::localfs::adapter::local_directory_entries(
+        local.to_owned(),
+        runtime.backend_id_for_path(local),
+        runtime.stable_id_for_path(local),
+    )
+    .await?;
+    let snapshot = runtime.begin_directory_snapshot_for_path(path);
+    Ok(stream::try_unfold(
+        (rows, snapshot),
+        move |(mut rows, mut snapshot)| async move {
+            while let Some(row) = rows.try_next().await? {
+                let entry = ListEntry::from_listed_entry(row);
+                if snapshot.as_mut().is_some_and(|write| !write.push(&entry)) {
+                    snapshot = None;
+                }
+                if show_hidden || !entry.name.starts_with('.') {
+                    return Ok(Some((entry, (rows, snapshot))));
+                }
+            }
+            if let Some(write) = snapshot {
+                let _ = write.complete();
+            }
+            Ok(None)
+        },
+    )
+    .boxed())
 }
 
 /// What the pane shows when a local folder cannot be listed. The pane already shows the path,
@@ -223,37 +235,6 @@ pub(super) fn folder_open_error(error: &std::io::Error, guidance: &FolderOpenGui
         std::io::ErrorKind::PermissionDenied => guidance.permission.clone(),
         std::io::ErrorKind::NotADirectory => guidance.not_a_folder.clone(),
         _ => error.to_string(),
-    }
-}
-
-pub(super) async fn build_local_l0_entry_safe(
-    entry: tokio::fs::DirEntry,
-    name: String,
-    backend_id: &BackendId,
-    parent_stable_id: &StableId,
-) -> ListEntry {
-    let path = entry.path();
-    let display_path = path.to_string_lossy().to_string();
-    let stable_id = StableId(iris_platform_integration::staging::encode_path(&path));
-    let object_ref = ObjectRef {
-        context: None,
-        local_path_is_lossy: path.to_str().is_none(),
-        key: ObjectKey {
-            backend_id: backend_id.clone(),
-            stable_id,
-        },
-        parent_stable_id: Some(parent_stable_id.clone()),
-        display_path,
-    };
-    match entry.file_type().await {
-        Ok(file_type) => ListEntry {
-            is_symlink: file_type.is_symlink(),
-            ..ListEntry::new(object_ref, name, file_type.is_dir())
-        },
-        Err(_) => ListEntry {
-            is_inaccessible: true,
-            ..ListEntry::new(object_ref, name, false)
-        },
     }
 }
 
@@ -408,8 +389,7 @@ async fn stream_path_directory(
 ) {
     let path = target.display_path();
     let folder_open_guidance = FolderOpenGuidance::localized();
-    let local_path = PathBuf::from(path);
-    let mut rd = match tokio::fs::read_dir(&local_path).await {
+    let mut rd = match visible_local_entries(path, show_hidden).await {
         Ok(rd) => rd,
         Err(error) => {
             let message = folder_open_error(&error, &folder_open_guidance);
@@ -428,16 +408,13 @@ async fn stream_path_directory(
         }
     };
 
-    let backend_id = app_runtime().backend_id_for_path(&local_path);
-    let parent_stable_id = app_runtime().stable_id_for_path(&local_path);
-    let mut snapshot_write = app_runtime().begin_directory_snapshot_for_path(path);
     let mut batch = Vec::with_capacity(DIRECTORY_HEAD_LIMIT);
     let mut pending = ProjectionBatch::default();
     let mut head_sent = false;
     loop {
         let deadline = pending.deadline();
         let next_entry = tokio::select! {
-            entry = rd.next_entry() => entry,
+            entry = rd.try_next() => entry,
             _ = tokio::time::sleep_until(
                 deadline.unwrap_or_else(tokio::time::Instant::now)
             ), if deadline.is_some() => {
@@ -482,22 +459,7 @@ async fn stream_path_directory(
                 return;
             }
         };
-        let Some(de) = entry else {
-            break;
-        };
-
-        let name = de.file_name().to_string_lossy().to_string();
-        let hidden = name.starts_with('.');
-        let entry = build_local_l0_entry_safe(de, name, &backend_id, &parent_stable_id).await;
-        if snapshot_write
-            .as_mut()
-            .is_some_and(|write| !write.push(&entry))
-        {
-            snapshot_write = None;
-        }
-        if !show_hidden && hidden {
-            continue;
-        }
+        let Some(entry) = entry else { break };
 
         if head_sent {
             pending.push(entry);
@@ -528,10 +490,6 @@ async fn stream_path_directory(
                 }
             }
         }
-    }
-
-    if let Some(write) = snapshot_write {
-        let _ = write.complete();
     }
 
     if !head_sent {

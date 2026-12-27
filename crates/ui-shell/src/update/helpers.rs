@@ -9,6 +9,7 @@ use iced::stream;
 use iced::Task;
 use iris_core_domain::types::list::ListEntry;
 use iris_core_domain::types::metadata::MetadataLevel;
+#[cfg(test)]
 use iris_core_domain::types::object::{BackendId, ObjectKey, ObjectRef, StableId};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -248,6 +249,12 @@ mod tests {
             .expect("read directory");
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].name, "visible.txt");
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            assert_eq!(visible[0].size, Some(7));
+            assert!(visible[0].mtime.is_some());
+            assert!(!visible[0].metadata_pending());
+        }
 
         let cached = app_runtime().cached_directory_entries(&root, true);
         assert_eq!(cached.len(), 2);
@@ -276,30 +283,18 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn local_l0_entry_does_not_stat_symlink_target_kind() {
-        use super::directory::build_local_l0_entry_safe;
-
         let temp = tempfile::tempdir().expect("tempdir");
         tokio::fs::create_dir(temp.path().join("target-dir"))
             .await
             .expect("target dir");
         std::os::unix::fs::symlink("target-dir", temp.path().join("link-to-dir")).expect("symlink");
 
-        let mut read_dir = tokio::fs::read_dir(temp.path()).await.expect("read dir");
-        let mut symlink_entry = None;
-        while let Some(entry) = read_dir.next_entry().await.expect("next entry") {
-            if entry.file_name().to_string_lossy() == "link-to-dir" {
-                symlink_entry = Some(entry);
-                break;
-            }
-        }
-
-        let entry = build_local_l0_entry_safe(
-            symlink_entry.expect("symlink entry"),
-            "link-to-dir".to_string(),
-            &BackendId("local".to_string()),
-            &StableId("parent".to_string()),
-        )
-        .await;
+        let entry = read_directory_task(temp.path().to_string_lossy().into_owned().into(), false)
+            .await
+            .expect("read directory")
+            .into_iter()
+            .find(|entry| entry.name == "link-to-dir")
+            .expect("symlink entry");
 
         assert!(entry.is_symlink);
         assert!(!entry.is_dir);
