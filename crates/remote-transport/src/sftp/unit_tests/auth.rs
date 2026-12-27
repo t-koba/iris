@@ -408,6 +408,7 @@ async fn mapped_move_binds_parallel_readback_before_payload() {
     let stage_file = tempfile::NamedTempFile::new().expect("temporary stage");
     let opened = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(AtomicUsize::new(0));
+    let stale_reads = Arc::new(AtomicUsize::new(2));
     let handler = LoopbackSshHandler {
         expected_user: "synthetic-user".into(),
         expected_key: client_key.public_key().clone(),
@@ -418,7 +419,8 @@ async fn mapped_move_binds_parallel_readback_before_payload() {
             stage_file.path().to_owned(),
             Arc::clone(&opened),
             Arc::clone(&closed),
-        ),
+        )
+        .with_stale_reads(Arc::clone(&stale_reads)),
         channels: Arc::new(TokioMutex::new(HashMap::new())),
     };
     let (port, server_task) = start_loopback_ssh(host_key.clone(), handler).await;

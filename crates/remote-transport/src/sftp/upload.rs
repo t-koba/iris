@@ -40,6 +40,31 @@ fn note_ack(
     Ok(())
 }
 
+fn challenge_needs_sync(result: &Result<Vec<u8>, SftpError>, challenge: &[u8]) -> bool {
+    match result {
+        Ok(bytes) => bytes.as_slice() != challenge,
+        Err(SftpError::Status(status)) => status.status_code == StatusCode::Eof,
+        Err(_) => false,
+    }
+}
+
+async fn read_stage_challenge(
+    handle: &SftpHandle,
+    parallel: Option<&SftpHandle>,
+    offset: u64,
+    length: u32,
+) -> (
+    Result<Vec<u8>, SftpError>,
+    Option<Result<Vec<u8>, SftpError>>,
+) {
+    tokio::join!(handle.read(offset, length), async {
+        match parallel {
+            Some(reader) => Some(reader.read(offset, length).await),
+            None => None,
+        }
+    })
+}
+
 impl SftpClient {
     // A separate subsystem gets an independent server request loop for the
     // readback stream. The caller binds its opened handle to the mounted stage
@@ -125,7 +150,8 @@ impl SftpClient {
         // at CLOSE (ext4 auto_da_alloc). For multi-packet copies put the
         // challenge beyond the first packet instead. Shrinking away the
         // challenge leaves a hole which the first WRITE fills; the stage
-        // must still grow to pass the final size check. Moves sync anyway.
+        // must still grow to pass the final size check. Move uploads sync
+        // the completed remote file.
         let wants_parallel = is_move && readback.is_some() && length > EARLY_STAGE_SYNC_BYTES;
         let open_parallel = async {
             if wants_parallel {
@@ -142,12 +168,9 @@ impl SftpClient {
             };
             stage.write_all(&challenge).await?;
             stage.flush().await?;
-            // Bind only needs the challenge bytes and required file extent
-            // visible through the peer handle, not unrelated file metadata.
-            stage.sync_data().await?;
             Ok::<_, io::Error>(offset)
         };
-        // Opening the readback channel while the mount handle syncs its
+        // Opening the readback channel while the mount handle writes the
         // challenge keeps setup off the payload's critical path. Both SFTP
         // handles must observe the challenge before either can carry data.
         let (parallel_candidate, bind_result) = tokio::join!(open_parallel, bind_stage);
@@ -162,18 +185,27 @@ impl SftpClient {
                 return Err(error);
             }
         };
-        let read_challenge = async {
-            parallel_candidate
-                .as_ref()
-                .map(|reader| reader.read(offset, challenge.len() as u32))
-        };
-        let (matched, parallel_match) =
-            tokio::join!(handle.read(offset, challenge.len() as u32), async {
-                match read_challenge.await {
-                    Some(read) => Some(read.await),
-                    None => None,
-                }
-            },);
+        // The peer read proves the mount challenge reached the bound handle.
+        // On incoherent mounts, force writeback only after stale bytes or EOF,
+        // then retry before falling back without touching the input.
+        let mut challenge_reads = read_stage_challenge(
+            &handle,
+            parallel_candidate.as_deref(),
+            offset,
+            challenge.len() as u32,
+        )
+        .await;
+        if challenge_needs_sync(&challenge_reads.0, &challenge) {
+            stage.sync_data().await?;
+            challenge_reads = read_stage_challenge(
+                &handle,
+                parallel_candidate.as_deref(),
+                offset,
+                challenge.len() as u32,
+            )
+            .await;
+        }
+        let (matched, parallel_match) = challenge_reads;
         // Truncate through the mount to discard cached challenge bytes.
         if !matches!(matched, Ok(bytes) if bytes == challenge) {
             if let Some(reader) = parallel_candidate {

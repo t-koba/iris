@@ -18,6 +18,7 @@ pub(super) struct MemorySftpServer {
     sync_success: bool,
     open_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
     close_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    stale_reads: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl MemorySftpServer {
@@ -34,6 +35,14 @@ impl MemorySftpServer {
             close_count: Some(close_count),
             ..Default::default()
         }
+    }
+
+    pub(super) fn with_stale_reads(
+        mut self,
+        remaining: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.stale_reads = Some(remaining);
+        self
     }
 }
 
@@ -201,6 +210,20 @@ impl russh_sftp::server::Handler for MemorySftpServer {
                 return Err(StatusCode::Eof.into());
             }
             let end = start.saturating_add(len as usize).min(bytes.len());
+            if self.stale_reads.as_ref().is_some_and(|remaining| {
+                remaining
+                    .try_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |count| count.checked_sub(1),
+                    )
+                    .is_ok()
+            }) {
+                return Ok(Data {
+                    id,
+                    data: vec![0; end - start],
+                });
+            }
             return Ok(Data {
                 id,
                 data: bytes[start..end].to_vec(),
