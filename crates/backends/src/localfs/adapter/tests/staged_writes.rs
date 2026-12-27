@@ -818,7 +818,7 @@ async fn streamed_write_conflicts_with_a_creator_during_read_and_cleans_failed_d
 
 #[test]
 fn cancelled_streamed_write_removes_partial_staging() {
-    const PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+    const PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
     struct PartialThenWaitingReader {
         started: std::sync::Arc<tokio::sync::Notify>,
         remaining: usize,
@@ -918,7 +918,20 @@ fn cancelled_streamed_write_removes_partial_staging() {
                     .filter(|e| e.file_name().to_string_lossy().starts_with(".iris-write-"))
                     .collect();
                 assert_eq!(stages.len(), 1);
-                assert!(stages[0].path().join("data").metadata().unwrap().len() > 0);
+                let staged_data = stages[0].path().join("data");
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        if staged_data
+                            .metadata()
+                            .is_ok_and(|metadata| metadata.len() > 0)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("partial stage write should become visible");
                 task.abort();
                 assert!(task.await.expect_err("aborted write task").is_cancelled());
             });
