@@ -48,9 +48,14 @@ impl SftpClient {
         let ssh = self.0.ssh.as_ref()?;
         tokio::time::timeout(self.0.setup_timeout, async {
             let stream = open_sftp_channel(ssh).await.ok()?;
-            let client = SftpClient::init_with_timeout(stream, None, self.0.setup_timeout)
-                .await
-                .ok()?;
+            let client = SftpClient::init_with_timeout(
+                stream,
+                None,
+                self.0.setup_timeout,
+                Arc::clone(&self.0.timed_out),
+            )
+            .await
+            .ok()?;
             client
                 .open_handle(path, Some(OpenFlags::READ))
                 .await
@@ -143,10 +148,18 @@ impl SftpClient {
         // Opening the readback channel while the mount handle syncs its
         // challenge keeps setup off the payload's critical path. Both SFTP
         // handles must observe the challenge before either can carry data.
-        let (parallel_candidate, offset) = tokio::try_join!(
-            async { Ok::<_, io::Error>(open_parallel.await) },
-            bind_stage,
-        )?;
+        let (parallel_candidate, bind_result) = tokio::join!(open_parallel, bind_stage);
+        let offset = match bind_result {
+            Ok(offset) => offset,
+            Err(error) => {
+                if let Some(reader) = parallel_candidate {
+                    // Report the bind error, but still await this CLOSE attempt
+                    // instead of dropping the handle into a detached task.
+                    let _ = reader.finish_transfer().await;
+                }
+                return Err(error);
+            }
+        };
         let read_challenge = async {
             parallel_candidate
                 .as_ref()
@@ -161,17 +174,34 @@ impl SftpClient {
             },);
         // Truncate through the mount to discard cached challenge bytes.
         if !matches!(matched, Ok(bytes) if bytes == challenge) {
+            if let Some(reader) = parallel_candidate {
+                reader.finish_transfer().await?;
+            }
             stage.set_len(0).await?;
             stage.rewind().await?;
             return Ok(false);
         }
-        let parallel_handle = match (parallel_candidate, parallel_match) {
+        let mut parallel_handle = match (parallel_candidate, parallel_match) {
             (Some(reader), Some(Ok(bytes))) if bytes == challenge => Some(reader),
-            _ => None,
+            (Some(reader), _) => {
+                reader.finish_transfer().await?;
+                None
+            }
+            (None, _) => None,
         };
-        stage.set_len(offset).await?;
-        if self.0.reply(raw.fstat(id).await)?.attrs.size != Some(offset) {
-            return Err(io::Error::other("SFTP stage reset not visible"));
+        let reset_result = async {
+            stage.set_len(offset).await?;
+            if self.0.reply(raw.fstat(id).await)?.attrs.size != Some(offset) {
+                return Err(io::Error::other("SFTP stage reset not visible"));
+            }
+            Ok::<(), io::Error>(())
+        }
+        .await;
+        if let Err(error) = reset_result {
+            if let Some(reader) = parallel_handle.take() {
+                let _ = reader.finish_transfer().await;
+            }
+            return Err(error);
         }
 
         // Read through the separately bound subsystem when available; the
@@ -271,14 +301,27 @@ impl SftpClient {
         } else {
             Box::pin(async { Ok(()) })
         };
-        if let Some(observe) = readback {
+        let transfer_result = if let Some(observe) = readback {
             let verifier = parallel_handle.as_ref().unwrap_or(&handle);
             let chunks = Arc::clone(verifier).transfer_chunks(length, gate.clone());
             let mut stream = StreamReader::new(chunks);
-            tokio::try_join!(upload, early_stage_sync, observe.verify(stage, &mut stream))?;
+            let result =
+                tokio::try_join!(upload, early_stage_sync, observe.verify(stage, &mut stream))
+                    .map(|_| ());
+            // Release the stream's handle clone so finish_transfer can take
+            // sole ownership below.
+            drop(stream);
+            result
         } else {
-            tokio::try_join!(upload, early_stage_sync)?;
+            tokio::try_join!(upload, early_stage_sync).map(|_| ())
+        };
+        // CLOSE must precede publication, for the parallel handle too: await
+        // it (and surface its error) instead of dropping it into a detached
+        // task while the caller renames the stage through the mount.
+        if let Some(reader) = parallel_handle.take() {
+            reader.finish_transfer().await?;
         }
+        transfer_result?;
         handle.finish_transfer().await?;
         Ok(true)
     }

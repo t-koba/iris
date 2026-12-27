@@ -407,13 +407,18 @@ async fn mapped_move_binds_parallel_readback_before_payload() {
     let host_key = synthetic_ed25519(0x15, "synthetic-host");
     let stage_file = tempfile::NamedTempFile::new().expect("temporary stage");
     let opened = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicUsize::new(0));
     let handler = LoopbackSshHandler {
         expected_user: "synthetic-user".into(),
         expected_key: client_key.public_key().clone(),
         offered: Arc::new(AtomicUsize::new(0)),
         verified: Arc::new(AtomicUsize::new(0)),
         password: Arc::new(AtomicUsize::new(0)),
-        sftp: MemorySftpServer::staged(stage_file.path().to_owned(), Arc::clone(&opened)),
+        sftp: MemorySftpServer::staged(
+            stage_file.path().to_owned(),
+            Arc::clone(&opened),
+            Arc::clone(&closed),
+        ),
         channels: Arc::new(TokioMutex::new(HashMap::new())),
     };
     let (port, server_task) = start_loopback_ssh(host_key.clone(), handler).await;
@@ -467,6 +472,13 @@ async fn mapped_move_binds_parallel_readback_before_payload() {
     assert!(source.is_empty());
     assert_eq!(std::fs::read(stage_file.path()).unwrap(), payload);
     assert!(opened.load(Ordering::Relaxed) >= 2);
+    // Every opened handle (writer and parallel readback) must be awaited
+    // closed before try_upload_stage returns, so publication cannot race a
+    // still-open SFTP handle on the server.
+    assert_eq!(
+        closed.load(Ordering::Relaxed),
+        opened.load(Ordering::Relaxed)
+    );
     server_task.abort();
 }
 

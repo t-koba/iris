@@ -17,18 +17,21 @@ pub(super) struct MemorySftpServer {
     advertise_sync: bool,
     sync_success: bool,
     open_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    close_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl MemorySftpServer {
     pub(super) fn staged(
         stage: std::path::PathBuf,
         open_count: Arc<std::sync::atomic::AtomicUsize>,
+        close_count: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Self {
         Self {
             stage: Some(stage),
             advertise_sync: true,
             sync_success: true,
             open_count: Some(open_count),
+            close_count: Some(close_count),
             ..Default::default()
         }
     }
@@ -179,6 +182,9 @@ impl russh_sftp::server::Handler for MemorySftpServer {
         id: u32,
         _handle: russh_sftp::protocol::SftpHandle,
     ) -> Result<Status, Self::Error> {
+        if let Some(count) = &self.close_count {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(memory_ok(id))
     }
     async fn read(

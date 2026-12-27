@@ -58,7 +58,7 @@ fn validate_sftp_path(path: &str) -> Result<(), SftpError> {
 struct SftpSession {
     raw: RawSftpSession,
     closed: CancellationToken,
-    timed_out: AtomicBool,
+    timed_out: Arc<AtomicBool>,
     limits: Limits,
     fsync: bool,
     read_size: usize,
@@ -130,9 +130,14 @@ impl SftpClient {
             )
             .await?;
             let stream = open_sftp_channel(&ssh).await?;
-            Self::init_with_timeout(stream, Some(ssh), options.setup_timeout)
-                .await
-                .map_err(|error| format!("failed to initialize SFTP session: {error}"))
+            Self::init_with_timeout(
+                stream,
+                Some(ssh),
+                options.setup_timeout,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .map_err(|error| format!("failed to initialize SFTP session: {error}"))
         })
         .await
         .map_err(|_| "SFTP connection timed out".to_owned())?
@@ -143,13 +148,20 @@ impl SftpClient {
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         ssh: Option<SshHandle>,
     ) -> Result<Self, SftpError> {
-        Self::init_with_timeout(stream, ssh, SftpConnectionOptions::DEFAULT_SETUP_TIMEOUT).await
+        Self::init_with_timeout(
+            stream,
+            ssh,
+            SftpConnectionOptions::DEFAULT_SETUP_TIMEOUT,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
     }
 
     async fn init_with_timeout(
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         ssh: Option<SshHandle>,
         setup_timeout: std::time::Duration,
+        timed_out: Arc<AtomicBool>,
     ) -> Result<Self, SftpError> {
         // The peer can end just the SFTP subsystem. The raw session owns
         // both halves of the channel but exposes no liveness query. Signal
@@ -183,7 +195,7 @@ impl SftpClient {
         Ok(Self(Arc::new(SftpSession {
             raw,
             closed,
-            timed_out: AtomicBool::new(false),
+            timed_out,
             limits,
             fsync: supports_v1(russh_sftp::extensions::FSYNC),
             read_size,
