@@ -15,6 +15,8 @@ pub async fn stream_to_stage(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     #[cfg(target_os = "linux")]
     let mut pending: Option<tokio::task::JoinHandle<io::Result<()>>> = None;
+    #[cfg(target_os = "linux")]
+    let mut scheduled = 0;
     #[cfg(not(target_os = "linux"))]
     let _ = local_move;
     let mut buffer = Vec::with_capacity(capacity.max(1));
@@ -26,6 +28,26 @@ pub async fn stream_to_stage(
                 break;
             }
         }
+        #[cfg(target_os = "linux")]
+        // Tokio can write the previous buffer while we fill this one. Only
+        // flush completed ranges for a new hint when the prior hint is done;
+        // a slow filesystem then gets one combined range instead of stalling
+        // the network reader at every buffer boundary.
+        if local_move
+            && copied > scheduled
+            && pending.as_ref().is_none_or(|task| task.is_finished())
+        {
+            use std::os::fd::AsFd;
+            output.flush().await?;
+            if let Some(task) = pending.take() {
+                task.await??;
+            }
+            let fd = output.as_fd().try_clone_to_owned()?;
+            let start = std::mem::replace(&mut scheduled, copied);
+            pending = Some(tokio::task::spawn_blocking(move || {
+                start_writeback(fd, start, copied)
+            }));
+        }
         if buffer.is_empty() {
             break;
         }
@@ -34,19 +56,6 @@ pub async fn stream_to_stage(
         copied += buffer.len() as u64;
         if buffer.len() < buffer.capacity() {
             break; // EOF with a partial final buffer
-        }
-        #[cfg(target_os = "linux")]
-        if local_move {
-            use std::os::fd::AsFd;
-            output.flush().await?;
-            if let Some(task) = pending.take() {
-                task.await??;
-            }
-            let fd = output.as_fd().try_clone_to_owned()?;
-            let start = copied - buffer.len() as u64;
-            pending = Some(tokio::task::spawn_blocking(move || {
-                start_writeback(fd, start, copied)
-            }));
         }
     }
     output.flush().await?;
