@@ -29,11 +29,15 @@ pub use russh_sftp::protocol::{FileAttributes as SftpMetadata, StatusCode as Sft
 // SFTP v3 recommends support for packets carrying 32 KiB reads/writes.
 const SFTP_READ_CHUNK_BYTES: usize = 32 * 1024;
 
-// OpenSSH defaults to 64 requests of 32 KiB. Keep both the request
-// count and payload budget bounded when the peer advertises other sizes.
+// Bound both the request count and the in-flight payload budget when the
+// peer advertises other packet sizes. 8 MiB in flight keeps a 256 KiB
+// packet peer 32 requests deep, covering the latency-bandwidth product
+// of typical VPN/WAN paths instead of stalling at OpenSSH's 2 MiB default.
+const TRANSFER_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+
 fn transfer_window(payload: usize) -> usize {
     const MAX_REQUESTS: usize = 64;
-    (MAX_REQUESTS * SFTP_READ_CHUNK_BYTES / payload).clamp(1, MAX_REQUESTS)
+    (TRANSFER_BUDGET_BYTES / payload.max(1)).clamp(1, MAX_REQUESTS)
 }
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

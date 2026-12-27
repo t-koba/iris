@@ -321,6 +321,9 @@ pub(super) fn ssh_client_config() -> client::Config {
     // Largest inbound channel frame accepted without a russh diagnostic.
     // One SFTP message may span multiple frames in either direction.
     config.maximum_packet_size = u32::from(u16::MAX);
+    // Match the SFTP in-flight budget so the server is not flow-limited
+    // below the pipelining the transfer layer keeps outstanding.
+    config.window_size = 8 * 1024 * 1024;
     // Keep the library's supported set and fallback order. On CPUs with
     // AES-GCM acceleration, negotiate it first for bulk transfers.
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
