@@ -244,6 +244,37 @@ pub(in crate::sftp) fn mapping_with_auth(auth: SshAuthKind) -> RemoteTransportMa
 }
 
 #[tokio::test]
+async fn staged_upload_rejects_source_bytes_beyond_the_declared_length() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut stage = tokio::fs::File::from_std(file.reopen().unwrap());
+    let (stream, server) = tokio::io::duplex(4096);
+    russh_sftp::server::run(
+        server,
+        MemorySftpServer {
+            stage: Some(file.path().to_owned()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let client = SftpClient::init(stream, None).await.unwrap();
+    let mut input = &b"payload+"[..];
+    let error = client
+        .try_upload_stage(
+            "/stage",
+            &mut stage,
+            Pin::<&mut &[u8]>::new(&mut input),
+            7,
+            StageUpload::Copy,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "upload source grew");
+    assert_eq!(std::fs::read(file.path()).unwrap(), b"payload");
+}
+
+#[tokio::test]
 async fn move_falls_back_before_writing_but_fails_after_rejected_sync() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut stage = tokio::fs::File::from_std(file.reopen().unwrap());

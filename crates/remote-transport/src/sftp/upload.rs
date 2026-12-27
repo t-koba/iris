@@ -255,7 +255,8 @@ impl SftpClient {
                     write_size,
                 )?;
             }
-            if reader.read(&mut [0]).await? != 0 {
+            let mut extra = [0; 1];
+            if reader.read(&mut extra).await? != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "upload source grew",

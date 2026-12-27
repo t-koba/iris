@@ -18,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 pub struct VerifiedMove {
     source: TrashSource,
-    downloaded: Arc<OnceLock<Hash>>,
+    source_hash: Arc<OnceLock<Hash>>,
+    source_hash_ready: Arc<tokio::sync::Notify>,
     cancel: CancellationToken,
     // Keep the cleanup owner, not a second open file: NFS can leave a
     // .nfs entry if the private name is unlinked before the last close.
@@ -39,13 +40,22 @@ impl iris_core_domain::types::read_handle::StageReadback for Readback {
         stream: &mut (dyn tokio::io::AsyncBufRead + Send + Unpin),
     ) -> io::Result<()> {
         self.before = None;
-        let guard = self.guard.clone();
-        let original = tokio::task::spawn_blocking(move || guard.source.reader()).await??;
-        tokio::select! {
-            _ = self.guard.cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
-            result = iris_core_domain::types::read_handle::compare_readback(
-                tokio::fs::File::from_std(original), self.guard.metadata().len(), stream,
-            ) => result?,
+        use tokio::io::AsyncReadExt;
+
+        let mut hasher = Hasher::new();
+        let mut bytes = vec![0; 256 * 1024];
+        loop {
+            let count = tokio::select! {
+                _ = self.guard.cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+                count = stream.read(&mut bytes) => count?,
+            };
+            if count == 0 {
+                break;
+            }
+            hasher.update(&bytes[..count]);
+        }
+        if hasher.finalize() != self.guard.observed_source_hash().await? {
+            return Err(io::Error::other("move readback verification failed"));
         }
         // The stream may have been supplied while later writes were still in
         // flight. Only now, at its EOF, is every range acknowledged, so the
@@ -87,7 +97,8 @@ fn same_revision(a: &Metadata, b: &Metadata) -> bool {
 struct BoundReader {
     stream: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
     hash: Hasher,
-    downloaded: Arc<OnceLock<Hash>>,
+    source_hash: Arc<OnceLock<Hash>>,
+    source_hash_ready: Arc<tokio::sync::Notify>,
 }
 
 impl tokio::io::AsyncRead for BoundReader {
@@ -100,7 +111,9 @@ impl tokio::io::AsyncRead for BoundReader {
         let start = buf.filled().len();
         std::task::ready!(this.stream.as_mut().poll_read(cx, buf))?;
         if buf.filled().len() == start && buf.remaining() != 0 {
-            let _ = this.downloaded.set(this.hash.finalize());
+            if this.source_hash.set(this.hash.finalize()).is_ok() {
+                this.source_hash_ready.notify_one();
+            }
         } else {
             this.hash.update(&buf.filled()[start..]);
         }
@@ -132,7 +145,8 @@ impl VerifiedMove {
         }
         Ok(Self {
             source,
-            downloaded: Default::default(),
+            source_hash: Default::default(),
+            source_hash_ready: Default::default(),
             cancel,
             verified: OnceLock::new(),
             installed_change: OnceLock::new(),
@@ -143,17 +157,13 @@ impl VerifiedMove {
         self.source.metadata()
     }
 
-    pub fn read(&self, download: bool) -> io::Result<ReadHandle> {
+    pub fn read(&self) -> io::Result<ReadHandle> {
         let handle = ReadHandle::buffered_file(
             tokio::fs::File::from_std(self.source.reader()?),
             self.metadata().len(),
             None,
         );
-        Ok(if download {
-            self.observe_download(handle)
-        } else {
-            handle
-        })
+        Ok(self.observe_source(handle))
     }
 
     /// Bind the SSH reader to the held original via a fresh mounted name.
@@ -183,18 +193,32 @@ impl VerifiedMove {
         if handle.content_length != Some(self.metadata().len()) {
             return None;
         }
-        Some(self.observe_download(handle))
+        Some(self.observe_source(handle))
     }
 
-    // Both the pinned mount reader and the SSH alias identify the original.
-    // Compare their bytes with an independent read of the local stage.
-    fn observe_download(&self, mut handle: ReadHandle) -> ReadHandle {
+    // Hash bytes as the pinned source is consumed. The digest verifies the
+    // staged destination without rereading the source on a parallel path.
+    fn observe_source(&self, mut handle: ReadHandle) -> ReadHandle {
         handle.stream = Box::pin(BoundReader {
             stream: handle.stream,
             hash: Hasher::new(),
-            downloaded: self.downloaded.clone(),
+            source_hash: self.source_hash.clone(),
+            source_hash_ready: self.source_hash_ready.clone(),
         });
         handle
+    }
+
+    async fn observed_source_hash(&self) -> io::Result<Hash> {
+        loop {
+            let notified = self.source_hash_ready.notified();
+            if let Some(hash) = self.source_hash.get() {
+                return Ok(*hash);
+            }
+            tokio::select! {
+                _ = self.cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+                _ = notified => {}
+            }
+        }
     }
 
     pub(super) fn verify(
@@ -211,10 +235,10 @@ impl VerifiedMove {
         }
         if !readback.is_some_and(|comparison| comparison.matches(&before)) {
             stage.rewind()?;
-            let digest = self.downloaded.get();
+            let digest = self.source_hash.get();
             let mut bytes = vec![0; before.len().min(256 * 1024) as usize];
-            // A pinned download already supplied its digest through EOF.
-            // Only direct comparison needs a second Linux source open.
+            // A complete source stream already supplied its digest through EOF.
+            // Only an interrupted or partial stream needs a second source open.
             let mut comparison = if digest.is_none() {
                 #[cfg(target_os = "linux")]
                 let original = self.source.reader()?;

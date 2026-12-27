@@ -43,6 +43,43 @@ fn interrupted_move_open_removes_only_its_own_link() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn verified_move_readback_matches_the_hash_of_its_pinned_source_stream() {
+    use crate::localfs::verified_move::{Readback, VerifiedMove};
+    use iris_core_domain::types::read_handle::StageReadback;
+    use tokio::io::AsyncReadExt;
+
+    let temp = TempDir::new().unwrap();
+    let original = temp.path().join("original");
+    let stage_path = temp.path().join("stage");
+    let payload = b"pinned source payload";
+    std::fs::write(&original, payload).unwrap();
+    std::fs::write(&stage_path, payload).unwrap();
+    let mut selected = file_ref(&BackendId("mount".into()), "original");
+    selected.key.stable_id = StableId(iris_platform_integration::staging::encode_path(&original));
+    let guard = std::sync::Arc::new(
+        VerifiedMove::open(temp.path(), &selected, Default::default()).unwrap(),
+    );
+
+    let mut input = guard.read().unwrap();
+    let mut source = Vec::new();
+    let stage = tokio::fs::File::open(&stage_path).await.unwrap();
+    let mut correct = Readback::new(&guard);
+    let mut matching = tokio::io::BufReader::new(payload.as_slice());
+    let (verified, read) = tokio::join!(
+        correct.verify(&stage, &mut matching),
+        input.stream.read_to_end(&mut source),
+    );
+    verified.unwrap();
+    read.unwrap();
+    assert_eq!(source, payload);
+
+    let mut corrupt = Readback::new(&guard);
+    let mut different = tokio::io::BufReader::new(b"corrupt payload".as_slice());
+    assert!(corrupt.verify(&stage, &mut different).await.is_err());
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn staged_overwrite_preserves_macos_acl() {
