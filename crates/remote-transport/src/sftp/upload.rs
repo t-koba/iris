@@ -142,7 +142,9 @@ impl SftpClient {
             };
             stage.write_all(&challenge).await?;
             stage.flush().await?;
-            stage.sync_all().await?;
+            // Bind only needs the challenge bytes and required file extent
+            // visible through the peer handle, not unrelated file metadata.
+            stage.sync_data().await?;
             Ok::<_, io::Error>(offset)
         };
         // Opening the readback channel while the mount handle syncs its
