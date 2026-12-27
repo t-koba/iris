@@ -66,12 +66,12 @@ async fn read_stage_challenge(
 }
 
 impl SftpClient {
-    // Pool one verifier connection per session: a second login gets an
-    // independent server process and crypto stream instead of sharing this
-    // connection's, and later files in the job reuse it. A timed-out session
-    // is terminal for the job, so never spend a login on its verifier.
+    // Pool one verifier SFTP subsystem per session. Prefer a second channel on
+    // the authenticated SSH connection: it has an independent request loop
+    // without another login. If the server cannot open that channel, use a
+    // second SSH connection. A timed-out session is terminal for the job, so
+    // never spend a login on its verifier.
     async fn verifier_client(&self) -> Option<SftpClient> {
-        let options = self.0.connection_options.as_ref()?;
         if self.has_timed_out() {
             return None;
         }
@@ -80,6 +80,26 @@ impl SftpClient {
             return Some(client.clone());
         }
         *slot = None;
+        if let Some(ssh) = self.0.ssh.as_ref() {
+            if let Ok(stream) = open_sftp_channel(ssh).await {
+                if let Ok(client) = Self::init_with_timeout(
+                    stream,
+                    None,
+                    self.0.setup_timeout,
+                    Arc::clone(&self.0.timed_out),
+                    None,
+                )
+                .await
+                {
+                    *slot = Some(client.clone());
+                    return Some(client);
+                }
+            }
+        }
+        if self.has_timed_out() {
+            return None;
+        }
+        let options = self.0.connection_options.as_ref()?;
         let client = Self::connect_inner(options, None, None, Arc::clone(&self.0.timed_out))
             .await
             .ok()?;
@@ -87,30 +107,12 @@ impl SftpClient {
         Some(client)
     }
 
-    // A separate subsystem gets an independent server request loop for the
-    // readback stream. The caller binds its opened handle to the mounted stage
-    // with the same fresh challenge used by the upload handle. Prefer the
-    // pooled verifier connection; fall back to another subsystem channel on
-    // this connection when a second login is unavailable.
+    // The caller binds this handle to the mounted stage with the same fresh
+    // challenge used by the upload handle.
     async fn open_parallel_readback(&self, path: &str) -> Option<Arc<SftpHandle>> {
         tokio::time::timeout(self.0.setup_timeout, async {
-            if let Some(client) = self.verifier_client().await {
-                if let Ok(handle) = client.open_handle(path, Some(OpenFlags::READ)).await {
-                    return Some(Arc::new(handle));
-                }
-            }
-            let ssh = self.0.ssh.as_ref()?;
-            let stream = open_sftp_channel(ssh).await.ok()?;
-            let client = SftpClient::init_with_timeout(
-                stream,
-                None,
-                self.0.setup_timeout,
-                Arc::clone(&self.0.timed_out),
-                None,
-            )
-            .await
-            .ok()?;
-            client
+            self.verifier_client()
+                .await?
                 .open_handle(path, Some(OpenFlags::READ))
                 .await
                 .ok()
