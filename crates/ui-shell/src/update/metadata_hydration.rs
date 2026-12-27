@@ -77,7 +77,7 @@ pub(crate) fn apply_metadata_hydration(
 
         app_runtime()
             .cache_list_entry_metadata(hydrated.into_iter().filter_map(|index| pane.entry(index)));
-        pane.update_visible_entries(&updated_indices);
+        pane.update_visible_entries(updated_indices);
     }
 
     if has_updates {
@@ -234,7 +234,7 @@ mod tests {
 
         let mut incremental = state_with_filtered_sizes();
         let mut reference = state_with_filtered_sizes();
-        let changed_indices = [3, 1, 2, 1];
+        let changed_indices = vec![3, 1, 2, 1];
         for (size, index) in [(25, 1), (5, 2), (25, 3)] {
             apply_size(incremental.pane_mut(0), index, size);
             apply_size(reference.pane_mut(0), index, size);
@@ -242,7 +242,7 @@ mod tests {
 
         incremental
             .pane_mut(0)
-            .update_visible_entries(&changed_indices);
+            .update_visible_entries(changed_indices);
         reference.pane_mut(0).rebuild_visible_indices();
 
         let incremental = incremental.pane(0);

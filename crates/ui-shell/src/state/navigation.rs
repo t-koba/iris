@@ -849,21 +849,26 @@ impl PaneState {
         self.finish_visible_projection();
     }
 
-    pub(crate) fn update_visible_entries(&mut self, changed_indices: &[EntryIndex]) {
-        let mut changed_indices = changed_indices.to_vec();
-        changed_indices.sort_unstable();
-        changed_indices.dedup();
-        if changed_indices.is_empty() {
+    pub(crate) fn update_visible_entries(&mut self, mut incoming_indices: Vec<EntryIndex>) {
+        // Mark only rows that need removal from the old ordering. A batch
+        // that stays filtered out need not touch the projection at all.
+        incoming_indices.sort_unstable();
+        incoming_indices.dedup();
+        let mut remove = false;
+        incoming_indices.retain(|&index| {
+            if self.visible_position(index).is_some() {
+                self.visible_entry_positions[entry_offset(index)] = ENTRY_NOT_VISIBLE;
+                remove = true;
+            }
+            self.entry_matches_filter(entry_offset(index))
+        });
+        if remove {
+            self.visible_entry_indices.retain(|&index| {
+                self.visible_entry_positions[entry_offset(index)] != ENTRY_NOT_VISIBLE
+            });
+        } else if incoming_indices.is_empty() {
             return;
         }
-        let changed_set: HashSet<_> = changed_indices.iter().copied().collect();
-
-        self.visible_entry_indices
-            .retain(|index| !changed_set.contains(index));
-        let mut incoming_indices: Vec<_> = changed_indices
-            .into_iter()
-            .filter(|index| self.entry_matches_filter(entry_offset(*index)))
-            .collect();
         sort_visible_indices_by(
             &self.entries,
             &mut incoming_indices,
