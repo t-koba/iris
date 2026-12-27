@@ -370,6 +370,30 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             self.assertEqual(notices.run_json(["cargo", "about", "generate"], output),
                              ({"fallback": False}, ""))
 
+    def test_cargo_about_persistent_fetch_failure_exhausts_retries_and_is_rejected(self):
+        output = self.root / "about.json"
+        warning = b"failed to send request: http status: 503"
+        attempts = []
+
+        def run(argv, **kwargs):
+            self.assertEqual(argv[-2:], ["--output-file", str(output)])
+            self.assertFalse(output.exists())
+            attempts.append(argv)
+            output.write_text(json.dumps({"licenses": []}), encoding="utf-8")
+            return notices.subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=warning)
+
+        with patch.object(notices.subprocess, "run", side_effect=run), \
+                patch.object(notices.time, "sleep") as sleep:
+            data, stderr = notices.run_json(["cargo", "about", "generate"], output)
+
+        policy = json.loads(notices.POLICY.read_text(encoding="utf-8"))
+        delays = policy["cargo_notice_retry_seconds"]
+        self.assertEqual(len(attempts), len(delays) + 1)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], delays)
+        self.assertIn("503", stderr)
+        with self.assertRaisesRegex(ValueError, "no license texts"):
+            notices.parse_about_data(data, TARGET, self.tree_output, stderr)
+
     def test_cargo_authors_are_not_used_as_copyright_evidence(self):
         self.package["authors"] = ["Alpha Author"]
         document, manifest = notices.render(self.data, TARGET, self.tree_output)

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "cargo_notice_retry_seconds": [3, 10],
+  "cargo_notice_retry_seconds": [3, 10, 30, 60],
   "allowed_licenses": [
     "0BSD",
     "Apache-2.0",
