@@ -114,6 +114,43 @@ async fn remote_directory_first_page_is_visible_before_later_pages_finish() {
 }
 
 #[tokio::test]
+async fn leaving_a_folder_cancels_its_pending_page() {
+    let runtime = app_runtime();
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let adapter = Arc::new(DuplicateFolders(Mutex::new(RootListing::PauseSecondPage(
+        resume.clone(),
+    ))));
+    let root = adapter.register_as(runtime, "test-cancel-remote-page");
+    let target = runtime
+        .remote_directory_target(root.to_str().unwrap())
+        .unwrap();
+    let mut state = AppState::default();
+    state
+        .pane_mut(0)
+        .set_directory_target(DirectoryTarget::Object(Arc::new(target)));
+    let task = crate::update::helpers::load_current_directory(&mut state, 0);
+    let mut stream = iced_runtime::task::into_stream(task).unwrap();
+    let Some(iced_runtime::Action::Output(first)) = stream.next().await else {
+        panic!("missing first page");
+    };
+    let _ = update(&mut state, first);
+    *adapter.0.lock().unwrap() = RootListing::Empty;
+    // The second request holds the only other reference until dropped.
+    assert!(Arc::strong_count(&resume) > 1);
+    crate::update::helpers::reset_pane_directory_state(&mut state, 0);
+    assert!(matches!(poll!(stream.next()), std::task::Poll::Ready(None)));
+    drop(stream);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while Arc::strong_count(&resume) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second page remained in flight");
+    assert!(state.pane(0).entries.is_empty());
+}
+
+#[tokio::test]
 async fn failed_remote_directory_page_keeps_partial_results_without_completing_snapshot() {
     let runtime = app_runtime();
     let adapter = Arc::new(DuplicateFolders(Mutex::new(RootListing::FailSecondPage)));

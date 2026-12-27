@@ -16,12 +16,9 @@ pub(super) fn handle(state: &mut AppState, pane_idx: usize, msg: PaneMessage) ->
             request,
             entries,
         } => {
-            if state.pane(pane_idx).directory_target() != target
-                || !state
-                    .pane(pane_idx)
-                    .directory_load_request
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &request))
+            if !state
+                .pane(pane_idx)
+                .accepts_directory_load(&target, &request)
             {
                 return Task::none();
             }
@@ -33,12 +30,9 @@ pub(super) fn handle(state: &mut AppState, pane_idx: usize, msg: PaneMessage) ->
             request,
             entries,
         } => {
-            if state.pane(pane_idx).directory_target() != target
-                || !state
-                    .pane(pane_idx)
-                    .directory_load_request
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &request))
+            if !state
+                .pane(pane_idx)
+                .accepts_directory_load(&target, &request)
             {
                 return Task::none();
             }
@@ -53,12 +47,9 @@ pub(super) fn handle(state: &mut AppState, pane_idx: usize, msg: PaneMessage) ->
             entries,
             done,
         } => {
-            if state.pane(pane_idx).directory_target() != target
-                || !state
-                    .pane(pane_idx)
-                    .directory_load_request
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &request))
+            if !state
+                .pane(pane_idx)
+                .accepts_directory_load(&target, &request)
             {
                 return Task::none();
             }
@@ -82,12 +73,9 @@ pub(super) fn handle(state: &mut AppState, pane_idx: usize, msg: PaneMessage) ->
             error,
             preserve_entries,
         } => {
-            if state.pane(pane_idx).directory_target() != target
-                || !state
-                    .pane(pane_idx)
-                    .directory_load_request
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &request))
+            if !state
+                .pane(pane_idx)
+                .accepts_directory_load(&target, &request)
             {
                 return Task::none();
             }

@@ -20,12 +20,7 @@ pub fn handle(state: &mut AppState, message: DirectoryMessage) -> Task<Message> 
                 return Task::none();
             }
             if let Some(request) = request {
-                if !state
-                    .pane(0)
-                    .directory_load_request
-                    .as_ref()
-                    .is_some_and(|current| std::sync::Arc::ptr_eq(current, &request))
-                {
+                if !state.pane(0).accepts_directory_load(&target, &request) {
                     return Task::none();
                 }
                 state.pane_mut(0).directory_load_request = None;

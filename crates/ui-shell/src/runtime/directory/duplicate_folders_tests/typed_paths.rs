@@ -81,7 +81,7 @@ async fn reset_ignores_an_in_flight_typed_path_resolution() {
 
     assert_eq!(state.pane(1).directory_target(), target);
     assert_eq!(state.pane(1).load_state, PaneLoadState::Idle);
-    assert!(state.pane(1).remote_path_request.is_none());
+    assert!(state.pane(1).directory_load_request.is_none());
 }
 
 #[tokio::test]

@@ -53,7 +53,7 @@ iris-platform-integration = { workspace = true }
 iris-search = { workspace = true }
 iced = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 futures-util = { workspace = true }
 reqwest = { workspace = true }
 tracing = { workspace = true }

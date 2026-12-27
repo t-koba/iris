@@ -148,8 +148,7 @@ impl PaneLoadState {
 pub struct PaneState {
     pub current_path: String,
     pub(super) current_directory_object: Option<Arc<ObjectRef>>,
-    pub(crate) remote_path_request: Option<Arc<()>>,
-    pub(crate) directory_load_request: Option<Arc<()>>,
+    pub(crate) directory_load_request: Option<(Arc<()>, iced::task::Handle)>,
     pub entries: Vec<ListEntry>,
     pub load_state: PaneLoadState,
     pub navigation_history: Vec<DirectoryTarget>,
@@ -269,7 +268,6 @@ impl Default for PaneState {
         Self {
             current_path: String::new(),
             current_directory_object: None,
-            remote_path_request: None,
             directory_load_request: None,
             entries: Vec::new(),
             load_state: PaneLoadState::Idle,
@@ -331,6 +329,29 @@ impl Default for PaneState {
 }
 
 impl PaneState {
+    // Only the pane owns cancellation. Queued messages carry the identity
+    // alone, so they cannot keep a superseded load running.
+    pub(crate) fn track_directory_load<T: 'static>(
+        &mut self,
+        request: Arc<()>,
+        task: iced::Task<T>,
+    ) -> iced::Task<T> {
+        let (task, handle) = task.abortable();
+        self.directory_load_request = Some((request, handle.abort_on_drop()));
+        task
+    }
+
+    pub(crate) fn accepts_directory_load(
+        &self,
+        target: &DirectoryTarget,
+        request: &Arc<()>,
+    ) -> bool {
+        self.directory_load_request
+            .as_ref()
+            .is_some_and(|(current, _)| Arc::ptr_eq(current, request))
+            && self.directory_target() == *target
+    }
+
     pub(crate) fn gps_inputs(&self) -> [&str; 4] {
         [
             &self.filter_gps_min_lat_input,
@@ -388,7 +409,6 @@ impl PaneState {
     }
 
     pub fn set_directory_target(&mut self, target: DirectoryTarget) {
-        self.remote_path_request = None;
         self.directory_load_request = None;
         self.current_path = target.display_path().to_owned();
         self.current_directory_object = match target {

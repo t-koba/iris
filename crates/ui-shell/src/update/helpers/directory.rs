@@ -39,7 +39,6 @@ pub fn reset_directory_state(state: &mut AppState) {
 
 pub fn reset_pane_directory_state(state: &mut AppState, pane_idx: usize) {
     let pane = state.pane_mut(pane_idx);
-    pane.remote_path_request = None;
     pane.directory_load_request = None;
     pane.clear_entries();
     pane.stop_recursive_filter();
@@ -129,16 +128,14 @@ pub(crate) fn load_current_directory(state: &mut AppState, pane_idx: usize) -> T
     }
     pane.load_state = PaneLoadState::LoadingInitial;
     let request = Arc::new(());
-    pane.directory_load_request = Some(request.clone());
     let runtime = app_runtime();
     pane.breadcrumb_segments = runtime.breadcrumbs_for_directory(&target);
     if let DirectoryTarget::Path(path) = &target {
         if runtime.is_virtual_display_path(path) {
-            let remote_request = Arc::new(());
-            pane.remote_path_request = Some(remote_request.clone());
+            let remote_request = request.clone();
             let path = path.clone();
             let guidance = runtime.backend_error_guidance();
-            return Task::perform(
+            let task = Task::perform(
                 async move {
                     runtime
                         .resolve_typed_remote_directory(&path, &guidance)
@@ -155,9 +152,11 @@ pub(crate) fn load_current_directory(state: &mut AppState, pane_idx: usize) -> T
                     )
                 },
             );
+            return pane.track_directory_load(request, task);
         }
     }
-    load_pane_directory(pane_idx, target, state.show_hidden_files, request)
+    let task = load_pane_directory(pane_idx, target, state.show_hidden_files, request.clone());
+    state.pane_mut(pane_idx).track_directory_load(request, task)
 }
 
 pub(crate) fn read_directory_task(
@@ -286,7 +285,7 @@ async fn stream_object_directory(
 
     let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
     let object = object.as_ref().clone();
-    let listing = tokio::spawn(async move {
+    let listing = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         runtime
             .stream_directory_object(
                 &object,
@@ -297,7 +296,7 @@ async fn stream_object_directory(
                 DIRECTORY_BATCH_LIMIT,
             )
             .await
-    });
+    }));
     let mut head_sent = false;
     let mut pending = ProjectionBatch::default();
     loop {
@@ -317,7 +316,6 @@ async fn stream_object_directory(
                     &request,
                     pending.take(),
                 ).await {
-                    listing.abort();
                     return;
                 }
                 continue;
@@ -329,7 +327,6 @@ async fn stream_object_directory(
                 && !send_directory_batch(&mut output, pane_idx, &target, &request, pending.take())
                     .await
             {
-                listing.abort();
                 return;
             }
             continue;
@@ -347,7 +344,6 @@ async fn stream_object_directory(
             .await
             .is_err()
         {
-            listing.abort();
             return;
         }
     }
@@ -355,7 +351,6 @@ async fn stream_object_directory(
     if !pending.is_empty()
         && !send_directory_batch(&mut output, pane_idx, &target, &request, pending.take()).await
     {
-        listing.abort();
         return;
     }
     let result = listing.await.unwrap_or_else(|error| Err(error.to_string()));
@@ -672,7 +667,7 @@ pub(crate) fn refresh_directory_task(state: &mut AppState, pane_idx: usize) -> T
         return load_current_directory(state, pane_idx);
     }
     let request = Arc::new(());
-    state.pane_mut(pane_idx).directory_load_request = Some(request.clone());
+    let identity = request.clone();
     let show_hidden = state.show_hidden_files;
     let runtime = app_runtime();
     let backend_guidance = runtime.backend_error_guidance();
@@ -689,7 +684,10 @@ pub(crate) fn refresh_directory_task(state: &mut AppState, pane_idx: usize) -> T
             }
         }
     };
-    Task::perform(read_task, move |result| {
+    let task = Task::perform(read_task, move |result| {
         directory_result_message(pane_idx, target, request, result)
-    })
+    });
+    state
+        .pane_mut(pane_idx)
+        .track_directory_load(identity, task)
 }

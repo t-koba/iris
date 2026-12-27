@@ -161,16 +161,10 @@ pub fn handle_pane_message(
             let Some(pane) = state.pane_checked(pane_idx) else {
                 return Task::none();
             };
-            if pane.directory_target() != target
-                || !pane
-                    .remote_path_request
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &request))
-            {
+            if !pane.accepts_directory_load(&target, &request) {
                 return Task::none();
             }
             let pane = state.pane_mut(pane_idx);
-            pane.remote_path_request = None;
             match result {
                 Ok(object) => {
                     let exact = DirectoryTarget::Object(Arc::new(object));

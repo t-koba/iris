@@ -122,7 +122,7 @@ fn remote_page_failure_without_fresh_entries_keeps_full_error_state() {
     {
         let pane = state.pane_mut(1);
         pane.set_directory_target(target.clone());
-        pane.directory_load_request = Some(request.clone());
+        let _ = pane.track_directory_load(request.clone(), iced::Task::<()>::none());
         pane.load_state = PaneLoadState::LoadingMore;
     }
 
@@ -243,7 +243,9 @@ fn stale_pane_directory_load_is_ignored() {
     state.pane_mut(1).current_path = "/tmp/current".to_string();
 
     let request = Arc::new(());
-    state.pane_mut(1).directory_load_request = Some(request.clone());
+    let _ = state
+        .pane_mut(1)
+        .track_directory_load(request.clone(), iced::Task::<()>::none());
     let _ = update(
         &mut state,
         Message::Pane(
@@ -268,7 +270,9 @@ fn directory_batch_load_appends_entries_and_marks_done() {
         let path = format!("/tmp/current-{pane_idx}");
         state.pane_mut(pane_idx).current_path = path.clone();
         let request = Arc::new(());
-        state.pane_mut(pane_idx).directory_load_request = Some(request.clone());
+        let _ = state
+            .pane_mut(pane_idx)
+            .track_directory_load(request.clone(), iced::Task::<()>::none());
 
         let _ = update(
             &mut state,
@@ -314,7 +318,9 @@ fn directory_batch_load_appends_entries_and_marks_done() {
         state
             .pane_mut(pane_idx)
             .replace_entries(vec![local_entry(&format!("{path}/stale.txt"), false)]);
-        state.pane_mut(pane_idx).directory_load_request = Some(empty_request.clone());
+        let _ = state
+            .pane_mut(pane_idx)
+            .track_directory_load(empty_request.clone(), iced::Task::<()>::none());
         let _ = update(
             &mut state,
             Message::Pane(
@@ -349,7 +355,9 @@ fn stale_directory_batch_load_is_ignored() {
     state.pane_mut(0).current_path = "/tmp/current".to_string();
     state.pane_mut(0).load_state = PaneLoadState::LoadingInitial;
     let current_request = Arc::new(());
-    state.pane_mut(0).directory_load_request = Some(current_request);
+    let _ = state
+        .pane_mut(0)
+        .track_directory_load(current_request, iced::Task::<()>::none());
 
     let _ = update(
         &mut state,
