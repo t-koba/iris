@@ -30,10 +30,9 @@ pub use russh_sftp::protocol::{FileAttributes as SftpMetadata, StatusCode as Sft
 const SFTP_READ_CHUNK_BYTES: usize = 32 * 1024;
 
 // Bound both the request count and the in-flight payload budget when the
-// peer advertises other packet sizes. 8 MiB in flight keeps a 256 KiB
-// packet peer 32 requests deep, covering the latency-bandwidth product
-// of typical VPN/WAN paths instead of stalling at OpenSSH's 2 MiB default.
-const TRANSFER_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+// peer advertises other packet sizes. 16 MiB in flight keeps a 256 KiB
+// packet peer 64 requests deep, matching our client cap.
+const TRANSFER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
 fn transfer_window(payload: usize) -> usize {
     const MAX_REQUESTS: usize = 64;
