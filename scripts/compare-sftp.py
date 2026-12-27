@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from statistics import median
+from time import monotonic_ns
 import os
 import subprocess
 import sys
@@ -31,9 +32,11 @@ def create(path, size):
 def settle_copy(path):
     # Match the candidate's between-direction barrier. Only sync files
     # produced by this trial; never flush the runner's entire filesystem.
+    start = monotonic_ns()
     for item in path.iterdir() if path.is_dir() else [path]:
         with item.open("rb") as file:
             os.fsync(file.fileno())
+    return (monotonic_ns() - start) // 1_000_000
 
 
 fixtures = Path(root) / "comparison"
@@ -62,9 +65,11 @@ for workload in ("large.bin", "small-files"):
                 if source.is_dir():
                     args.append("--dir")
                 rows = measure(*args, "--direction", "upload", "--local-path", source)
-                settle_copy(mount / output.name)
+                upload_sync = settle_copy(mount / output.name)
                 rows += measure(*args, "--direction", "download", "--local-path", output)
-                settle_copy(output)
+                download_sync = settle_copy(output)
+                print(f"fixture={workload} pair={trial} route=dev "
+                      f"post_upload_sync_ms={upload_sync} post_download_sync_ms={download_sync}", flush=True)
             else:
                 rows = measure(candidate, port, source, mount, output)
                 subprocess.run(["diff", "-r", source, output.with_suffix(".moved")], check=True)
