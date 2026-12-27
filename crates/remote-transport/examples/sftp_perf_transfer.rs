@@ -160,6 +160,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             file.set_len(metadata.len()).await?;
             let capacity = file_buffer_capacity(handle.content_length);
             let mut observed = moving.then(Hasher::new);
+            let stream_started = Instant::now();
             let copied = iris_platform_integration::copy::stream_to_stage(
                 handle.stream,
                 &mut file,
@@ -172,6 +173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             )
             .await?;
+            phases.stage_stream += stream_started.elapsed();
             if copied != metadata.len() {
                 return Err("incomplete download".into());
             }
@@ -206,6 +208,7 @@ struct Phases {
     payload: Duration,
     remote_finish: Duration, // FSTAT through CLOSE, including any sync and readback
     readback: Duration,
+    stage_stream: Duration,
     verify: Duration,
     sync: Duration,
 }
@@ -302,7 +305,7 @@ fn remote(mount: &Path, path: &Path) -> Result<String, &'static str> {
 fn report(direction: &str, bytes: u64, started: Instant, phases: Phases) {
     let elapsed = started.elapsed();
     println!(
-        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} bind_ms={} upload_payload_ms={} remote_finish_ms={} readback_ms={} verify_ms={} sync_ms={}",
+        "kind=sftp direction={direction} bytes={bytes} elapsed_ms={} throughput_mib_s={:.2} login_ms={} bind_ms={} upload_payload_ms={} remote_finish_ms={} readback_ms={} stage_stream_ms={} verify_ms={} sync_ms={}",
         elapsed.as_millis(),
         bytes as f64 / 1048576.0 / elapsed.as_secs_f64(),
         phases.login.as_millis(),
@@ -310,6 +313,7 @@ fn report(direction: &str, bytes: u64, started: Instant, phases: Phases) {
         phases.payload.as_millis(),
         phases.remote_finish.as_millis(),
         phases.readback.as_millis(),
+        phases.stage_stream.as_millis(),
         phases.verify.as_millis(),
         phases.sync.as_millis()
     );
