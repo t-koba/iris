@@ -41,6 +41,27 @@ fn note_ack(
 }
 
 impl SftpClient {
+    // A separate subsystem gets an independent server request loop for the
+    // readback stream. The caller binds its opened handle to the mounted stage
+    // with the same fresh challenge used by the upload handle.
+    async fn open_parallel_readback(&self, path: &str) -> Option<Arc<SftpHandle>> {
+        let ssh = self.0.ssh.as_ref()?;
+        tokio::time::timeout(self.0.setup_timeout, async {
+            let stream = open_sftp_channel(ssh).await.ok()?;
+            let client = SftpClient::init_with_timeout(stream, None, self.0.setup_timeout)
+                .await
+                .ok()?;
+            client
+                .open_handle(path, Some(OpenFlags::READ))
+                .await
+                .ok()
+                .map(Arc::new)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn open_empty_stage(&self, path: &str) -> Option<Arc<SftpHandle>> {
         let handle = self
             .open_handle(path, Some(OpenFlags::READ | OpenFlags::WRITE))
@@ -100,28 +121,62 @@ impl SftpClient {
         // challenge beyond the first packet instead. Shrinking away the
         // challenge leaves a hole which the first WRITE fills; the stage
         // must still grow to pass the final size check. Moves sync anyway.
-        let offset = if !is_move && length >= write_size as u64 + challenge.len() as u64 {
-            stage.seek(io::SeekFrom::Start(write_size as u64)).await?
-        } else {
-            0
+        let wants_parallel = is_move && readback.is_some() && length > EARLY_STAGE_SYNC_BYTES;
+        let open_parallel = async {
+            if wants_parallel {
+                self.open_parallel_readback(path).await
+            } else {
+                None
+            }
         };
-        stage.write_all(&challenge).await?;
-        stage.flush().await?;
-        stage.sync_all().await?;
-        let matched = handle.read(offset, challenge.len() as u32).await;
+        let bind_stage = async {
+            let offset = if !is_move && length >= write_size as u64 + challenge.len() as u64 {
+                stage.seek(io::SeekFrom::Start(write_size as u64)).await?
+            } else {
+                0
+            };
+            stage.write_all(&challenge).await?;
+            stage.flush().await?;
+            stage.sync_all().await?;
+            Ok::<_, io::Error>(offset)
+        };
+        // Opening the readback channel while the mount handle syncs its
+        // challenge keeps setup off the payload's critical path. Both SFTP
+        // handles must observe the challenge before either can carry data.
+        let (parallel_candidate, offset) = tokio::try_join!(
+            async { Ok::<_, io::Error>(open_parallel.await) },
+            bind_stage,
+        )?;
+        let read_challenge = async {
+            parallel_candidate
+                .as_ref()
+                .map(|reader| reader.read(offset, challenge.len() as u32))
+        };
+        let (matched, parallel_match) =
+            tokio::join!(handle.read(offset, challenge.len() as u32), async {
+                match read_challenge.await {
+                    Some(read) => Some(read.await),
+                    None => None,
+                }
+            },);
         // Truncate through the mount to discard cached challenge bytes.
         if !matches!(matched, Ok(bytes) if bytes == challenge) {
             stage.set_len(0).await?;
             stage.rewind().await?;
             return Ok(false);
         }
+        let parallel_handle = match (parallel_candidate, parallel_match) {
+            (Some(reader), Some(Ok(bytes))) if bytes == challenge => Some(reader),
+            _ => None,
+        };
         stage.set_len(offset).await?;
         if self.0.reply(raw.fstat(id).await)?.attrs.size != Some(offset) {
             return Err(io::Error::other("SFTP stage reset not visible"));
         }
 
-        // The bound writer supports positional READs too. Pipeline them behind
-        // acknowledged WRITEs without opening another subsystem or pathname.
+        // Read through the separately bound subsystem when available; the
+        // original writer handle remains the safe fallback for servers that
+        // reject an additional session channel.
         let (progress, gate) = is_move.then(|| tokio::sync::watch::channel(0_u64)).unzip();
         let upload = async move {
             let mut pending = BTreeMap::new();
@@ -217,7 +272,8 @@ impl SftpClient {
             Box::pin(async { Ok(()) })
         };
         if let Some(observe) = readback {
-            let chunks = Arc::clone(&handle).transfer_chunks(length, gate.clone());
+            let verifier = parallel_handle.as_ref().unwrap_or(&handle);
+            let chunks = Arc::clone(verifier).transfer_chunks(length, gate.clone());
             let mut stream = StreamReader::new(chunks);
             tokio::try_join!(upload, early_stage_sync, observe.verify(stage, &mut stream))?;
         } else {

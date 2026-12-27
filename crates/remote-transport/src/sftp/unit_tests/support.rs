@@ -15,6 +15,23 @@ pub(super) struct MemorySftpServer {
     // One shared stage for exercising failed server-side durability.
     stage: Option<std::path::PathBuf>,
     advertise_sync: bool,
+    sync_success: bool,
+    open_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl MemorySftpServer {
+    pub(super) fn staged(
+        stage: std::path::PathBuf,
+        open_count: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Self {
+            stage: Some(stage),
+            advertise_sync: true,
+            sync_success: true,
+            open_count: Some(open_count),
+            ..Default::default()
+        }
+    }
 }
 
 pub(in crate::sftp) fn memory_ok(id: u32) -> Status {
@@ -49,12 +66,16 @@ impl russh_sftp::server::Handler for MemorySftpServer {
 
     async fn extended(
         &mut self,
-        _: u32,
+        id: u32,
         request: String,
         _: Vec<u8>,
     ) -> Result<Packet, Self::Error> {
         assert_eq!(request, "fsync@openssh.com");
-        Err(StatusCode::PermissionDenied.into())
+        if self.sync_success {
+            Ok(Packet::Status(memory_ok(id)))
+        } else {
+            Err(StatusCode::PermissionDenied.into())
+        }
     }
 
     async fn lstat(&mut self, id: u32, _: String) -> Result<Attrs, Self::Error> {
@@ -81,8 +102,13 @@ impl russh_sftp::server::Handler for MemorySftpServer {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
-        assert_eq!(offset, 0);
-        std::fs::write(self.stage.as_ref().unwrap(), data).unwrap();
+        use std::io::{Seek, Write};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.stage.as_ref().unwrap())
+            .unwrap();
+        file.seek(std::io::SeekFrom::Start(offset)).unwrap();
+        file.write_all(&data).unwrap();
         Ok(memory_ok(id))
     }
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
@@ -140,6 +166,9 @@ impl russh_sftp::server::Handler for MemorySftpServer {
         _flags: OpenFlags,
         _attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
+        if let Some(count) = &self.open_count {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(Handle {
             id,
             handle: filename.into(),
@@ -160,10 +189,15 @@ impl russh_sftp::server::Handler for MemorySftpServer {
         len: u32,
     ) -> Result<Data, Self::Error> {
         if let Some(stage) = &self.stage {
-            assert_eq!(offset, 0);
+            let bytes = std::fs::read(stage).unwrap();
+            let start = offset as usize;
+            if start >= bytes.len() {
+                return Err(StatusCode::Eof.into());
+            }
+            let end = start.saturating_add(len as usize).min(bytes.len());
             return Ok(Data {
                 id,
-                data: std::fs::read(stage).unwrap(),
+                data: bytes[start..end].to_vec(),
             });
         }
         let files = self.files.lock().await;

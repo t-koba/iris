@@ -64,6 +64,7 @@ struct SftpSession {
     read_size: usize,
     ssh: Option<SshHandle>,
     runtime: RuntimeHandle,
+    setup_timeout: std::time::Duration,
 }
 
 impl SftpSession {
@@ -129,7 +130,7 @@ impl SftpClient {
             )
             .await?;
             let stream = open_sftp_channel(&ssh).await?;
-            Self::init(stream, Some(ssh))
+            Self::init_with_timeout(stream, Some(ssh), options.setup_timeout)
                 .await
                 .map_err(|error| format!("failed to initialize SFTP session: {error}"))
         })
@@ -137,9 +138,18 @@ impl SftpClient {
         .map_err(|_| "SFTP connection timed out".to_owned())?
     }
 
+    #[cfg(test)]
     async fn init(
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         ssh: Option<SshHandle>,
+    ) -> Result<Self, SftpError> {
+        Self::init_with_timeout(stream, ssh, SftpConnectionOptions::DEFAULT_SETUP_TIMEOUT).await
+    }
+
+    async fn init_with_timeout(
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        ssh: Option<SshHandle>,
+        setup_timeout: std::time::Duration,
     ) -> Result<Self, SftpError> {
         // The peer can end just the SFTP subsystem. The raw session owns
         // both halves of the channel but exposes no liveness query. Signal
@@ -179,6 +189,7 @@ impl SftpClient {
             read_size,
             ssh,
             runtime: RuntimeHandle::current(),
+            setup_timeout,
         })))
     }
 

@@ -145,7 +145,10 @@ impl russh::server::Handler for LoopbackSshHandler {
             .remove(&channel_id)
             .expect("sftp channel must be tracked");
         session.channel_success(channel_id)?;
-        russh_sftp::server::run(channel.into_stream(), self.sftp.clone()).await;
+        let sftp = self.sftp.clone();
+        tokio::spawn(async move {
+            russh_sftp::server::run(channel.into_stream(), sftp).await;
+        });
         Ok(())
     }
 }
@@ -379,6 +382,91 @@ async fn sftp_connect_enforces_known_hosts_before_auth_and_default_key_passphras
     assert!(error.contains("failed to load SSH key"), "{error}");
     assert_eq!(probe_counts(), (0, 0, 0));
 
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn mapped_move_binds_parallel_readback_before_payload() {
+    use iris_core_domain::types::read_handle::{compare_readback, StageReadback};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ExpectedReadback(Vec<u8>);
+
+    #[async_trait::async_trait]
+    impl StageReadback for ExpectedReadback {
+        async fn verify(
+            &mut self,
+            _stage: &tokio::fs::File,
+            stream: &mut (dyn tokio::io::AsyncBufRead + Send + Unpin),
+        ) -> std::io::Result<()> {
+            compare_readback(self.0.as_slice(), self.0.len() as u64, stream).await
+        }
+    }
+
+    let client_key = synthetic_ed25519(0x35, "synthetic-client");
+    let host_key = synthetic_ed25519(0x15, "synthetic-host");
+    let stage_file = tempfile::NamedTempFile::new().expect("temporary stage");
+    let opened = Arc::new(AtomicUsize::new(0));
+    let handler = LoopbackSshHandler {
+        expected_user: "synthetic-user".into(),
+        expected_key: client_key.public_key().clone(),
+        offered: Arc::new(AtomicUsize::new(0)),
+        verified: Arc::new(AtomicUsize::new(0)),
+        password: Arc::new(AtomicUsize::new(0)),
+        sftp: MemorySftpServer::staged(stage_file.path().to_owned(), Arc::clone(&opened)),
+        channels: Arc::new(TokioMutex::new(HashMap::new())),
+    };
+    let (port, server_task) = start_loopback_ssh(host_key.clone(), handler).await;
+    let known_hosts = tempfile::tempdir().expect("known_hosts directory");
+    let known_hosts_path = known_hosts.path().join("known_hosts");
+    russh::keys::known_hosts::learn_known_hosts_path(
+        "127.0.0.1",
+        port,
+        host_key.public_key(),
+        &known_hosts_path,
+    )
+    .expect("record synthetic host key");
+    let home = tempfile::tempdir().expect("isolated home");
+    let ssh_dir = home.path().join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("isolated .ssh");
+    client_key
+        .write_openssh_file(
+            ssh_dir.join("id_ed25519"),
+            russh::keys::ssh_key::LineEnding::LF,
+        )
+        .expect("write synthetic client key");
+    let options = SftpConnectionOptions {
+        setup_timeout: Duration::from_secs(5),
+        host: "127.0.0.1".into(),
+        port,
+        username: "synthetic-user".into(),
+        auth: SshAuthKind::DefaultKey,
+        identity_file: String::new(),
+        password: String::new(),
+    };
+    let client =
+        SftpClient::connect_with_paths(&options, Some(&known_hosts_path), Some(home.path()))
+            .await
+            .expect("connect to loopback SFTP");
+    let payload = vec![0x5a; 8 * 1024 * 1024 + 1];
+    let mut source = payload.as_slice();
+    let mut readback = ExpectedReadback(payload.clone());
+    let mut stage = tokio::fs::File::from_std(stage_file.reopen().expect("open stage handle"));
+    assert!(client
+        .try_upload_stage(
+            "/stage",
+            &mut stage,
+            Pin::<&mut &[u8]>::new(&mut source),
+            payload.len() as u64,
+            StageUpload::Move {
+                readback: Some(&mut readback),
+            },
+        )
+        .await
+        .expect("verified staged move"));
+    assert!(source.is_empty());
+    assert_eq!(std::fs::read(stage_file.path()).unwrap(), payload);
+    assert!(opened.load(Ordering::Relaxed) >= 2);
     server_task.abort();
 }
 
