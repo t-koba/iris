@@ -88,20 +88,36 @@ fn local_breadcrumbs_merges_root_into_the_drive_crumb() {
     );
 }
 
-#[test]
-fn stat_local_path_sync_reports_file_and_directory_kind() {
+#[tokio::test]
+async fn batch_stat_pairs_files_folders_and_errors_with_their_objects() {
     let temp = tempfile::tempdir().expect("tempdir");
     let file_path = temp.path().join("file.txt");
     let dir_path = temp.path().join("folder");
     std::fs::write(&file_path, b"contents").expect("write file");
     std::fs::create_dir(&dir_path).expect("create dir");
 
-    let file_metadata = stat_local_path_sync(&file_path).expect("file metadata");
+    let runtime = AppRuntime::initialize_in(temp.path());
+    let missing = temp.path().join("missing");
+    let objects = [&file_path, &missing, &dir_path]
+        .map(|path| crate::test_support::local_object_ref(&path.to_string_lossy()));
+    let results = runtime
+        .stat_objects(objects.to_vec(), &runtime.backend_error_guidance())
+        .await;
+    assert_eq!(results.len(), objects.len());
+    let metadata = |index: usize| {
+        &results
+            .iter()
+            .find(|(object, _)| object.key == objects[index].key)
+            .expect("missing stat result")
+            .1
+    };
+    assert!(metadata(1).is_err());
+    let file_metadata = metadata(0).as_ref().expect("file metadata");
     assert!(!file_metadata.is_dir);
     assert_eq!(file_metadata.size, Some(8));
     assert_eq!(file_metadata.level, MetadataLevel::L1);
 
-    let dir_metadata = stat_local_path_sync(&dir_path).expect("dir metadata");
+    let dir_metadata = metadata(2).as_ref().expect("dir metadata");
     assert!(dir_metadata.is_dir);
     assert_eq!(dir_metadata.size, None);
     assert_eq!(dir_metadata.level, MetadataLevel::L1);

@@ -2,7 +2,6 @@ use super::{remote_paths::EmptyListingCache, *};
 use crate::state::{local_breadcrumbs, BreadcrumbSegment, DirectoryTarget};
 use iris_backends::localfs::adapter::metadata_result;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
 
 mod object_io;
 mod reconcile;

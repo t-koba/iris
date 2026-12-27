@@ -358,30 +358,46 @@ impl AppRuntime {
         Ok(entries)
     }
 
+    fn stat_route(&self, object: &ObjectRef) -> Result<Option<ResolvedBackend>, String> {
+        object
+            .ensure_operable()
+            .map_err(|error| error.to_string())?;
+        let resolved = self.resolve_backend(Path::new(&object.display_path));
+        Ok((resolved.kind != VolumeKind::Local
+            || self.is_virtual_display_path(&object.display_path))
+        .then_some(resolved))
+    }
+
+    async fn stat_backend(
+        &self,
+        object: &ObjectRef,
+        resolved: ResolvedBackend,
+        guidance: &BackendErrorGuidance,
+    ) -> Result<MetadataResult, String> {
+        use futures_util::FutureExt;
+        let source = self.source_object_ref(object, &resolved)?;
+        // Keep the request identity outside the fallible future. Even a panicking
+        // adapter must release its slot in the pane's metadata queue.
+        std::panic::AssertUnwindSafe(async { resolved.adapter.stat(&source).await })
+            .catch_unwind()
+            .await
+            .map_err(|_| "backend metadata lookup failed".to_owned())?
+            .map_err(|error| guidance.format_backend(error))
+    }
+
     pub(crate) async fn stat_object(
         &self,
         object: &ObjectRef,
         guidance: &BackendErrorGuidance,
     ) -> Result<MetadataResult, String> {
-        object
-            .ensure_operable()
-            .map_err(|error| error.to_string())?;
-        let path = Path::new(&object.display_path);
-        let resolved = self.resolve_backend(path);
-        if resolved.kind == VolumeKind::Local && !self.is_virtual_display_path(&object.display_path)
-        {
-            let metadata = tokio::fs::metadata(path)
-                .await
-                .map_err(|error| error.to_string())?;
-            return Ok(metadata_result(path, &metadata, MetadataLevel::L1));
+        if let Some(route) = self.stat_route(object)? {
+            return self.stat_backend(object, route, guidance).await;
         }
-
-        let source = self.source_object_ref(object, &resolved)?;
-        resolved
-            .adapter
-            .stat(&source)
+        let path = Path::new(&object.display_path);
+        let metadata = tokio::fs::metadata(path)
             .await
-            .map_err(|error| guidance.format_backend(error))
+            .map_err(|error| error.to_string())?;
+        Ok(metadata_result(path, &metadata, MetadataLevel::L1))
     }
 
     pub(crate) async fn stat_objects(
@@ -389,88 +405,49 @@ impl AppRuntime {
         objects: Vec<ObjectRef>,
         guidance: &BackendErrorGuidance,
     ) -> Vec<(ObjectRef, Result<MetadataResult, String>)> {
-        if objects.is_empty() {
-            return Vec::new();
-        }
-
+        use futures_util::{stream, StreamExt};
         let mut updates = Vec::with_capacity(objects.len());
-        let mut local_jobs = Vec::new();
-        let mut remote_jobs = Vec::new();
-
+        let mut local = Vec::new();
+        let mut remote = Vec::new();
         for object in objects {
-            if let Err(error) = object.ensure_operable() {
-                updates.push((object, Err(error.to_string())));
-                continue;
-            }
-            let path = PathBuf::from(&object.display_path);
-            let resolved = self.resolve_backend(&path);
-            if resolved.kind == VolumeKind::Local
-                && !self.is_virtual_display_path(&object.display_path)
-            {
-                local_jobs.push((object, path));
-                continue;
-            }
-
-            match self.source_object_ref(&object, &resolved) {
-                Ok(source) => remote_jobs.push((object, resolved.adapter.clone(), source)),
+            match self.stat_route(&object) {
+                Ok(None) => local.push(object),
+                Ok(Some(route)) => remote.push((object, route)),
                 Err(error) => updates.push((object, Err(error))),
             }
         }
 
-        if !local_jobs.is_empty() {
-            let fallback_objects = local_jobs
+        if !local.is_empty() {
+            let paths: Vec<_> = local
                 .iter()
-                .map(|(object, _)| object.clone())
-                .collect::<Vec<_>>();
+                .map(|object| PathBuf::from(&object.display_path))
+                .collect();
             match tokio::task::spawn_blocking(move || {
-                local_jobs
-                    .into_iter()
-                    .map(|(object, path)| (object, stat_local_path_sync(&path)))
+                paths
+                    .iter()
+                    .map(|path| stat_local_path_sync(path))
                     .collect::<Vec<_>>()
             })
             .await
             {
-                Ok(results) => updates.extend(results),
-                Err(error) => {
-                    let message = error.to_string();
-                    updates.extend(
-                        fallback_objects
-                            .into_iter()
-                            .map(|object| (object, Err(message.clone()))),
-                    );
-                }
+                Ok(results) => updates.extend(local.into_iter().zip(results)),
+                Err(error) => updates.extend(
+                    local
+                        .into_iter()
+                        .map(|object| (object, Err(error.to_string()))),
+                ),
             }
         }
 
-        let mut remote_iter = remote_jobs.into_iter();
-        let mut tasks = JoinSet::new();
-        for _ in 0..STAT_OBJECT_CONCURRENCY {
-            let Some((object, adapter, source)) = remote_iter.next() else {
-                break;
-            };
-            tasks.spawn(async move {
-                let result = adapter.stat(&source).await;
+        let mut results = stream::iter(remote)
+            .map(|(object, route)| async move {
+                let result = self.stat_backend(&object, route, guidance).await;
                 (object, result)
-            });
+            })
+            .buffer_unordered(STAT_OBJECT_CONCURRENCY);
+        while let Some(update) = results.next().await {
+            updates.push(update);
         }
-
-        while let Some(joined) = tasks.join_next().await {
-            if let Ok((object, result)) = joined {
-                updates.push((
-                    object,
-                    result.map_err(|error| guidance.format_backend(error)),
-                ));
-            }
-
-            let Some((object, adapter, source)) = remote_iter.next() else {
-                continue;
-            };
-            tasks.spawn(async move {
-                let result = adapter.stat(&source).await;
-                (object, result)
-            });
-        }
-
         updates
     }
 }
