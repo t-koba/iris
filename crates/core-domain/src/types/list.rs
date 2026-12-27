@@ -29,7 +29,7 @@ pub struct EntryWithMeta {
     pub ctime: Option<SystemTime>,
 }
 
-/// Local and OS-mounted backends return `NameOnly`; cloud backends with metadata in list responses return `WithMeta`.
+/// Use `WithMeta` for metadata supplied by enumeration, `NameOnly` for rows needing a separate lookup.
 #[derive(Clone, Debug)]
 pub enum ListedEntry {
     NameOnly(EntryNameOnly),

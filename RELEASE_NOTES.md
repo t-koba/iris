@@ -3,7 +3,7 @@
 Iris is a cross-platform file manager for local disks, SMB/NFS shares, read-only SFTP, S3, pCloud, Google Drive, OneDrive and HTTPS WebDAV.
 
 - **Browse** two folders side by side. Leaving a folder stops Iris from loading more pages. Drag tabs to reorder them or drag files over a folder to see whether dropping will copy or move them.
-- **Organize** large folders as details load. On macOS and Windows, Iris uses sizes and dates returned with folder listings instead of requesting them again for each file. Size and date filters update as details arrive, without rebuilding the list for batches that stay hidden. Sort by creation or modification date on Google Drive and pCloud. Batch rename checks for missing modification dates instead of using today’s date.
+- **Organize** large folders as details load. For native SMB connections and local folders on macOS and Windows, Iris uses sizes and dates returned with folder listings instead of requesting them again for each file. Size and date filters update as details arrive, without rebuilding the list for batches that stay hidden. Sort by creation or modification date on Google Drive and pCloud. Batch rename checks for missing modification dates instead of using today’s date.
 - **Preview** photos, embedded RAW images, videos, PDFs and text (up to 2,000 characters). Scrolling schedules thumbnails for the visible area and nearby rows without searching the whole folder for each image. Iris skips automatic previews for online-only files. While a remote preview loads, thumbnail downloads on that account slow down so the selected file opens first. Large images may exceed your memory budget.
 - **Search** subfolders by name, file details, GPS area or PDF text without a saved index. PDF search can miss text and doesn’t perform OCR.
 
@@ -57,7 +57,7 @@ Release-package startup checks passed on Ubuntu 24.04 LTS (x86_64), macOS 26.7.3
 Iris はローカルディスク、SMB/NFS 共有、読み取り専用の SFTP、S3、pCloud、Google Drive、OneDrive、HTTPS WebDAV を扱えるファイルマネージャーです。
 
 - **閲覧:** 別のフォルダーに移ると、前の一覧の読み込みを中止します。2 つのフォルダーを並べて表示し、タブをドラッグして並べ替えられます。ファイルをフォルダーの上にドラッグすると、コピーか移動かを確認できます。
-- **整理:** macOS と Windows では一覧と一緒に取得できたサイズや日時をファイルごとに問い合わせ直しません。サイズや日時が判明すると絞り込み結果が更新され、条件に合わない項目だけなら一覧を作り直しません。Google Drive と pCloud では作成日時や更新日時で並べ替えられます。一括リネームでは不明な更新日時を今日の日付で代用せず、取得してからプレビューします。
+- **整理:** SMB 接続や macOS と Windows のローカルフォルダーでは、一覧と一緒に取得できたサイズや日時をファイルごとに問い合わせ直しません。サイズや日時が判明すると絞り込み結果が更新され、条件に合わない項目だけなら一覧を作り直しません。Google Drive と pCloud では作成日時や更新日時で並べ替えられます。一括リネームでは不明な更新日時を今日の日付で代用せず、取得してからプレビューします。
 - **プレビュー:** 写真、RAW の埋め込み画像、動画、PDF、テキスト（先頭 2,000 文字まで）を表示できます。スクロール時は画像ごとにフォルダー全体を探さず、表示範囲とその周辺のサムネイルを優先します。オンライン専用のファイルは自動プレビューしません。リモートのプレビューを読み込んでいる間は、そのアカウントのサムネイル取得を抑えて、選択したファイルを先に開きます。大きな画像はメモリの上限を超えると表示できない場合があります。
 - **検索:** インデックスを保存せず、名前、ファイル情報、GPS の範囲、PDF 本文でサブフォルダーを検索します。PDF の文字を検出できない場合があります。OCR は行いません。
 

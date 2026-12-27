@@ -114,7 +114,7 @@ pub(super) fn filetime_to_system_time(filetime: u64) -> Option<SystemTime> {
     let unix_ticks = filetime.checked_sub(FILETIME_UNIX_EPOCH_OFFSET_TICKS)?;
     let seconds = unix_ticks / FILETIME_TICKS_PER_SECOND;
     let nanos = ((unix_ticks % FILETIME_TICKS_PER_SECOND) * 100) as u32;
-    Some(UNIX_EPOCH + Duration::new(seconds, nanos))
+    UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))
 }
 
 pub(super) fn system_time_to_filetime(time: SystemTime) -> Result<u64, BackendError> {

@@ -4,7 +4,9 @@ use async_trait::async_trait;
 use iris_core_domain::backend_adapter::BackendAdapter;
 use iris_core_domain::types::capability::CapabilitySet;
 use iris_core_domain::types::error::{BackendError, NetworkErrorDetail};
-use iris_core_domain::types::list::{EntryNameOnly, ListCursor, ListPage, ListedEntry};
+use iris_core_domain::types::list::{
+    EntryNameOnly, EntryWithMeta, ListCursor, ListPage, ListedEntry,
+};
 use iris_core_domain::types::metadata::{MetadataLevel, MetadataResult};
 use iris_core_domain::types::object::{BackendId, ObjectContext, ObjectKey, ObjectRef, StableId};
 use iris_core_domain::types::operation::{OperationKind, OperationTicket, TicketId, WriteOutcome};
@@ -358,7 +360,7 @@ impl SmbAdapter {
         let is_reparse_point = entry
             .file_attributes
             .contains(Smb2FileAttributes::REPARSE_POINT);
-        ListedEntry::NameOnly(EntryNameOnly {
+        let name = EntryNameOnly {
             object_ref: ObjectRef {
                 context: None,
                 local_path_is_lossy: false,
@@ -377,6 +379,18 @@ impl SmbAdapter {
             is_type_known: true,
             is_symlink: is_reparse_point,
             is_inaccessible: false,
+        };
+        // QUERY_DIRECTORY describes the link itself, not its target.
+        let Some(mtime) =
+            filetime_to_system_time(entry.last_write_time).filter(|_| !is_reparse_point)
+        else {
+            return ListedEntry::NameOnly(name);
+        };
+        ListedEntry::WithMeta(EntryWithMeta {
+            size: (!name.is_dir).then_some(entry.end_of_file),
+            mtime: Some(mtime),
+            ctime: filetime_to_system_time(entry.creation_time),
+            name,
         })
     }
 

@@ -19,6 +19,12 @@ async fn native_listing_is_incremental_and_cursor_is_single_use() {
             .collect::<Vec<_>>(),
         ["alpha", "beta"]
     );
+    let ListedEntry::WithMeta(alpha) = &first.entries[0] else {
+        panic!("missing directory record metadata");
+    };
+    assert_eq!(alpha.size, Some(42));
+    assert_eq!(alpha.mtime, Some(UNIX_EPOCH + Duration::from_secs(2)));
+    assert_eq!(alpha.ctime, Some(UNIX_EPOCH + Duration::from_secs(1)));
     assert_eq!(counts.creates.load(Ordering::SeqCst), 1);
     assert_eq!(
         counts.queries.load(Ordering::SeqCst),
@@ -39,6 +45,7 @@ async fn native_listing_is_incremental_and_cursor_is_single_use() {
             .collect::<Vec<_>>(),
         ["gamma", "delta"]
     );
+    assert!(matches!(&second.entries[0], ListedEntry::WithMeta(meta) if meta.size.is_none()));
     let gamma = second.entries[0].name();
     assert!(gamma.is_dir);
     assert!(!gamma.is_symlink && !gamma.is_inaccessible);

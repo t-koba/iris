@@ -11,6 +11,7 @@ async fn native_directory_reparse_points_are_not_traversed_and_delete_as_links()
         .await
         .expect("list reparse point");
     assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].metadata_level(), MetadataLevel::L0);
     let link = page.entries[0].name();
     assert_eq!(link.name, "junction");
     assert!(link.is_symlink);
