@@ -7,7 +7,7 @@ Iris is a cross-platform file manager for local disks, SMB/NFS shares, read-only
 - **Preview** photos, embedded RAW images, videos, PDFs and text (up to 2,000 characters). Iris skips automatic previews for online-only files. Large images may exceed your memory budget.
 - **Search** subfolders by name, file details, GPS area or PDF text without a saved index. PDF search can miss text and doesn’t perform OCR.
 
-Video, PDF and native image fallback decoders run separately from Iris. If a decoder crashes, Iris won’t retry that preview until the file changes or you restart Iris. This applies to local files and to remote files read in ranges when Iris can identify their revision. On Linux, desktop thumbnail sharing requires unencrypted caching.
+Video and PDF previews, including duration and page counts, and native image fallback decoding run in separate processes. If a decoder crashes, Iris won’t retry that preview until the file changes or you restart Iris. This applies to local files and to remote files read in ranges when Iris can identify their revision. On Linux, desktop thumbnail sharing requires unencrypted caching.
 
 **Native screen-reader support is not available yet.**
 
@@ -61,7 +61,7 @@ Iris はローカルディスク、SMB/NFS 共有、読み取り専用の SFTP�
 - **プレビュー:** 写真、RAW の埋め込み画像、動画、PDF、テキスト（先頭 2,000 文字まで）を表示できます。オンライン専用のファイルは自動プレビューしません。大きな画像はメモリの上限を超えると表示できない場合があります。
 - **検索:** インデックスを保存せず、名前、ファイル情報、GPS の範囲、PDF 本文でサブフォルダーを検索します。PDF の文字を検出できない場合があります。OCR は行いません。
 
-動画・PDF のデコーダーと静止画の補助デコーダーは別プロセスで動作します。異常終了した場合、同じローカルファイルや範囲読み取りで版を識別できるリモートファイルは、変更されるか Iris を再起動するまで再処理しません。Linux でデスクトップとサムネイルを共有するには暗号化しないキャッシュが必要です。
+動画・PDF のプレビュー（再生時間・ページ数の取得を含む）と静止画の補助デコードは別プロセスで実行します。異常終了した場合、同じローカルファイルや範囲読み取りで版を識別できるリモートファイルは、変更されるか Iris を再起動するまで再処理しません。Linux でデスクトップとサムネイルを共有するには暗号化しないキャッシュが必要です。
 
 **ネイティブのスクリーンリーダー対応はまだありません。**
 

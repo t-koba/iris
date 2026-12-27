@@ -8,7 +8,6 @@ use iris_thumb_preview::{
     io::binary_reader::{BlockingBinaryReader, RemoteRangeReader},
     pipeline::{self, MediaInput},
 };
-use iris_thumb_preview::{pdf, video};
 use pipeline::Revision;
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
@@ -22,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 const MODE: &str = "--iris-media-worker";
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub(super) enum Media {
+enum Media {
     Pdf,
     Video,
     Still,
@@ -58,30 +57,27 @@ fn serve() -> io::Result<()> {
         serde_json::from_str(&line)?;
     let path = Path::new(&path);
     let token = CancellationToken::new();
-    let (value, image) = if let Some(len) = len {
+    let (value, image) = if let (Media::Still, Some(size), None) = (media, dimension, len) {
+        (
+            None,
+            iris_thumb_preview::image_generic::decode_native_still(path, size),
+        )
+    } else {
         let kind = match media {
             Media::Still => return Err(io::ErrorKind::InvalidInput.into()),
             Media::Pdf => MediaFormat::Pdf,
             Media::Video => MediaFormat::Video,
         };
-        pipeline::decode_media_reader(
-            kind,
-            path,
-            dimension,
-            token,
-            RemoteRangeReader::from_windows(len, window),
-        )
-    } else {
-        match (media, dimension) {
-            (Media::Still, Some(size)) => (
-                None,
-                iris_thumb_preview::image_generic::decode_native_still(path, size),
-            ),
-            (Media::Still, None) => return Err(io::ErrorKind::InvalidInput.into()),
-            (Media::Pdf, Some(size)) => (None, pdf::extract_pdf_thumbnail(path, size)),
-            (Media::Video, Some(size)) => (None, video::extract_video_thumbnail(path, size)),
-            (Media::Pdf, None) => (pdf::pdf_page_count(path).map(u64::from), None),
-            (Media::Video, None) => (video::extract_video_duration(path, &token), None),
+        if let Some(len) = len {
+            pipeline::decode_media_reader(
+                kind,
+                path,
+                dimension,
+                token,
+                RemoteRangeReader::from_windows(len, window),
+            )
+        } else {
+            pipeline::decode_local_media(kind, path, dimension, &token, MediaInput::Local)
         }
     };
     let (value, data) = match image {
@@ -113,12 +109,11 @@ enum FileKey {
 // Shared by metadata and thumbnail requests for this session. Don't
 // retry a crashing decoder on every visit, but forget a replaced revision.
 #[derive(Default)]
-pub(super) struct MediaWorkers {
+struct MediaWorkers {
     failures: Mutex<HashMap<FileKey, (u64, Revision)>>,
 }
 
-pub(super) static WORKERS: std::sync::LazyLock<MediaWorkers> =
-    std::sync::LazyLock::new(MediaWorkers::default);
+static WORKERS: std::sync::LazyLock<MediaWorkers> = std::sync::LazyLock::new(MediaWorkers::default);
 
 impl MediaWorkers {
     // Called only on the blocking pool, after hydration and cache checks.
@@ -237,17 +232,6 @@ impl MediaWorkers {
                 }
             }
         })
-    }
-
-    pub(super) fn metadata(
-        &self,
-        media: Media,
-        path: &Path,
-        cancel: &CancellationToken,
-    ) -> Option<u64> {
-        self.request(media, path, None, cancel, MediaInput::Local)
-            .ok()?
-            .0
     }
 
     fn frame(

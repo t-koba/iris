@@ -1,8 +1,8 @@
-use super::media_worker::{Media, WORKERS};
 use super::*;
 use futures_util::FutureExt;
+use iris_core_domain::media::MediaFormat;
 use iris_core_domain::types::error::BackendError;
-use iris_thumb_preview::pipeline::{Revision, SourceSize};
+use iris_thumb_preview::pipeline::{decode_local_media, MediaInput, Revision, SourceSize};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -488,7 +488,7 @@ impl AppRuntime {
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                     return overrides.video_result;
                 }
-                WORKERS.metadata(Media::Video, path, &token)
+                decode_local_media(MediaFormat::Video, path, None, &token, MediaInput::Local).0
             })
             .await;
         }
@@ -539,7 +539,10 @@ impl AppRuntime {
                             .store(true, std::sync::atomic::Ordering::SeqCst);
                         return overrides.pdf_result;
                     }
-                    WORKERS.metadata(Media::Pdf, path, &token)?.try_into().ok()
+                    decode_local_media(MediaFormat::Pdf, path, None, &token, MediaInput::Local)
+                        .0?
+                        .try_into()
+                        .ok()
                 }
             });
             return tokio::select! {

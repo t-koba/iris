@@ -444,13 +444,8 @@ impl ThumbnailPipeline {
             Some(kind @ (MediaFormat::Video | MediaFormat::Pdf)) => {
                 require_media_decoder(kind)?;
                 let edge = hint.max_dimension;
-                let thumbnail = if let Some(worker) = MEDIA_DECODER.get() {
-                    worker(kind, file_path, Some(edge), cancel_token, input).1
-                } else if kind == MediaFormat::Pdf {
-                    pdf::extract_pdf_thumbnail(file_path, edge)
-                } else {
-                    video::extract_video_thumbnail(file_path, edge)
-                };
+                let (_, thumbnail) =
+                    decode_local_media(kind, file_path, Some(edge), cancel_token, input);
                 media_thumbnail_result(kind, thumbnail, cancel_token)
             }
             None => {
@@ -758,6 +753,30 @@ pub fn install_media_decoder(decoder: MediaDecoder) {
     MEDIA_DECODER
         .set(decoder)
         .expect("media decoder already installed");
+}
+
+/// Local video and PDF frames and metadata share the same decoder boundary.
+/// A worker failure must not trigger an in-process retry in the desktop.
+pub fn decode_local_media(
+    kind: MediaFormat,
+    path: &Path,
+    size: Option<u32>,
+    cancel: &CancellationToken,
+    input: MediaInput<'_>,
+) -> MediaResult {
+    if cancel.is_cancelled() || !matches!(kind, MediaFormat::Pdf | MediaFormat::Video) {
+        return (None, None);
+    }
+    if let Some(worker) = MEDIA_DECODER.get() {
+        return worker(kind, path, size, cancel, input);
+    }
+    match (kind, size) {
+        (MediaFormat::Pdf, Some(edge)) => (None, pdf::extract_pdf_thumbnail(path, edge)),
+        (MediaFormat::Video, Some(edge)) => (None, video::extract_video_thumbnail(path, edge)),
+        (MediaFormat::Pdf, None) => (pdf::pdf_page_count(path).map(u64::from), None),
+        (MediaFormat::Video, None) => (video::extract_video_duration(path, cancel), None),
+        _ => (None, None),
+    }
 }
 
 async fn remote_media(
