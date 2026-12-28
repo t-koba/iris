@@ -50,7 +50,7 @@ def synthetic_cargo_notice_manifest(metadata, target, stage, artifact):
         if resolved:
             license_ids = [resolved["license_id"]]
             digest = resolved["sha256"]
-            source_kind = "upstream-git"
+            source_kind = "pinned-local"
             source_digest = digest
             clarifications.append(dict(
                 package_id=source["id"], name=source["name"], version=source["version"],

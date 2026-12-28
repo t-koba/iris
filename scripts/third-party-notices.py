@@ -11,7 +11,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +18,7 @@ POLICY = ROOT / "scripts/release-policy.json"
 ASSET_CONFIG = ROOT / "packaging/third-party-notices/assets.json"
 CRATE_CONFIG = ROOT / "packaging/third-party-notices/crates.json"
 MANIFEST = ROOT / "crates/ui-shell/Cargo.toml"
+LICENSES_DIR = ROOT / "packaging/third-party-notices/licenses"
 MAX_CARGO_ABOUT_BYTES = 32 * 1024 * 1024
 NOTICE_NAMES = frozenset(("NOTICE", "COPYRIGHT", "CREDITS"))
 FONT_NOTICES = tuple(
@@ -34,6 +34,14 @@ def require(condition: bool, message: str) -> None:
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def pinned_license_path(digest: str) -> Path:
+    path = LICENSES_DIR / f"{digest}.txt"
+    require(path.is_file() and not path.is_symlink()
+            and sha256(path.read_bytes()) == digest,
+            "pinned local license text is missing or changed: " + digest)
+    return path
 
 
 def accepted_licenses() -> list[str]:
@@ -174,7 +182,7 @@ def verify_resolution_package(row: dict, catalog: dict,
     require(root.is_dir() and not root.is_symlink(),
             f"Cargo license resolution source is unavailable: {row['package']} {row['version']}")
     # A clarification can select one of several shipped licenses. In that
-    # case the selected file must agree with the exact pinned upstream text.
+    # case the selected file must agree with the exact pinned local text.
     if any(is_license_filename(path.name) for path in root.iterdir()):
         selected = root / Path(row["file"]).name if "file" in row else None
         require(selected is not None and is_license_filename(selected.name)
@@ -199,7 +207,7 @@ def verify_resolution_package(row: dict, catalog: dict,
 
 
 def target_clarifications(target: str, catalog: dict) -> list[dict]:
-    """Bind upstream license text to Cargo.lock and the published crate source pin."""
+    """Bind pinned local license text to Cargo.lock and the published crate source pin."""
     config = load_crate_config()
     checksums = cargo_lock_checksums()
     result = []
@@ -245,7 +253,7 @@ def target_unresolved(target: str, tree_output: str) -> list[dict]:
 
 
 def cargo_about_config(target: str, tree_output: str) -> str:
-    """Generate cargo-about policy with exact, hash-pinned upstream license files."""
+    """Generate cargo-about policy with exact, hash-pinned local license files."""
     accepted = json.dumps(accepted_licenses(), ensure_ascii=True)
     target_value = json.dumps([target], ensure_ascii=True)
     lines = [
@@ -281,23 +289,18 @@ def cargo_about_config(target: str, tree_output: str) -> str:
         signature = (row["license_id"], row["source_commit"], row["file"], row["sha256"])
         existing = grouped.setdefault(row["package"], signature)
         require(existing == signature,
-                f"conflicting pinned upstream license sources for {row['package']}")
+                f"conflicting pinned local license sources for {row['package']}")
     # cargo-about applies a clarification by crate name, not by version.
     pinned = {(row["package"], row["version"]) for row in clarifications}
     for name, version, is_path in tree_ids:
         require(name not in grouped or (not is_path and (name, version) in pinned),
                 f"Cargo clarification would cover an unpinned package: {name} {version}")
-    for crate, (license_id, source_commit, file, digest) in sorted(grouped.items()):
+    for crate, (license_id, _source_commit, _file, digest) in sorted(grouped.items()):
         lines.extend((
             f"[{crate}.clarify]",
             f"license = {json.dumps(license_id, ensure_ascii=True)}",
-        ))
-        rows = [row for row in clarifications if row["package"] == crate]
-        if any(row["source_commit"] != row["package_commit"] for row in rows):
-            lines.append(f"override-git-commit = {json.dumps(source_commit, ensure_ascii=True)}")
-        lines.extend((
-            f"[[{crate}.clarify.git]]",
-            f"path = {json.dumps(file, ensure_ascii=True)}",
+            f"[[{crate}.clarify.files]]",
+            f"path = {json.dumps(str(pinned_license_path(digest)), ensure_ascii=True)}",
             f"checksum = {json.dumps(digest, ensure_ascii=True)}",
         ))
     return "\n".join(lines) + "\n"
@@ -306,27 +309,18 @@ def cargo_about_config(target: str, tree_output: str) -> str:
 def run_json(argv: list[str], output: Path, *, timeout: int = 300) -> tuple[dict, str]:
     env = os.environ.copy()
     env["CARGO_TERM_COLOR"] = "never"
-    delays = json.loads(POLICY.read_text(encoding="utf-8"))["cargo_notice_retry_seconds"]
-    require(isinstance(delays, list) and all(type(d) is int and d >= 0 for d in delays),
-            "invalid Cargo notice retry delays")
-    deadline = time.monotonic() + timeout
-    for delay in [*delays, None]:
-        try:
-            result = subprocess.run([*argv, "--output-file", str(output)], cwd=ROOT, env=env,
-                                    capture_output=True, timeout=deadline - time.monotonic(), check=False)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise ValueError(f"could not run {argv[0]}: {error}") from error
-        require(len(result.stdout) <= MAX_CARGO_ABOUT_BYTES
-                and len(result.stderr) <= MAX_CARGO_ABOUT_BYTES,
-                "Cargo notice command output exceeds the bounded size")
-        # cargo-about can exit successfully with generic SPDX text after a failed fetch.
-        # Never merge attempts or replace the checks on the final catalog.
-        if (delay is None or time.monotonic() + delay >= deadline
-                or not re.search(rb"http status: (?:408|429|500|502|503|504)\b", result.stderr)):
-            break
-        output.unlink(missing_ok=True)
-        print(f"Retrying upstream license retrieval in {delay}s", file=sys.stderr)
-        time.sleep(delay)
+    try:
+        result = subprocess.run([*argv, "--output-file", str(output)], cwd=ROOT, env=env,
+                                capture_output=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"could not run {argv[0]}: {error}") from error
+    require(len(result.stdout) <= MAX_CARGO_ABOUT_BYTES
+            and len(result.stderr) <= MAX_CARGO_ABOUT_BYTES,
+            "Cargo notice command output exceeds the bounded size")
+    # Clarified texts resolve from pinned local files, so an HTTP failure
+    # means cargo-about fell back to fetching. Never accept such a catalog.
+    require(not re.search(rb"http status: (?:408|429|500|502|503|504)\b", result.stderr),
+            "Cargo license retrieval failed over HTTP; unresolved crates must be resolved, not skipped")
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).decode("utf-8", "replace")[:4096].strip()
         raise ValueError("Cargo license resolution failed; unresolved crates must be resolved, not skipped"
@@ -351,10 +345,10 @@ def cargo_about_data(target: str, tree_output: str) -> tuple[dict, str]:
     with tempfile.TemporaryDirectory(prefix="iris-cargo-about-") as directory:
         config = Path(directory) / "about.toml"
         config.write_text(cargo_about_config(target, tree_output), encoding="utf-8")
-        # Upstream license files are pinned to the crate VCS commit or an explicit, reviewed upstream commit.
+        # Clarified license texts are pinned local files; generation stays offline.
         return run_json([
             "cargo", "about", "generate", "--manifest-path", str(MANIFEST),
-            "--config", str(config), "--locked", "--fail", "--format", "json",
+            "--config", str(config), "--locked", "--offline", "--fail", "--format", "json",
         ], Path(directory) / "about.json")
 
 
@@ -694,14 +688,14 @@ def parse_about_data(data: dict, target: str, tree_output: str, about_stderr: st
             package = reported[key]
             label = f"{package['name']} {package['version']}"
             if (key, license_id, digest) in pinned:
-                kind = "upstream-git"
+                kind = "pinned-local"
             elif row.get("source_path") is None:
                 if (license_id in policy["cargo_public_dedication_licenses"]
                         and key in public_by_id and public_by_id[key]["license_id"] == license_id
                         and package["declared_license"] == license_id):
                     kind = "canonical-public-dedication"
                 else:
-                    problems.add(f"{license_id}: no package or pinned upstream source for {label}")
+                    problems.add(f"{license_id}: no package or pinned local source for {label}")
             elif not any(path.read_bytes() == data for path in package_license_files(roots[key])):
                 problems.add(f"missing matching {license_id} license file for {label}")
         record(row, kind, members)
@@ -709,7 +703,7 @@ def parse_about_data(data: dict, target: str, tree_output: str, about_stderr: st
         primary = texts.get((clarification["license_id"], clarification["sha256"]))
         label = f"{clarification['name']} {clarification['version']}"
         if not primary or clarification["package_id"] not in primary["package_ids"]:
-            problems.add(f"{clarification['license_id']}: upstream license text does not match its pinned bytes: {label}")
+            problems.add(f"{clarification['license_id']}: clarified license text does not match its pinned bytes: {label}")
         # Reuse an exact historical notice already supplied by a linked package.
         if digest := clarification["inherited_sha256"]:
             inherited = texts.get((clarification["license_id"], digest))
@@ -770,7 +764,7 @@ def render(data: dict, target: str, tree_output: str, about_stderr: str = "") ->
         f"Target: {target}",
         "",
         "This file covers the Rust runtime dependencies resolved for this Iris build and the bundled fonts listed below.",
-        "License texts and package-provided notices are reproduced from package files or pinned upstream sources.",
+        "License texts and package-provided notices are reproduced from package files or locally pinned clarification files.",
         "Canonical public-dedication text is used only for exact Cargo declarations of CC0-1.0 or WTFPL.",
         "",
         "## Rust packages",

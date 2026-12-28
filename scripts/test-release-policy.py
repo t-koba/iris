@@ -70,7 +70,7 @@ def report(platform="linux", license_id="MIT OR Apache-2.0"):
         notice_packages.append(dict(id=package_id, name=row["package"], version=row["version"],
                                     declared_license=row["declared_expression"], license_ids=[row["license_id"]]))
         licenses.append(dict(id=row["license_id"], sha256=row["sha256"], source_sha256=row["sha256"],
-                             source_kind="upstream-git", package_ids=[package_id]))
+                             source_kind="pinned-local", package_ids=[package_id]))
         if inherited := row.get("inherited_sha256"):
             licenses.append(dict(id=row["license_id"], sha256=inherited, source_sha256=inherited,
                                  source_kind="package-file", package_ids=[package_id]))

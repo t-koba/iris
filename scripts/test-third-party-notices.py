@@ -71,6 +71,11 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.crate_patch = patch.object(notices, "CRATE_CONFIG", self.crate_config)
         self.crate_patch.start()
         self.addCleanup(self.crate_patch.stop)
+        self.licenses_dir = self.root / "licenses"
+        self.licenses_dir.mkdir()
+        self.license_dir_patch = patch.object(notices, "LICENSES_DIR", self.licenses_dir)
+        self.license_dir_patch.start()
+        self.addCleanup(self.license_dir_patch.stop)
         self.font_patch = patch.object(notices, "FONT_NOTICES", (
             ("Example Font", "font.txt", "font.txt", notices.sha256(self.font_path.read_bytes())),
         ))
@@ -227,7 +232,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn("matching MIT license file for beta 1.0.0", message)
         for name in ("alpha", "beta"):
-            self.assertIn(f"MIT: no package or pinned upstream source for {name} 1.0.0", message)
+            self.assertIn(f"MIT: no package or pinned local source for {name} 1.0.0", message)
         self.assertNotIn("build 1.0.0", message)
 
     def test_unresolved_license_template_fails_closed(self):
@@ -311,7 +316,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Cargo product dependency graph failed"):
                 CARGO_RUNTIME_TREE(TARGET)
 
-    def test_git_clarification_is_pinned_to_published_crate_bytes(self):
+    def test_local_clarification_is_pinned_to_published_crate_bytes(self):
         target = "aarch64-apple-darwin"
         package_root = self.root / "registry" / "alpha-1.0.0"
         source_text = "Apache License\nVersion 2.0\n"
@@ -337,18 +342,20 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         }]
         with self.assertRaisesRegex(ValueError, "requires feature std"):
             notices.cargo_about_config(target, self.tree_output)
+        (self.licenses_dir / f"{source_sha}.txt").write_text(source_text, encoding="utf-8")
         conf = notices.cargo_about_config(target, self.tree_output.rstrip() + "default,std")
         parsed = tomllib.loads(conf)
         self.assertEqual(parsed["alpha"]["clarify"]["license"], "Apache-2.0")
-        self.assertEqual(parsed["alpha"]["clarify"]["override-git-commit"], source_commit)
-        self.assertEqual(parsed["alpha"]["clarify"]["git"][0], {
-            "path": "alpha/LICENSE-APACHE", "checksum": source_sha,
+        self.assertNotIn("git", parsed["alpha"]["clarify"])
+        self.assertNotIn("override-git-commit", parsed["alpha"]["clarify"])
+        self.assertEqual(parsed["alpha"]["clarify"]["files"][0], {
+            "path": str(self.licenses_dir / f"{source_sha}.txt"), "checksum": source_sha,
         })
         packages, license_texts, clarifications, public_dedications, _catalog = notices.parse_about_data(
             self.data, target, self.tree_output)
         self.assertEqual(packages[0]["license_ids"], ["Apache-2.0"])
         self.assertEqual(packages[0]["declared_license"], "Apache-2.0 OR MIT")
-        self.assertEqual(license_texts[0]["source_kind"], "upstream-git")
+        self.assertEqual(license_texts[0]["source_kind"], "pinned-local")
         self.assertEqual(clarifications[0]["package_commit"], commit)
         self.assertEqual(clarifications[0]["source_commit"], source_commit)
         self.assertEqual(clarifications[0]["sha256"], source_sha)
@@ -371,7 +378,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "packaged license differs"):
             notices.parse_about_data(self.data, target, self.tree_output)
 
-    def test_git_clarification_refuses_changed_published_commit(self):
+    def test_local_clarification_refuses_changed_published_commit(self):
         target = "aarch64-apple-darwin"
         self.license_path.unlink()
         (self.package_root / ".cargo_vcs_info.json").write_text(
@@ -393,44 +400,45 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pinned bytes"):
             notices.load_font_notices()
 
-    def test_cargo_about_discards_fallback_catalog_after_transient_fetch_failure(self):
+    def test_cargo_about_http_failure_is_rejected_without_retry(self):
         output = self.root / "about.json"
-        warnings = iter([b"failed to send request: http status: 503", b""])
+        calls = []
 
         def run(argv, **kwargs):
-            self.assertEqual(argv[-2:], ["--output-file", str(output)])
-            self.assertFalse(output.exists())
-            warning = next(warnings)
-            output.write_text(json.dumps({"fallback": bool(warning)}), encoding="utf-8")
-            return notices.subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=warning)
-
-        with patch.object(notices.subprocess, "run", side_effect=run), patch.object(notices.time, "sleep"):
-            self.assertEqual(notices.run_json(["cargo", "about", "generate"], output),
-                             ({"fallback": False}, ""))
-
-    def test_cargo_about_persistent_fetch_failure_exhausts_retries_and_is_rejected(self):
-        output = self.root / "about.json"
-        warning = b"failed to send request: http status: 503"
-        attempts = []
-
-        def run(argv, **kwargs):
-            self.assertEqual(argv[-2:], ["--output-file", str(output)])
-            self.assertFalse(output.exists())
-            attempts.append(argv)
+            calls.append(argv)
             output.write_text(json.dumps({"licenses": []}), encoding="utf-8")
-            return notices.subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=warning)
+            return notices.subprocess.CompletedProcess(
+                argv, 0, stdout=b"", stderr=b"failed to send request: http status: 503")
 
-        with patch.object(notices.subprocess, "run", side_effect=run), \
-                patch.object(notices.time, "sleep") as sleep:
-            data, stderr = notices.run_json(["cargo", "about", "generate"], output)
+        with patch.object(notices.subprocess, "run", side_effect=run):
+            with self.assertRaisesRegex(ValueError, "retrieval failed over HTTP"):
+                notices.run_json(["cargo", "about", "generate"], output)
+        self.assertEqual(len(calls), 1)
 
-        policy = json.loads(notices.POLICY.read_text(encoding="utf-8"))
-        delays = policy["cargo_notice_retry_seconds"]
-        self.assertEqual(len(attempts), len(delays) + 1)
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], delays)
-        self.assertIn("503", stderr)
-        with self.assertRaisesRegex(ValueError, "no license texts"):
-            notices.parse_about_data(data, TARGET, self.tree_output, stderr)
+    def test_cargo_about_data_runs_offline(self):
+        seen = {}
+
+        def run(argv, **kwargs):
+            seen["argv"] = argv
+            Path(argv[argv.index("--output-file") + 1]).write_text(
+                json.dumps({"licenses": []}), encoding="utf-8")
+            return notices.subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+        with patch.object(notices.subprocess, "run", side_effect=run):
+            data, stderr = notices.cargo_about_data(TARGET, self.tree_output)
+        self.assertEqual(data, {"licenses": []})
+        self.assertEqual(stderr, "")
+        self.assertIn("--offline", seen["argv"])
+        self.assertIn("--locked", seen["argv"])
+
+    def test_every_pinned_clarification_has_verified_local_text(self):
+        repo = SCRIPT.parent.parent
+        config = json.loads((repo / "packaging/third-party-notices/crates.json").read_text(encoding="utf-8"))
+        digests = {row["sha256"] for row in config["clarifications"]}
+        self.assertTrue(digests)
+        with patch.object(notices, "LICENSES_DIR", repo / "packaging/third-party-notices/licenses"):
+            for digest in digests:
+                self.assertTrue(notices.pinned_license_path(digest).is_file())
 
     def test_cargo_authors_are_not_used_as_copyright_evidence(self):
         self.package["authors"] = ["Alpha Author"]
@@ -474,7 +482,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.assertNotIn("LGPL-2.0+", parsed["accepted"])
         self.assertIn("LGPL-2.0-or-later", parsed["accepted"])
         import inspect
-        self.assertNotIn('"--offline"', inspect.getsource(notices.cargo_about_data))
+        self.assertIn('"--offline"', inspect.getsource(notices.cargo_about_data))
 
     def test_artifact_path_rejects_traversal(self):
         with self.assertRaisesRegex(ValueError, "unsafe"):

@@ -1,6 +1,5 @@
 {
   "schema": 1,
-  "cargo_notice_retry_seconds": [3, 10, 30, 60],
   "allowed_licenses": [
     "0BSD",
     "AFL-2.1",

@@ -359,13 +359,13 @@ def cargo_notices(record, graph, policy, platform):
                     and isinstance(license_text.get("source_sha256"), str)
                     and re.fullmatch(r"[0-9a-f]{64}", license_text["source_sha256"]) is not None
                     and license_text.get("source_kind") in
-                    ("package-file", "upstream-git", "canonical-public-dedication")
+                    ("package-file", "pinned-local", "canonical-public-dedication")
                     and strings(license_text.get("package_ids")) and license_text["package_ids"]
                     and len(license_text["package_ids"]) == len(set(license_text["package_ids"])),
                     "invalid resolved Cargo license text evidence")
-            if license_text["source_kind"] in ("package-file", "upstream-git", "canonical-public-dedication"):
+            if license_text["source_kind"] in ("package-file", "pinned-local", "canonical-public-dedication"):
                 require(license_text["source_sha256"] == license_text["sha256"],
-                        "Cargo license text is not bound to its package, upstream, or canonical source bytes")
+                        "Cargo license text is not bound to its package, pinned local, or canonical source bytes")
             key = (license_text["id"], license_text["sha256"])
             require(key not in seen_texts, "duplicate resolved Cargo license text")
             seen_texts.add(key)
@@ -417,7 +417,7 @@ def cargo_notices(record, graph, policy, platform):
                     and clarification["sha256"] == source["sha256"]
                     and clarification["source_note"] == source["source_note"]
                     and clarification["license_id"] in package_by_id[clarification["package_id"]]["license_ids"],
-                    "Cargo clarification differs from its pinned upstream source or resolved package")
+                    "Cargo clarification differs from its pinned local source or resolved package")
             if feature := source.get("required_feature"):
                 require(feature in graph_packages[clarification["package_id"]]["features"],
                         f"{source['package']} clarification requires feature {feature}")
