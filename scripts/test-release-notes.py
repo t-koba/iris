@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
@@ -19,9 +20,21 @@ def step(workflow, name):
 
 def release_notes_source(root=ROOT):
     path = root / "RELEASE_NOTES.md"
-    if not path.is_file():
-        raise AssertionError("release notes are missing from the tagged source tree")
-    return path.read_text(encoding="utf-8")
+    if path.is_file():
+        notes = path.read_text(encoding="utf-8")
+    else:
+        sha = os.environ.get("GITHUB_SHA")
+        if not sha:
+            raise AssertionError("release notes are missing from the source tree")
+        result = subprocess.run(
+            ["git", "show", f"{sha}^:RELEASE_NOTES.md"], cwd=root,
+            capture_output=True, text=True, encoding="utf-8")
+        if result.returncode:
+            raise AssertionError("release notes are missing from the tagged commit's first parent")
+        notes = result.stdout
+    if not notes.strip():
+        raise AssertionError("release notes are empty")
+    return notes
 
 
 def run_step(step_text, cwd, **env):
@@ -97,34 +110,34 @@ class ReleaseNotes(unittest.TestCase):
                 subprocess.run(["git", *args], cwd=repo, check=True,
                                capture_output=True, text=True)
 
-            git("init", "-q", "--initial-branch=main")
+            git("init", "-q", "--initial-branch=dev")
             git("config", "user.name", "Release notes test")
             git("config", "user.email", "release-notes-test@example.invalid")
             notes = release_notes_source()
-            (repo / "base.txt").write_text("shared base\n", encoding="utf-8")
-            git("add", "base.txt")
-            git("commit", "-m", "Create promotion base")
-            git("checkout", "-b", "dev")
             (repo / "RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
-            git("add", "RELEASE_NOTES.md")
-            git("commit", "-m", "Update release notes on dev")
-            git("checkout", "main")
-            old_notes = "# Older main release notes\n"
-            (repo / "RELEASE_NOTES.md").write_text(old_notes, encoding="utf-8")
-            git("add", "RELEASE_NOTES.md")
-            git("commit", "-m", "Keep older notes on main")
-            merge = subprocess.run(["git", "merge", "--no-ff", "--no-commit", "dev"],
-                                   cwd=repo, capture_output=True, text=True)
-            self.assertNotEqual(merge.returncode, 0, "the merge should conflict on the notes file")
-            (repo / "RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
-            git("add", "RELEASE_NOTES.md")
-            git("commit", "-m", "Promote dev release notes to main")
+            (repo / "version.txt").write_text("0.3.0\n", encoding="utf-8")
+            git("add", "RELEASE_NOTES.md", "version.txt")
+            git("commit", "-m", "Prepare development release notes")
+            released_dev_head = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True,
+                capture_output=True, text=True).stdout.strip()
+            (repo / "version.txt").write_text("0.4.0\n", encoding="utf-8")
+            git("rm", "RELEASE_NOTES.md")
+            git("add", "version.txt")
+            git("commit", "-m", "Raise version and remove release notes")
             sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True,
                                  capture_output=True, text=True).stdout.strip()
+            parents = subprocess.run(
+                ["git", "rev-list", "--parents", "-n", "1", sha], cwd=repo, check=True,
+                capture_output=True, text=True).stdout.split()
+            self.assertEqual(parents, [sha, released_dev_head])
+            self.assertFalse((repo / "RELEASE_NOTES.md").exists())
             first_parent = subprocess.run(
                 ["git", "show", f"{sha}^:RELEASE_NOTES.md"], cwd=repo, check=True,
                 capture_output=True, text=True, encoding="utf-8").stdout
-            self.assertEqual(first_parent, old_notes)
+            self.assertEqual(first_parent, notes)
+            with patch.dict(os.environ, {"GITHUB_SHA": sha}):
+                self.assertEqual(release_notes_source(repo), notes)
 
             env = {
                 "GITHUB_SHA": sha,
@@ -144,19 +157,47 @@ class ReleaseNotes(unittest.TestCase):
                 with self.subTest(marker=marker):
                     self.assertIn(marker, warning_body)
 
+            parent_env = {**env, "GITHUB_SHA": released_dev_head}
+            result = run_step(assemble, repo, **parent_env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            source_body = (runner_temp / "iris-release-description.md").read_text(
+                encoding="utf-8")
             result = run_step(assemble, repo, **env)
             self.assertEqual(result.returncode, 0, result.stderr)
             first = (runner_temp / "iris-release-description.md").read_text(encoding="utf-8")
+            self.assertEqual(source_body, first)
             result = run_step(assemble, repo, **env)
             self.assertEqual(result.returncode, 0, result.stderr)
             second = (runner_temp / "iris-release-description.md").read_text(encoding="utf-8")
             self.assertEqual(first, second)
             self.assertTrue(first.startswith(notes.rstrip()))
-            self.assertNotIn(old_notes, first)
             self.assertEqual(first.count("## Unsigned release and OS warnings"), 1)
             self.assertIn("Native screen-reader support is not available yet", first)
             self.assertIn("SHA-256 files verify byte equality only", first)
             self.assertIn("Read the [English installation guide]", first)
+
+    def test_release_notes_validation_fails_without_first_parent_notes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+
+            def git(*args):
+                subprocess.run(["git", *args], cwd=repo, check=True,
+                               capture_output=True, text=True)
+
+            git("init", "-q", "--initial-branch=dev")
+            git("config", "user.name", "Release notes test")
+            git("config", "user.email", "release-notes-test@example.invalid")
+            (repo / "version.txt").write_text("0.3.0\n", encoding="utf-8")
+            git("add", "version.txt")
+            git("commit", "-m", "Create development head")
+            (repo / "version.txt").write_text("0.4.0\n", encoding="utf-8")
+            git("commit", "-am", "Raise version without release notes")
+            sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True,
+                capture_output=True, text=True).stdout.strip()
+            with patch.dict(os.environ, {"GITHUB_SHA": sha}):
+                with self.assertRaises(AssertionError):
+                    release_notes_source(repo)
 
     def test_installation_guides_document_exact_warning_examples_and_safe_paths(self):
         english = (ROOT / "docs/release.md").read_text(encoding="utf-8")

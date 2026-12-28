@@ -808,7 +808,11 @@ jobs:
       - name: Assemble complete release description
         shell: bash
         run: |
-          git show "${GITHUB_SHA}:RELEASE_NOTES.md" > "$RUNNER_TEMP/iris-product-release-notes.md"
+          notes_sha="$GITHUB_SHA"
+          if ! git cat-file -e "${notes_sha}:RELEASE_NOTES.md" 2>/dev/null; then
+            notes_sha="${notes_sha}^"
+          fi
+          git show "${notes_sha}:RELEASE_NOTES.md" > "$RUNNER_TEMP/iris-product-release-notes.md"
           test -s "$RUNNER_TEMP/iris-product-release-notes.md"
           test -s "$RUNNER_TEMP/iris-unsigned-warning.md"
           {
