@@ -340,28 +340,38 @@ impl SftpClient {
                     )
                 }));
             }
-            while let Some(result) = writes.next().await {
-                note_ack(
-                    &mut pending,
-                    &mut prefix,
-                    progress.as_ref(),
-                    result,
-                    length,
-                    write_size,
-                )?;
-            }
-            let mut extra = [0; 1];
-            if reader.read(&mut extra).await? != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "upload source grew",
-                ));
-            }
+            let drain = async {
+                while let Some(result) = writes.next().await {
+                    note_ack(
+                        &mut pending,
+                        &mut prefix,
+                        progress.as_ref(),
+                        result,
+                        length,
+                        write_size,
+                    )?;
+                }
+                let mut extra = [0; 1];
+                if reader.read(&mut extra).await? != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "upload source grew",
+                    ));
+                }
+                Ok::<(), io::Error>(())
+            };
+            let sync = async {
+                if is_move {
+                    // All WRITE packets are already queued on this SFTP
+                    // subsystem. Keep the final durability barrier in that
+                    // request order, but overlap it with the remaining ACKs.
+                    self.0.reply(raw.fsync(id).await)?;
+                }
+                Ok::<(), io::Error>(())
+            };
+            tokio::try_join!(drain, sync)?;
             if self.0.reply(raw.fstat(id).await)?.attrs.size != Some(length) {
                 return Err(io::Error::other("SFTP stage length changed"));
-            }
-            if is_move {
-                self.0.reply(raw.fsync(id).await)?;
             }
             Ok(())
         };
