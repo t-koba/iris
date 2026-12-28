@@ -838,7 +838,7 @@ def release_verification_contract():
         and re.findall(r"(?m)^ {2,6}[\w-]+: write[^\S\n]*$", release) == ["      contents: write"]
         and assets and assets == ci_step_block("Download staged release assets", "publish", release)
         and "run: python3 scripts/test-release-notes.py" in ci_step_block(
-            "Validate release notes offline", "release-preflight", release)
+            "Validate tagged release notes offline", "release-preflight", release)
         and "run: python3 scripts/test-release-notes.py" in ci_step_block(
             "Release description regression", "workflow-contracts")
         and re.findall(r"(?m)^      - (.*)$", publish) == [
@@ -847,7 +847,7 @@ def release_verification_contract():
             "name: Assemble complete release description", "name: Publish complete release",
         ]
         and "          fetch-depth: 2\n          persist-credentials: false\n" in publish
-        and 'git show "${GITHUB_SHA}^:RELEASE_NOTES.md"' in publish
+        and 'git show "${GITHUB_SHA}:RELEASE_NOTES.md"' in publish
         and "body_path: ${{ runner.temp }}/iris-release-description.md" in publish
     )
 
