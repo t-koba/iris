@@ -25,6 +25,13 @@ BASELINE = "b8dfe957ec8b5c0ef5c4b31eea594b8486af744f"
 SOURCE_VERSION = "8.1.4"
 PDFIUM_RELEASE = "chromium/8138"
 
+# Keep the shared corpus fetcher's transient-error policy enabled on Windows.
+PREVIEW_CORPUS_RETRY_ENV = (
+    "IRIS_PREVIEW_CORPUS_RETRIES: ${{ vars.IRIS_PREVIEW_CORPUS_RETRIES || 4 }}",
+    "IRIS_PREVIEW_CORPUS_RETRY_DELAY_SECONDS: ${{ vars.IRIS_PREVIEW_CORPUS_RETRY_DELAY_SECONDS || 2 }}",
+    "IRIS_PREVIEW_CORPUS_MAX_RETRY_DELAY_SECONDS: ${{ vars.IRIS_PREVIEW_CORPUS_MAX_RETRY_DELAY_SECONDS || 30 }}",
+)
+
 OFFLINE_GATES = (
     "python3 scripts/test-windows-ffmpeg-provenance.py",
     "python3 scripts/test-windows-ffmpeg-source.py",
@@ -797,6 +804,9 @@ def validate(text, source_fetch=None):
                 f"reference to read-only PowerShell $HOME is not permitted: {line.strip()}")
     checks["no_home_reference"] = True
     code = "\n".join(code_lines)
+    for marker in PREVIEW_CORPUS_RETRY_ENV:
+        require(marker in code, f"bounded preview corpus retry policy missing: {marker}")
+    checks["bounded_preview_corpus_retries"] = True
     require("--x-install-root=(" not in code,
             "vcpkg install root must be an explicit path variable, not an inline expression")
     require(".Where({ [string]::IsNullOrWhiteSpace($_) })) { throw" not in code,

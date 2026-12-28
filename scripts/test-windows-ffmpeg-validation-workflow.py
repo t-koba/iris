@@ -89,6 +89,15 @@ class WorkflowContracts(unittest.TestCase):
         self.assertTrue(checks["system_dirs_token_scoped"])
         self.assertTrue(checks["vcpkg_empty_path_guard"])
         self.assertTrue(checks["source_bundle_staged"])
+        self.assertTrue(checks["bounded_preview_corpus_retries"])
+
+    def test_requires_bounded_preview_corpus_retries(self):
+        for marker in self.mod.PREVIEW_CORPUS_RETRY_ENV:
+            with self.subTest(marker=marker):
+                mutated = self.text.replace(marker + "\n", "", 1)
+                self.assertNotEqual(mutated, self.text)
+                with self.assertRaisesRegex(ValueError, "bounded preview corpus retry policy missing"):
+                    self.mod.validate(mutated)
 
     def test_all_offline_gates_present(self):
         for gate in self.mod.OFFLINE_GATES:
