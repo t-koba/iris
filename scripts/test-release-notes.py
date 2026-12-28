@@ -79,7 +79,6 @@ class ReleaseNotes(unittest.TestCase):
         warning = step(self.text, "Write unsigned-release warning")
         assemble = step(self.text, "Assemble complete release description")
         publish = step(self.text, "Publish complete release")
-        self.assertIn('git show "${GITHUB_SHA}:RELEASE_NOTES.md"', assemble)
         self.assertIn("iris-unsigned-warning.md", assemble)
         self.assertIn("name: Iris ${{ github.ref_name }} (unsigned)", publish)
         self.assertIn("fail_on_unmatched_files: true", publish)

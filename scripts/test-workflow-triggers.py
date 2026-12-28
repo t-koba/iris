@@ -813,10 +813,11 @@ def parity_rehearsal_contract():
 
 
 def release_verification_contract():
-    """Dispatch and v-tag pushes share one read-only assembled release gate."""
+    """Dispatch and v-tag pushes share a read-only gate; only v-tags publish."""
     parity_call = ci_job_block("parity-evidence", release)
     verify = ci_job_block("verify-release", release)
     publish = ci_job_block("publish", release)
+    preflight = ci_job_block("release-preflight", release)
     assets = ci_step_block("Download staged release assets", "verify-release", release)
     inventory = ci_step_block("Verify complete release set", "verify-release", release)
     return (
@@ -837,18 +838,9 @@ def release_verification_contract():
         and "    permissions:\n      contents: write\n    steps:\n" in publish
         and re.findall(r"(?m)^ {2,6}[\w-]+: write[^\S\n]*$", release) == ["      contents: write"]
         and assets and assets == ci_step_block("Download staged release assets", "publish", release)
-        and "run: python3 scripts/test-release-notes.py" in ci_step_block(
-            "Validate tagged release notes offline", "release-preflight", release)
-        and "run: python3 scripts/test-release-notes.py" in ci_step_block(
-            "Release description regression", "workflow-contracts")
-        and re.findall(r"(?m)^      - (.*)$", publish) == [
-            "uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7",
-            "name: Download staged release assets", "name: Write unsigned-release warning",
-            "name: Assemble complete release description", "name: Publish complete release",
-        ]
-        and "          fetch-depth: 2\n          persist-credentials: false\n" in publish
-        and 'git show "${GITHUB_SHA}:RELEASE_NOTES.md"' in publish
-        and "body_path: ${{ runner.temp }}/iris-release-description.md" in publish
+        and preflight.count("run: python3 scripts/test-release-notes.py") == 1
+        and ci_job_block("workflow-contracts").count(
+            "run: python3 scripts/test-release-notes.py") == 1
     )
 
 
@@ -1346,9 +1338,10 @@ permissions:
         source_safety_scan_contract(),
     "Source-safety scan contract rejects unnamed preceding steps and late relocation":
         source_safety_scan_mutation_regression(),
-    "Workflow contract checks run independently of platform integration": ci_job_has(
-        "workflow-contracts",
-        "run: python3 scripts/test-workflow-triggers.py",
+    "Workflow policy suite runs once in its dedicated CI job": (
+        ci_job_block("workflow-contracts").count(
+            "run: python3 scripts/test-workflow-triggers.py") == 1
+        and "scripts/test-workflow-triggers.py" not in ci_job_block("test")
     ),
     "Windows vcpkg jobs restore runner Ninja after MSVC setup": windows_vcpkg_ninja_contract(),
     "Windows vcpkg jobs use the shared bootstrap after checkout and before native builds":

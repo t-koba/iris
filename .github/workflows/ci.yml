@@ -64,10 +64,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Workflow trigger policy regression
-        if: matrix.os == 'ubuntu-latest'
-        run: python3 scripts/test-workflow-triggers.py
-
       - name: PDFium 8193 provenance probe offline regression
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/test-pdfium-8193-provenance-probe.py
