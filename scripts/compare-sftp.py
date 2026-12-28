@@ -4,6 +4,7 @@ from pathlib import Path
 from statistics import median
 from time import monotonic_ns
 import os
+import shutil
 import subprocess
 import sys
 
@@ -29,14 +30,36 @@ def create(path, size):
         os.fsync(file.fileno())
 
 
-def settle_copy(path):
-    # Match the candidate's between-direction barrier. Only sync files
-    # produced by this trial; never flush the runner's entire filesystem.
+def timed_ms(action):
     start = monotonic_ns()
-    for item in path.iterdir() if path.is_dir() else [path]:
-        with item.open("rb") as file:
-            os.fsync(file.fileno())
-    return (monotonic_ns() - start) // 1_000_000
+    action()
+    return (monotonic_ns() - start) / 1_000_000
+
+
+def settle_copy(path):
+    # Only sync files produced by this trial; never flush the runner's filesystem.
+    def sync():
+        for item in path.iterdir() if path.is_dir() else [path]:
+            with item.open("rb") as file:
+                os.fsync(file.fileno())
+
+    return timed_ms(sync)
+
+
+def disposable_copy(source, target):
+    if source.is_dir():
+        shutil.copytree(source, target)
+    else:
+        shutil.copy2(source, target)
+
+
+def remove_files(path):
+    # The small-files workload moves its files, not the fixture directory.
+    if path.is_dir():
+        for item in path.iterdir():
+            remove_files(item)
+    else:
+        path.unlink()
 
 
 fixtures = Path(root) / "comparison"
@@ -61,15 +84,42 @@ for workload in ("large.bin", "small-files"):
             print(f"fixture={workload} pair={trial} route={route}", flush=True)
             output = Path(root) / f"{route}-{trial}-{workload}"
             if route == "dev":
+                # Use a disposable source so equal-work moves can remove it without
+                # consuming the immutable fixture used by the mapped route.
                 args = [baseline, "--port", port, "--remote-path", f"/stages/{output.name}"]
                 if source.is_dir():
                     args.append("--dir")
-                rows = measure(*args, "--direction", "upload", "--local-path", source)
-                upload_sync = settle_copy(mount / output.name)
-                rows += measure(*args, "--direction", "download", "--local-path", output)
-                download_sync = settle_copy(output)
-                print(f"fixture={workload} pair={trial} route=dev "
-                      f"post_upload_sync_ms={upload_sync} post_download_sync_ms={download_sync}", flush=True)
+                move_source = Path(root) / f"move-source-{trial}-{workload}"
+                disposable_copy(source, move_source)
+                settle_copy(move_source)
+                upload_rows = measure(*args, "--direction", "upload", "--local-path", move_source)
+                upload_ms = float(upload_rows[0]["elapsed_ms"])
+                upload_sync_ms = settle_copy(mount / output.name)
+                # This full download is MoveUpload's readback and MoveDownload's
+                # transfer. Verify both before deleting either operation's source.
+                download_rows = measure(*args, "--direction", "download", "--local-path", output)
+                download_ms = float(download_rows[0]["elapsed_ms"])
+                verify_ms = timed_ms(lambda: subprocess.run(["diff", "-r", source, output], check=True))
+                source_remove_ms = timed_ms(lambda: remove_files(move_source))
+                download_sync_ms = settle_copy(output)
+                remote_remove_ms = timed_ms(lambda: remove_files(mount / output.name))
+                dev_move_upload_ms = upload_ms + upload_sync_ms + download_ms + verify_ms + source_remove_ms
+                dev_move_download_ms = download_ms + download_sync_ms + verify_ms + remote_remove_ms
+                rows = upload_rows + download_rows
+                print(
+                    f"fixture={workload} pair={trial} route=dev_equal_work direction=MoveUpload "
+                    f"upload_ms={upload_ms:.3f} durability_ms={upload_sync_ms:.3f} "
+                    f"readback_ms={download_ms:.3f} verify_ms={verify_ms:.3f} "
+                    f"source_remove_ms={source_remove_ms:.3f} total_ms={dev_move_upload_ms:.3f}",
+                    flush=True,
+                )
+                print(
+                    f"fixture={workload} pair={trial} route=dev_equal_work direction=MoveDownload "
+                    f"download_ms={download_ms:.3f} durability_ms={download_sync_ms:.3f} "
+                    f"readback_verify_ms={verify_ms:.3f} source_remove_ms={remote_remove_ms:.3f} "
+                    f"total_ms={dev_move_download_ms:.3f}",
+                    flush=True,
+                )
             else:
                 rows = measure(candidate, port, source, mount, output)
                 subprocess.run(["diff", "-r", source, output.with_suffix(".moved")], check=True)
@@ -78,9 +128,14 @@ for workload in ("large.bin", "small-files"):
                 int(row["bytes"]) != total for row in rows
             ):
                 raise ValueError(f"incomplete transfer: {rows}")
-            subprocess.run(["diff", "-r", source, output], check=True)
+            if route == "mapped":
+                subprocess.run(["diff", "-r", source, output], check=True)
             rates[route] = {r["direction"]: float(r["throughput_mib_s"]) for r in rows}
+            if route == "dev":
+                rates[route]["MoveUpload"] = total / (dev_move_upload_ms / 1000) / 1048576
+                rates[route]["MoveDownload"] = total / (dev_move_download_ms / 1000) / 1048576
         for direction, samples in ratios.items():
-            samples.append(rates["mapped"][direction] / rates["dev"][direction.removeprefix("Move")])
+            samples.append(rates["mapped"][direction] / rates["dev"][direction])
     for direction, samples in ratios.items():
-        print(f"fixture={workload} direction={direction} baseline={direction.removeprefix('Move')} mapped_over_dev={median(samples):.4f}")
+        baseline_name = "dev_equal_work" if direction.startswith("Move") else direction
+        print(f"fixture={workload} direction={direction} baseline={baseline_name} mapped_over_dev={median(samples):.4f}")
