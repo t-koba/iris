@@ -31,11 +31,11 @@ const SFTP_READ_CHUNK_BYTES: usize = 32 * 1024;
 
 // Bound both request count and in-flight payload for negotiated sizes. A
 // 256 KiB peer is limited to 64 requests by the 16 MiB budget; a 32 KiB peer
-// can use 128 requests (4 MiB) to cover more round trips without excess memory.
+// can use 256 requests (8 MiB) to cover more round trips within the payload budget.
 const TRANSFER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
 fn transfer_window(payload: usize) -> usize {
-    const MAX_REQUESTS: usize = 128;
+    const MAX_REQUESTS: usize = 256;
     (TRANSFER_BUDGET_BYTES / payload.max(1)).clamp(1, MAX_REQUESTS)
 }
 
