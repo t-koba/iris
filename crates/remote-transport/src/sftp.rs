@@ -148,12 +148,14 @@ impl SftpClient {
             )
             .await?;
             let stream = open_sftp_channel(&ssh).await?;
+            let verifier_options =
+                (known_hosts_path.is_none() && home_override.is_none()).then(|| options.clone());
             Self::init_with_timeout(
                 stream,
                 Some(ssh),
                 options.setup_timeout,
                 timed_out,
-                Some(options.clone()),
+                verifier_options,
             )
             .await
             .map_err(|error| format!("failed to initialize SFTP session: {error}"))
