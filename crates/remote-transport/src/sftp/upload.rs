@@ -1,6 +1,8 @@
 //! Only fill an already-reserved stage. The mount owns publication and cleanup.
 use super::*;
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 const EARLY_STAGE_SYNC_BYTES: u64 = iris_platform_integration::copy::WRITEBACK_HINT_INTERVAL_BYTES;
@@ -30,7 +32,64 @@ pub enum StageUpload<'a> {
     /// Windows verifies the held installation instead of the private stage.
     Move {
         readback: Option<&'a mut dyn iris_core_domain::types::read_handle::StageReadback>,
+        trace: Option<&'a StageUploadTrace>,
     },
+}
+
+/// Events recorded by an opt-in mapped-upload timing trace.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub enum StageUploadEvent {
+    SourceEof,
+    FsyncStarted,
+    FsyncFinished,
+    FinalFstatFinished,
+    WritebackHintFinished,
+    ReadbackStarted,
+    ReadbackFinished,
+    ReadbackCloseStarted,
+    ReadbackCloseFinished,
+    UploadCloseStarted,
+    UploadCloseFinished,
+}
+
+const STAGE_UPLOAD_EVENT_COUNT: usize = StageUploadEvent::UploadCloseFinished as usize + 1;
+
+/// Lightweight, optional timestamps for one measured staged upload.
+///
+/// Event times are relative to the caller-supplied origin. The collector does
+/// not affect transfer decisions and is intended for focused performance traces.
+pub struct StageUploadTrace {
+    origin: Instant,
+    events: [AtomicU64; STAGE_UPLOAD_EVENT_COUNT],
+}
+
+impl StageUploadTrace {
+    pub fn new(origin: Instant) -> Self {
+        Self {
+            origin,
+            events: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    pub fn mark(&self, event: StageUploadEvent) {
+        self.mark_at(event, Instant::now());
+    }
+
+    pub fn mark_at(&self, event: StageUploadEvent, at: Instant) {
+        let nanos = at
+            .saturating_duration_since(self.origin)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        self.events[event as usize].store(nanos.saturating_add(1), Ordering::Relaxed);
+    }
+
+    pub fn elapsed(&self, event: StageUploadEvent) -> Option<Duration> {
+        self.events[event as usize]
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .map(Duration::from_nanos)
+    }
 }
 
 // Advance the contiguous acknowledged prefix. WRITE replies may finish out
@@ -170,9 +229,9 @@ impl SftpClient {
         length: u64,
         upload: StageUpload<'_>,
     ) -> io::Result<bool> {
-        let (is_move, readback) = match upload {
-            StageUpload::Move { readback } => (true, readback),
-            StageUpload::Copy => (false, None),
+        let (is_move, readback, trace) = match upload {
+            StageUpload::Move { readback, trace } => (true, readback, trace),
+            StageUpload::Copy => (false, None, None),
         };
         // Flushing the mounted descriptor need not commit another server's
         // writes. Fall back before touching the input if we cannot sync them.
@@ -368,6 +427,9 @@ impl SftpClient {
         // reject an additional session channel.
         let (progress, gate) = is_move.then(|| tokio::sync::watch::channel(0_u64)).unzip();
         let wrote_any = is_move.then(|| Arc::new(AtomicBool::new(false)));
+        let upload_trace = trace;
+        let writeback_trace = trace;
+        let close_trace = trace;
         let upload_wrote_any = wrote_any.as_ref().map(Arc::clone);
         let upload = async move {
             let mut pending = BTreeMap::new();
@@ -454,12 +516,22 @@ impl SftpClient {
                     // All WRITE packets are already queued on this SFTP
                     // subsystem. Keep the final durability barrier in that
                     // request order, but overlap it with the remaining ACKs.
+                    if let Some(trace) = upload_trace {
+                        trace.mark(StageUploadEvent::FsyncStarted);
+                    }
                     self.0.reply(raw.fsync(id).await)?;
+                    if let Some(trace) = upload_trace {
+                        trace.mark(StageUploadEvent::FsyncFinished);
+                    }
                 }
                 Ok::<(), io::Error>(())
             };
             tokio::try_join!(drain, sync)?;
-            if self.0.reply(raw.fstat(id).await)?.attrs.size != Some(length) {
+            let attrs = self.0.reply(raw.fstat(id).await)?.attrs;
+            if let Some(trace) = upload_trace {
+                trace.mark(StageUploadEvent::FinalFstatFinished);
+            }
+            if attrs.size != Some(length) {
                 return Err(io::Error::other("SFTP stage length changed"));
             }
             Ok(())
@@ -499,6 +571,9 @@ impl SftpClient {
                                 end,
                             )
                             .await;
+                            if let Some(trace) = writeback_trace {
+                                trace.mark(StageUploadEvent::WritebackHintFinished);
+                            }
                             full_sync_seen |=
                                 hint == iris_platform_integration::copy::WritebackHint::FullSync;
                         }
@@ -531,12 +606,30 @@ impl SftpClient {
         // detached task while the caller renames the stage through the mount.
         let parallel_close = async {
             match parallel_handle.take() {
-                Some(reader) => reader.finish_transfer().await,
+                Some(reader) => {
+                    if let Some(trace) = close_trace {
+                        trace.mark(StageUploadEvent::ReadbackCloseStarted);
+                    }
+                    let result = reader.finish_transfer().await;
+                    if let Some(trace) = close_trace {
+                        trace.mark(StageUploadEvent::ReadbackCloseFinished);
+                    }
+                    result
+                }
                 None => Ok(()),
             }
         };
-        let (parallel_result, writer_result) =
-            tokio::join!(parallel_close, handle.finish_transfer());
+        let writer_close = async {
+            if let Some(trace) = close_trace {
+                trace.mark(StageUploadEvent::UploadCloseStarted);
+            }
+            let result = handle.finish_transfer().await;
+            if let Some(trace) = close_trace {
+                trace.mark(StageUploadEvent::UploadCloseFinished);
+            }
+            result
+        };
+        let (parallel_result, writer_result) = tokio::join!(parallel_close, writer_close);
         parallel_result?;
         transfer_result?;
         writer_result?;

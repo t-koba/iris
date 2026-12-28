@@ -323,7 +323,10 @@ async fn staged_move_skips_zero_ranges_without_changing_file_bytes() {
             &mut stage,
             Pin::<&mut &[u8]>::new(&mut input),
             payload.len() as u64,
-            StageUpload::Move { readback: None },
+            StageUpload::Move {
+                readback: None,
+                trace: None
+            },
         )
         .await
         .expect("staged move"));
@@ -355,7 +358,10 @@ async fn move_falls_back_before_writing_but_fails_after_rejected_sync() {
                 &mut stage,
                 Pin::<&mut &[u8]>::new(&mut input),
                 7,
-                StageUpload::Move { readback: None },
+                StageUpload::Move {
+                    readback: None,
+                    trace: None,
+                },
             )
             .await;
         if !advertise_sync {

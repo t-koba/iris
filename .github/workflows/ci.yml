@@ -589,7 +589,7 @@ jobs:
           (cd "$scratch" && cargo build --locked --release -p iris-remote-transport --example sftp_perf_transfer --target-dir target)
           export IRIS_PERF_SFTP_BASELINE="$scratch/target/release/examples/sftp_perf_transfer"
           set -o pipefail
-          bash ./scripts/perf-transfer-containers.sh | grep -E '^(fixture=|kind=sftp )' | tee sftp-rates.txt
+          bash ./scripts/perf-transfer-containers.sh | grep -E '^(fixture=|kind=sftp |trace=sftp_)' | tee sftp-rates.txt
           test "$(grep -c ' mapped_over_dev=' sftp-rates.txt)" -eq 8
 
       - name: Preserve matched SFTP rates separately from verbose fuzz logs

@@ -1,7 +1,9 @@
 //! Round-trip fixtures through an SSH server sharing the mounted stage directory.
 use blake3::Hasher;
 use iris_core_domain::types::read_handle::{file_buffer_capacity, ReadHandle, StageReadback};
-use iris_remote_transport::{SftpClient, SftpConnectionOptions, SshAuthKind, StageUpload};
+use iris_remote_transport::{
+    SftpClient, SftpConnectionOptions, SshAuthKind, StageUpload, StageUploadEvent, StageUploadTrace,
+};
 use std::{
     env,
     path::Path,
@@ -79,6 +81,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut bytes = 0;
         for (source, target, _) in &files {
             let length = source.metadata()?.len();
+            let trace =
+                (moving && length > 8 * 1024 * 1024).then(|| StageUploadTrace::new(started));
             let (source_hash, readback) = if moving {
                 let (sender, receiver) = tokio::sync::watch::channel(None);
                 (
@@ -93,6 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         expected: receiver,
                         length,
                         elapsed: None,
+                        trace: trace.as_ref(),
                     }),
                 )
             } else {
@@ -115,7 +120,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Pin::<&mut UploadInput>::new(&mut input),
                     length,
                     match readback.as_mut() {
-                        Some(r) => StageUpload::Move { readback: Some(r) },
+                        Some(r) => StageUpload::Move {
+                            readback: Some(r),
+                            trace: trace.as_ref(),
+                        },
                         None => StageUpload::Copy,
                     },
                 )
@@ -124,6 +132,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("mapped upload unavailable".into());
             }
             let finished = Instant::now();
+            if let (Some(trace), Some(eof)) = (trace.as_ref(), input.eof) {
+                trace.mark_at(StageUploadEvent::SourceEof, eof);
+            }
             let first = input.first_poll.ok_or("upload did not read input")?;
             phases.bind += first.duration_since(binding);
             let eof = input.eof.ok_or("missing upload EOF")?;
@@ -132,6 +143,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(observed) = readback {
                 phases.readback += observed.elapsed.ok_or("missing upload readback")?;
                 phases.sync(&writer).await?;
+            }
+            if let Some(trace) = trace.as_ref() {
+                println!(
+                    "trace=sftp_move_upload source_eof_ms={} fsync_started_ms={} fsync_finished_ms={} fstat_finished_ms={} writeback_hint_finished_ms={} readback_started_ms={} readback_finished_ms={} readback_close_started_ms={} readback_close_finished_ms={} upload_close_started_ms={} upload_close_finished_ms={} returned_ms={:.3}",
+                    trace_ms(trace, StageUploadEvent::SourceEof),
+                    trace_ms(trace, StageUploadEvent::FsyncStarted),
+                    trace_ms(trace, StageUploadEvent::FsyncFinished),
+                    trace_ms(trace, StageUploadEvent::FinalFstatFinished),
+                    trace_ms(trace, StageUploadEvent::WritebackHintFinished),
+                    trace_ms(trace, StageUploadEvent::ReadbackStarted),
+                    trace_ms(trace, StageUploadEvent::ReadbackFinished),
+                    trace_ms(trace, StageUploadEvent::ReadbackCloseStarted),
+                    trace_ms(trace, StageUploadEvent::ReadbackCloseFinished),
+                    trace_ms(trace, StageUploadEvent::UploadCloseStarted),
+                    trace_ms(trace, StageUploadEvent::UploadCloseFinished),
+                    finished.duration_since(started).as_secs_f64() * 1000.0,
+                );
             }
             drop(writer);
             if stage.metadata()?.len() != length {
@@ -308,14 +336,15 @@ impl AsyncRead for UploadInput {
     }
 }
 
-struct Readback {
+struct Readback<'a> {
     expected: tokio::sync::watch::Receiver<Option<blake3::Hash>>,
     length: u64,
     elapsed: Option<Duration>,
+    trace: Option<&'a StageUploadTrace>,
 }
 
 #[async_trait::async_trait]
-impl StageReadback for Readback {
+impl StageReadback for Readback<'_> {
     async fn verify(
         &mut self,
         _: &tokio::fs::File,
@@ -324,6 +353,9 @@ impl StageReadback for Readback {
         use tokio::io::AsyncReadExt;
 
         let start = Instant::now();
+        if let Some(trace) = self.trace {
+            trace.mark(StageUploadEvent::ReadbackStarted);
+        }
         let mut hasher = Hasher::new();
         let mut buffer = vec![0; 256 * 1024];
         let mut bytes = 0_u64;
@@ -359,8 +391,18 @@ impl StageReadback for Readback {
             return Err(std::io::Error::other("move readback verification failed"));
         }
         self.elapsed = Some(start.elapsed());
+        if let Some(trace) = self.trace {
+            trace.mark(StageUploadEvent::ReadbackFinished);
+        }
         Ok(())
     }
+}
+
+fn trace_ms(trace: &StageUploadTrace, event: StageUploadEvent) -> String {
+    trace
+        .elapsed(event)
+        .map(|elapsed| format!("{:.3}", elapsed.as_secs_f64() * 1000.0))
+        .unwrap_or_else(|| "-".to_owned())
 }
 
 fn check_download(observed: Hasher, path: &Path, length: u64) -> std::io::Result<()> {

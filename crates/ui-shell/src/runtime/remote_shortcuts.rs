@@ -65,7 +65,10 @@ impl iris_backends::localfs::adapter::StageTransport for Upload {
             return Ok(false);
         };
         let upload = if self.retained_move || readback.is_some() {
-            StageUpload::Move { readback }
+            StageUpload::Move {
+                readback,
+                trace: None,
+            }
         } else {
             StageUpload::Copy
         };

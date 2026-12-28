@@ -468,6 +468,7 @@ async fn mapped_move_binds_parallel_readback_before_payload() {
             payload.len() as u64,
             StageUpload::Move {
                 readback: Some(&mut readback),
+                trace: None,
             },
         )
         .await
