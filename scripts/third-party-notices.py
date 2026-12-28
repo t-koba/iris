@@ -38,7 +38,8 @@ def sha256(data: bytes) -> str:
 
 def pinned_license_path(digest: str) -> Path:
     path = LICENSES_DIR / f"{digest}.txt"
-    require(path.is_file() and not path.is_symlink()
+    require(LICENSES_DIR.is_dir() and not LICENSES_DIR.is_symlink()
+            and path.is_file() and not path.is_symlink()
             and sha256(path.read_bytes()) == digest,
             "pinned local license text is missing or changed: " + digest)
     return path
@@ -58,7 +59,7 @@ def accepted_licenses() -> list[str]:
 
 def load_crate_config() -> dict:
     config = json.loads(CRATE_CONFIG.read_text(encoding="utf-8"))
-    require(isinstance(config, dict) and config.get("schema") == 2
+    require(isinstance(config, dict) and config.get("schema") == 3
             and all(isinstance(config.get(key), list)
                     for key in ("clarifications", "public_dedications", "unresolved")),
             "invalid Cargo license resolution policy")
@@ -71,12 +72,24 @@ def load_crate_config() -> dict:
     for row in config["clarifications"]:
         require(isinstance(row, dict) and set(row) - {"inherited_sha256", "required_feature"} == {
             "package", "version", "targets", "repository", "package_commit", "registry_checksum",
-            "source_commit", "file", "sha256", "license_id", "declared_expression", "source_note"
+            "source_commit", "file", "sha256", "license_id", "declared_expression", "source_note",
+            "source_kind", "package_file"
         }, "invalid pinned Cargo license clarification")
         require(all(isinstance(row[key], str) and row[key].strip()
                     for key in ("package", "version", "repository", "registry_checksum", "source_commit",
-                                "file", "sha256", "license_id", "declared_expression"))
+                                "file", "sha256", "license_id", "declared_expression", "source_kind"))
                 and isinstance(row["source_note"], str), "incomplete Cargo license clarification")
+        require(row["source_kind"] in ("package-file", "pinned-local")
+                and (row["package_file"] is None or isinstance(row["package_file"], str)),
+                "invalid Cargo clarification source kind")
+        if row["source_kind"] == "package-file":
+            require(isinstance(row["package_file"], str)
+                    and row["package_commit"] == row["source_commit"],
+                    "packaged Cargo license file lacks an exact source pin")
+            safe_artifact_path(row["package_file"])
+        else:
+            require(row["package_file"] is None,
+                    "local Cargo license pin cannot name a package file")
         require(row["package_commit"] is None or isinstance(row["package_commit"], str),
                 "invalid Cargo package commit")
         require(isinstance(row["targets"], list) and row["targets"]
@@ -181,15 +194,6 @@ def verify_resolution_package(row: dict, catalog: dict,
     root = package_root(package)
     require(root.is_dir() and not root.is_symlink(),
             f"Cargo license resolution source is unavailable: {row['package']} {row['version']}")
-    # A clarification can select one of several shipped licenses. In that
-    # case the selected file must agree with the exact pinned local text.
-    if any(is_license_filename(path.name) for path in root.iterdir()):
-        selected = root / Path(row["file"]).name if "file" in row else None
-        require(selected is not None and is_license_filename(selected.name)
-                and selected.is_file() and not selected.is_symlink()
-                and row["source_commit"] == row["package_commit"]
-                and sha256(selected.read_bytes().replace(b"\r\n", b"\n")) == row["sha256"],
-                f"packaged license differs from pinned source: {row['package']} {row['version']}")
     vcs_path = root / ".cargo_vcs_info.json"
     if row["package_commit"] is None:
         require(not vcs_path.exists(),
@@ -203,11 +207,18 @@ def verify_resolution_package(row: dict, catalog: dict,
             raise ValueError(f"invalid Cargo package VCS pin: {row['package']} {row['version']}") from error
         require(vcs.get("git", {}).get("sha1") == row["package_commit"],
                 f"Cargo package commit changed: {row['package']} {row['version']}")
+    if "source_kind" in row:
+        if row["source_kind"] == "package-file":
+            selected = package_license_path(root, row["package_file"])
+            require(sha256(selected.read_bytes()) == row["sha256"],
+                    f"packaged license differs from pinned source: {row['package']} {row['version']}")
+        else:
+            pinned_license_path(row["sha256"])
     return package
 
 
 def target_clarifications(target: str, catalog: dict) -> list[dict]:
-    """Bind pinned local license text to Cargo.lock and the published crate source pin."""
+    """Bind package or local license text to Cargo.lock and the published crate source pin."""
     config = load_crate_config()
     checksums = cargo_lock_checksums()
     result = []
@@ -221,6 +232,7 @@ def target_clarifications(target: str, catalog: dict) -> list[dict]:
             "repository": row["repository"], "package_commit": row["package_commit"],
             "registry_checksum": row["registry_checksum"], "source_commit": row["source_commit"],
             "file": row["file"], "sha256": row["sha256"], "source_note": row["source_note"],
+            "source_kind": row["source_kind"], "package_file": row["package_file"],
             "inherited_sha256": row.get("inherited_sha256"),
         })
     return result
@@ -253,7 +265,7 @@ def target_unresolved(target: str, tree_output: str) -> list[dict]:
 
 
 def cargo_about_config(target: str, tree_output: str) -> str:
-    """Generate cargo-about policy with exact, hash-pinned local license files."""
+    """Generate cargo-about policy from exact package or local license files."""
     accepted = json.dumps(accepted_licenses(), ensure_ascii=True)
     target_value = json.dumps([target], ensure_ascii=True)
     lines = [
@@ -286,21 +298,23 @@ def cargo_about_config(target: str, tree_output: str) -> str:
         f"{row['package']} {row['version']}: {row['reason']}" for row in unresolved))
     grouped = {}
     for row in clarifications:
-        signature = (row["license_id"], row["source_commit"], row["file"], row["sha256"])
+        source_path = row["package_file"] if row["source_kind"] == "package-file" else None
+        signature = (row["license_id"], row["source_kind"], source_path, row["sha256"])
         existing = grouped.setdefault(row["package"], signature)
         require(existing == signature,
-                f"conflicting pinned local license sources for {row['package']}")
+                f"conflicting pinned license sources for {row['package']}")
     # cargo-about applies a clarification by crate name, not by version.
     pinned = {(row["package"], row["version"]) for row in clarifications}
     for name, version, is_path in tree_ids:
         require(name not in grouped or (not is_path and (name, version) in pinned),
                 f"Cargo clarification would cover an unpinned package: {name} {version}")
-    for crate, (license_id, _source_commit, _file, digest) in sorted(grouped.items()):
+    for crate, (license_id, source_kind, package_file, digest) in sorted(grouped.items()):
+        path = package_file if source_kind == "package-file" else str(pinned_license_path(digest))
         lines.extend((
             f"[{crate}.clarify]",
             f"license = {json.dumps(license_id, ensure_ascii=True)}",
             f"[[{crate}.clarify.files]]",
-            f"path = {json.dumps(str(pinned_license_path(digest)), ensure_ascii=True)}",
+            f"path = {json.dumps(path, ensure_ascii=True)}",
             f"checksum = {json.dumps(digest, ensure_ascii=True)}",
         ))
     return "\n".join(lines) + "\n"
@@ -643,7 +657,8 @@ def parse_about_data(data: dict, target: str, tree_output: str, about_stderr: st
     packages = sorted(reported.values(), key=lambda row: (row["name"].casefold(), row["version"], row["id"]))
     package_ids = set(reported)
     package_license_ids = {package_id: set() for package_id in package_ids}
-    pinned = {(item["package_id"], item["license_id"], item["sha256"]) for item in clarifications}
+    pinned = {(item["package_id"], item["license_id"], item["sha256"]): item["source_kind"]
+              for item in clarifications}
     texts = {}
 
     def record(row, kind, members):
@@ -683,13 +698,16 @@ def parse_about_data(data: dict, target: str, tree_output: str, about_stderr: st
         # which may even belong to an excluded package. Never read that path.
         data = text.encode()
         digest = sha256(data)
-        kind = "package-file"
+        kinds = {pinned[(key, license_id, digest)] for key in members
+                 if (key, license_id, digest) in pinned}
+        require(len(kinds) <= 1, f"conflicting license sources for {license_id}")
+        kind = next(iter(kinds), "package-file")
         for key in sorted(members):
             package = reported[key]
             label = f"{package['name']} {package['version']}"
             if (key, license_id, digest) in pinned:
-                kind = "pinned-local"
-            elif row.get("source_path") is None:
+                continue
+            if row.get("source_path") is None:
                 if (license_id in policy["cargo_public_dedication_licenses"]
                         and key in public_by_id and public_by_id[key]["license_id"] == license_id
                         and package["declared_license"] == license_id):
@@ -750,6 +768,15 @@ def safe_artifact_path(value: str) -> str:
             and all(part not in ("", ".", "..") for part in path.parts),
             "unsafe third-party notice artifact path")
     return path.as_posix()
+
+
+def package_license_path(root: Path, value: str) -> Path:
+    path = root
+    for part in PurePosixPath(safe_artifact_path(value)).parts:
+        path = path / part
+        require(not path.is_symlink(), "packaged license path contains a symlink")
+    require(path.is_file(), "packaged license file is missing")
+    return path
 
 
 def render(data: dict, target: str, tree_output: str, about_stderr: str = "") -> tuple[bytes, dict]:
@@ -823,7 +850,7 @@ def render(data: dict, target: str, tree_output: str, about_stderr: str = "") ->
         "clarifications": [
             {key: row[key] for key in ("package_id", "name", "version", "declared_expression", "license_id",
                                        "repository", "package_commit", "registry_checksum", "source_commit",
-                                       "file", "sha256", "source_note")}
+                                       "file", "sha256", "source_note", "source_kind", "package_file")}
             for row in clarifications
         ],
         "public_dedications": [

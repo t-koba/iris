@@ -381,7 +381,7 @@ def cargo_notices(record, graph, policy, platform):
                 require(package_id in expected, "license text is attributed outside the runtime Cargo graph")
                 license_packages[package_id].add(license_text["id"])
         crate_config = load_json(ROOT / "packaging/third-party-notices/crates.json", 65536)
-        require(isinstance(crate_config, dict) and crate_config.get("schema") == 2
+        require(isinstance(crate_config, dict) and crate_config.get("schema") == 3
                 and all(isinstance(crate_config.get(key), list)
                         for key in ("clarifications", "public_dedications", "unresolved")),
                 "invalid Cargo license resolution policy")
@@ -397,7 +397,8 @@ def cargo_notices(record, graph, policy, platform):
         for clarification in clarifications:
             require(isinstance(clarification, dict) and set(clarification) == {
                 "package_id", "name", "version", "declared_expression", "license_id", "repository",
-                "package_commit", "registry_checksum", "source_commit", "file", "sha256", "source_note"
+                "package_commit", "registry_checksum", "source_commit", "file", "sha256", "source_note",
+                "source_kind", "package_file"
             } and (clarification.get("name"), clarification.get("version")) in configured_by_name,
                 "invalid clarified Cargo dependency evidence")
             source = configured_by_name[(clarification["name"], clarification["version"])]
@@ -416,8 +417,10 @@ def cargo_notices(record, graph, policy, platform):
                     and clarification["file"] == source["file"]
                     and clarification["sha256"] == source["sha256"]
                     and clarification["source_note"] == source["source_note"]
+                    and clarification["source_kind"] == source["source_kind"]
+                    and clarification["package_file"] == source["package_file"]
                     and clarification["license_id"] in package_by_id[clarification["package_id"]]["license_ids"],
-                    "Cargo clarification differs from its pinned local source or resolved package")
+                    "Cargo clarification differs from its pinned package/local source or resolved package")
             if feature := source.get("required_feature"):
                 require(feature in graph_packages[clarification["package_id"]]["features"],
                         f"{source['package']} clarification requires feature {feature}")

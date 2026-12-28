@@ -66,7 +66,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.addCleanup(self.root_patch.stop)
         self.crate_config = self.root / "crates.json"
         self.crate_config.write_text(json.dumps({
-            "schema": 2, "clarifications": [], "public_dedications": [], "unresolved": [],
+            "schema": 3, "clarifications": [], "public_dedications": [], "unresolved": [],
         }), encoding="utf-8")
         self.crate_patch = patch.object(notices, "CRATE_CONFIG", self.crate_config)
         self.crate_patch.start()
@@ -155,7 +155,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.package.update(license="CC0-1.0", repository="https://github.com/example/alpha")
         self.data["licenses"][0].update(
             id="CC0-1.0", text="CC0 dedication text\n", source_path=None)
-        self.crate_config.write_text(json.dumps({"schema": 2, "clarifications": [],
+        self.crate_config.write_text(json.dumps({"schema": 3, "clarifications": [],
             "public_dedications": [{
                 "package": "alpha", "version": "1.0.0", "targets": [TARGET],
                 "repository": "https://github.com/example/alpha", "package_commit": None,
@@ -199,7 +199,7 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.package.update(repository="https://github.com/example/alpha")
         (self.package_root / ".cargo_vcs_info.json").write_text(
             json.dumps({"git": {"sha1": commit}}), encoding="utf-8")
-        self.crate_config.write_text(json.dumps({"schema": 2, "clarifications": [],
+        self.crate_config.write_text(json.dumps({"schema": 3, "clarifications": [],
             "public_dedications": [], "unresolved": [{
                 "package": "alpha", "version": "1.0.0", "targets": [TARGET],
                 "repository": "https://github.com/example/alpha", "package_commit": commit,
@@ -328,12 +328,13 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             json.dumps({"git": {"sha1": commit}, "path_in_vcs": "alpha"}), encoding="utf-8")
         self.package.update(repository=repository, license="Apache-2.0  OR  MIT")
         source_commit = "c" * 40
-        config = {"schema": 2, "clarifications": [{
+        config = {"schema": 3, "clarifications": [{
             "package": "alpha", "version": "1.0.0", "declared_expression": "Apache-2.0 OR MIT",
             "license_id": "Apache-2.0", "targets": [target], "repository": repository,
             "package_commit": commit, "registry_checksum": self.registry_checksum,
             "source_commit": source_commit, "source_note": "later license source", "required_feature": "std",
             "file": "alpha/LICENSE-APACHE", "sha256": source_sha,
+            "source_kind": "pinned-local", "package_file": None,
         }], "public_dedications": [], "unresolved": []}
         self.crate_config.write_text(json.dumps(config), encoding="utf-8")
         self.data["licenses"] = [{
@@ -368,15 +369,44 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             notices.parse_about_data(self.data, target, self.tree_output)
         del pin["inherited_sha256"]
 
-        # Selecting a shipped alternative requires agreement with its VCS pin.
-        selected = package_root / "LICENSE-APACHE"
-        selected.write_bytes(source_text.replace("\n", "\r\n").encode())
-        config["clarifications"][0]["source_commit"] = commit
+
+    def test_packaged_clarification_uses_exact_resolved_file(self):
+        target = "aarch64-apple-darwin"
+        text = "Apache license from resolved package\r\nCopyright alpha\r\n"
+        path = self.package_root / "LICENSE-APACHE"
+        path.write_bytes(text.encode())
+        digest = notices.sha256(path.read_bytes())
+        commit = "a" * 40
+        repository = "https://github.com/example/alpha"
+        (self.package_root / ".cargo_vcs_info.json").write_text(
+            json.dumps({"git": {"sha1": commit}}), encoding="utf-8")
+        self.package.update(repository=repository, license="Apache-2.0 OR MIT")
+        config = {"schema": 3, "clarifications": [{
+            "package": "alpha", "version": "1.0.0", "declared_expression": "Apache-2.0 OR MIT",
+            "license_id": "Apache-2.0", "targets": [target], "repository": repository,
+            "package_commit": commit, "registry_checksum": self.registry_checksum,
+            "source_commit": commit, "source_note": "Use the exact packaged license bytes.",
+            "file": "alpha/LICENSE-APACHE", "sha256": digest,
+            "source_kind": "package-file", "package_file": "LICENSE-APACHE",
+        }], "public_dedications": [], "unresolved": []}
         self.crate_config.write_text(json.dumps(config), encoding="utf-8")
-        notices.parse_about_data(self.data, target, self.tree_output)
-        selected.write_bytes(b"different terms")
-        with self.assertRaisesRegex(ValueError, "packaged license differs"):
-            notices.parse_about_data(self.data, target, self.tree_output)
+        output = notices.cargo_about_config(target, self.tree_output)
+        parsed = tomllib.loads(output)
+        self.assertEqual(parsed["alpha"]["clarify"]["files"][0], {
+            "path": "LICENSE-APACHE", "checksum": digest,
+        })
+        self.data["licenses"] = [{
+            "id": "Apache-2.0", "text": text, "source_path": "LICENSE-APACHE",
+            "used_by": [{"crate": {"id": self.package_id, "name": "alpha", "version": "1.0.0"}}],
+        }]
+        packages, license_texts, clarifications, _, _ = notices.parse_about_data(
+            self.data, target, self.tree_output)
+        self.assertEqual(license_texts[0]["source_kind"], "package-file")
+        self.assertEqual(clarifications[0]["source_kind"], "package-file")
+        self.assertEqual(clarifications[0]["package_file"], "LICENSE-APACHE")
+        path.write_bytes(b"changed package license")
+        with self.assertRaisesRegex(ValueError, "packaged license differs from pinned source"):
+            notices.target_clarifications(target, self.catalog)
 
     def test_local_clarification_refuses_changed_published_commit(self):
         target = "aarch64-apple-darwin"
@@ -385,12 +415,12 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             json.dumps({"git": {"sha1": "b" * 40}}), encoding="utf-8")
         self.package["repository"] = "https://github.com/example/alpha"
         self.package["license"] = "Apache-2.0 OR MIT"
-        self.crate_config.write_text(json.dumps({"schema": 2, "clarifications": [{
+        self.crate_config.write_text(json.dumps({"schema": 3, "clarifications": [{
             "package": "alpha", "version": "1.0.0", "declared_expression": "Apache-2.0 OR MIT",
             "license_id": "Apache-2.0", "targets": [target], "repository": self.package["repository"],
             "package_commit": "a" * 40, "registry_checksum": self.registry_checksum,
             "source_commit": "a" * 40, "source_note": "", "file": "alpha/LICENSE-APACHE",
-            "sha256": "c" * 64,
+            "sha256": "c" * 64, "source_kind": "pinned-local", "package_file": None,
         }], "public_dedications": [], "unresolved": []}), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "Cargo package commit changed"):
             notices.target_clarifications(target, self.catalog)
@@ -434,7 +464,8 @@ class ThirdPartyNoticesTests(unittest.TestCase):
     def test_every_pinned_clarification_has_verified_local_text(self):
         repo = SCRIPT.parent.parent
         config = json.loads((repo / "packaging/third-party-notices/crates.json").read_text(encoding="utf-8"))
-        digests = {row["sha256"] for row in config["clarifications"]}
+        digests = {row["sha256"] for row in config["clarifications"]
+                   if row["source_kind"] == "pinned-local"}
         self.assertTrue(digests)
         with patch.object(notices, "LICENSES_DIR", repo / "packaging/third-party-notices/licenses"):
             for digest in digests:
@@ -452,9 +483,10 @@ class ThirdPartyNoticesTests(unittest.TestCase):
             "repository": "https://github.com/example/alpha", "package_commit": "a" * 40,
             "registry_checksum": self.registry_checksum, "source_commit": "a" * 40,
             "file": "alpha/LICENSE", "sha256": "c" * 64, "license_id": "MIT",
-            "declared_expression": "MIT", "source_note": "",
+            "declared_expression": "MIT", "source_note": "", "source_kind": "pinned-local",
+            "package_file": None,
         }
-        self.crate_config.write_text(json.dumps({"schema": 2, "clarifications": [row],
+        self.crate_config.write_text(json.dumps({"schema": 3, "clarifications": [row],
                                                  "public_dedications": [], "unresolved": []}),
                                     encoding="utf-8")
         root_only = f"iris-ui-shell v0.4.0 ({self.root_package['manifest_path']})|\n"

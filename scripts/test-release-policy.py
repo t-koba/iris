@@ -66,11 +66,12 @@ def report(platform="linux", license_id="MIT OR Apache-2.0"):
             repository=row["repository"], package_commit=row["package_commit"],
             registry_checksum=row["registry_checksum"], source_commit=row["source_commit"],
             file=row["file"], sha256=row["sha256"], source_note=row["source_note"],
+            source_kind=row["source_kind"], package_file=row["package_file"],
         ))
         notice_packages.append(dict(id=package_id, name=row["package"], version=row["version"],
                                     declared_license=row["declared_expression"], license_ids=[row["license_id"]]))
         licenses.append(dict(id=row["license_id"], sha256=row["sha256"], source_sha256=row["sha256"],
-                             source_kind="pinned-local", package_ids=[package_id]))
+                             source_kind=row["source_kind"], package_ids=[package_id]))
         if inherited := row.get("inherited_sha256"):
             licenses.append(dict(id=row["license_id"], sha256=inherited, source_sha256=inherited,
                                  source_kind="package-file", package_ids=[package_id]))

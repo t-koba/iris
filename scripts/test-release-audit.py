@@ -50,7 +50,7 @@ def synthetic_cargo_notice_manifest(metadata, target, stage, artifact):
         if resolved:
             license_ids = [resolved["license_id"]]
             digest = resolved["sha256"]
-            source_kind = "pinned-local"
+            source_kind = resolved["source_kind"]
             source_digest = digest
             clarifications.append(dict(
                 package_id=source["id"], name=source["name"], version=source["version"],
@@ -58,6 +58,7 @@ def synthetic_cargo_notice_manifest(metadata, target, stage, artifact):
                 repository=resolved["repository"], package_commit=resolved["package_commit"],
                 registry_checksum=resolved["registry_checksum"], source_commit=resolved["source_commit"],
                 file=resolved["file"], sha256=digest, source_note=resolved["source_note"],
+                source_kind=resolved["source_kind"], package_file=resolved["package_file"],
             ))
             if inherited := resolved.get("inherited_sha256"):
                 licenses.append(dict(id=resolved["license_id"], sha256=inherited, source_sha256=inherited,

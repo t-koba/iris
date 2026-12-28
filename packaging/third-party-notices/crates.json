@@ -1,5 +1,5 @@
 {
-  "schema": 2,
+  "schema": 3,
   "clarifications": [
     {
       "package": "alloc-stdlib",
@@ -17,7 +17,9 @@
       "sha256": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae",
       "license_id": "BSD-3-Clause",
       "declared_expression": "BSD-3-Clause",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "base64-simd",
@@ -35,7 +37,9 @@
       "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "block2",
@@ -52,7 +56,9 @@
       "file": "LICENSE-MIT.txt",
       "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
       "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
-      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826).",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "block2",
@@ -69,7 +75,9 @@
       "file": "LICENSE-MIT.txt",
       "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
       "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
-      "source_note": "LICENSE.md at the package revision offers MIT. Preserve Sheldon’s LICENSE.txt from 757cd841d0293341dbefd9b99d7548dec244ffde, replaced by the licensing explanation in cfb19922. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+      "source_note": "LICENSE.md at the package revision offers MIT. Preserve Sheldon’s LICENSE.txt from 757cd841d0293341dbefd9b99d7548dec244ffde, replaced by the licensing explanation in cfb19922. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826).",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "clipboard-win",
@@ -85,7 +93,9 @@
       "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
       "license_id": "BSL-1.0",
       "declared_expression": "BSL-1.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "dispatch2",
@@ -101,7 +111,9 @@
       "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
       "file": "LICENSE-APACHE.txt",
       "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
-      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root.",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "dpi",
@@ -120,7 +132,9 @@
       "license_id": "Apache-2.0",
       "declared_expression": "Apache-2.0 AND MIT",
       "required_feature": "std",
-      "source_note": "dpi/README.md and the cfg on mod libm in dpi/src/lib.rs: std excludes the MIT-only math code. The packaged LICENSE matches the repository root LICENSE targeted by dpi/LICENSE."
+      "source_note": "dpi/README.md and the cfg on mod libm in dpi/src/lib.rs: std excludes the MIT-only math code. The packaged LICENSE matches the repository root LICENSE targeted by dpi/LICENSE.",
+      "source_kind": "package-file",
+      "package_file": "LICENSE"
     },
     {
       "package": "fluent-langneg",
@@ -138,7 +152,9 @@
       "sha256": "016fcc02048817d628b04b140c54db290fd9d29a5e8a55b77871194e810716ac",
       "license_id": "MIT",
       "declared_expression": "Apache-2.0 OR MIT",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "glow",
@@ -154,8 +170,10 @@
       "declared_expression": "MIT OR Apache-2.0 OR Zlib",
       "source_commit": "83c7b9b59ec4b26942801b3d0164db6d396a8c74",
       "file": "LICENSE-APACHE",
-      "sha256": "769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb",
-      "source_note": "The packaged README explicitly offers Apache-2.0 as an alternative to MIT. LICENSE-APACHE matches this revision after CRLF normalization. Section 4 requires the license copy for binary redistribution; the crate ships no NOTICE."
+      "sha256": "b8601fc79bdf8d8088f0938bea861ffc63ed0eebbedf25f44ab2cf2e85bd7edc",
+      "source_note": "The package ships LICENSE-APACHE with CRLF line endings. Pin the exact package bytes and preserve them in notices; Section 4 requires the license copy for binary redistribution.",
+      "source_kind": "package-file",
+      "package_file": "LICENSE-APACHE"
     },
     {
       "package": "gpu-alloc",
@@ -172,7 +190,9 @@
       "sha256": "f774bf68151714985324d90adbd59e8f271b7ba518608d871b6ba16464692879",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "gpu-alloc-types",
@@ -189,7 +209,9 @@
       "sha256": "f774bf68151714985324d90adbd59e8f271b7ba518608d871b6ba16464692879",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "gpu-descriptor",
@@ -206,7 +228,9 @@
       "sha256": "5226e27d5fbc683db56c52853cdb9d15b69abadb525a60f95c862c2dbd77cdc8",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "gpu-descriptor-types",
@@ -223,7 +247,9 @@
       "sha256": "5226e27d5fbc683db56c52853cdb9d15b69abadb525a60f95c862c2dbd77cdc8",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "iced_core",
@@ -241,7 +267,9 @@
       "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "iced_debug",
@@ -259,7 +287,9 @@
       "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "iced_futures",
@@ -277,7 +307,9 @@
       "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "iced_graphics",
@@ -295,7 +327,9 @@
       "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "iced_program",
@@ -313,7 +347,9 @@
       "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "iced_renderer",
@@ -331,7 +367,9 @@
       "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "iced_runtime",
@@ -349,7 +387,9 @@
       "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "iced_tiny_skia",
@@ -367,7 +407,9 @@
       "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "source_note": "Repository MIT license at pinned Iced commit 3997291f; the published crate source commit does not contain a root license file."
+      "source_note": "Repository MIT license at pinned Iced commit 3997291f; the published crate source commit does not contain a root license file.",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "iced_wgpu",
@@ -385,7 +427,9 @@
       "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "iced_widget",
@@ -403,7 +447,9 @@
       "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "iced_winit",
@@ -421,7 +467,9 @@
       "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "intl_pluralrules",
@@ -439,7 +487,9 @@
       "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
       "license_id": "Apache-2.0",
       "declared_expression": "Apache-2.0 OR MIT",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "j2k-core",
@@ -457,7 +507,9 @@
       "sha256": "86399c5eecf50b53bf582e0cd3345bb3070b8751848cdf0b4f7edf982eea37b4",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "jxr",
@@ -475,7 +527,9 @@
       "sha256": "80d156ccd3ea6f74ce8846c83279d5029fd3c370c8fded6059d3ee52dd425477",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "jxr-core",
@@ -493,7 +547,9 @@
       "sha256": "80d156ccd3ea6f74ce8846c83279d5029fd3c370c8fded6059d3ee52dd425477",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "jxr-math",
@@ -511,7 +567,9 @@
       "sha256": "80d156ccd3ea6f74ce8846c83279d5029fd3c370c8fded6059d3ee52dd425477",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "jxr-native",
@@ -529,7 +587,9 @@
       "sha256": "80d156ccd3ea6f74ce8846c83279d5029fd3c370c8fded6059d3ee52dd425477",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "libm",
@@ -547,7 +607,9 @@
       "sha256": "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "source_note": "LICENSE.txt grants MIT for the whole crate. Preserve the complete file including contribution terms and musl credits; source headers supply the additional math routine notices."
+      "source_note": "LICENSE.txt grants MIT for the whole crate. Preserve the complete file including contribution terms and musl credits; source headers supply the additional math routine notices.",
+      "source_kind": "package-file",
+      "package_file": "LICENSE.txt"
     },
     {
       "package": "lyon",
@@ -565,7 +627,9 @@
       "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "lyon_algorithms",
@@ -583,7 +647,9 @@
       "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "lyon_geom",
@@ -601,7 +667,9 @@
       "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "lyon_path",
@@ -619,7 +687,9 @@
       "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "lyon_tessellation",
@@ -637,7 +707,9 @@
       "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "malloc_buf",
@@ -653,7 +725,9 @@
       "source_commit": "d9a3e539642bd90e07df458d226b19cdfa606863",
       "file": "LICENSE",
       "sha256": "aced7b57e474a63edb5a724954222bf7659c01ceef0e648a03af799582991db7",
-      "source_note": "The crate predates Cargo VCS metadata. Its sole source file src/lib.rs matches a7811e5f4c6f9685dd57ad9bfe34e9bf6b0ba4f9 (0.0.6, MIT) byte for byte. Steven Sheldon authored all commits through that release and merged upstream PR #3 adding this notice in response to an attribution request specifically for use via objc, which depends on malloc_buf 0.0.x."
+      "source_note": "The crate predates Cargo VCS metadata. Its sole source file src/lib.rs matches a7811e5f4c6f9685dd57ad9bfe34e9bf6b0ba4f9 (0.0.6, MIT) byte for byte. Steven Sheldon authored all commits through that release and merged upstream PR #3 adding this notice in response to an attribution request specifically for use via objc, which depends on malloc_buf 0.0.x.",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc-sys",
@@ -670,7 +744,9 @@
       "file": "LICENSE-MIT.txt",
       "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
       "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
-      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826).",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2",
@@ -687,7 +763,9 @@
       "file": "LICENSE-MIT.txt",
       "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
       "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
-      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826).",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2",
@@ -704,7 +782,9 @@
       "file": "LICENSE-MIT.txt",
       "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
       "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
-      "source_note": "LICENSE.md at the package revision offers MIT. Preserve Sheldon’s LICENSE.txt from 757cd841d0293341dbefd9b99d7548dec244ffde, replaced by the licensing explanation in cfb19922. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+      "source_note": "LICENSE.md at the package revision offers MIT. Preserve Sheldon’s LICENSE.txt from 757cd841d0293341dbefd9b99d7548dec244ffde, replaced by the licensing explanation in cfb19922. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826).",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2-app-kit",
@@ -721,7 +801,9 @@
       "file": "LICENSE-MIT.txt",
       "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
       "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
-      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826).",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2-app-kit",
@@ -738,7 +820,9 @@
       "file": "LICENSE-MIT.txt",
       "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
       "source_note": "LICENSE.md at the package revision offers MIT. Preserve Sheldon’s LICENSE.txt from 757cd841d0293341dbefd9b99d7548dec244ffde, replaced by the licensing explanation in cfb19922. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826).",
-      "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
+      "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2-cloud-kit",
@@ -754,7 +838,9 @@
       "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
       "file": "LICENSE-APACHE.txt",
       "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
-      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root.",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2-core-data",
@@ -770,7 +856,9 @@
       "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
       "file": "LICENSE-APACHE.txt",
       "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
-      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root.",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2-core-foundation",
@@ -786,7 +874,9 @@
       "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
       "file": "LICENSE-APACHE.txt",
       "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
-      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root.",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2-core-graphics",
@@ -802,7 +892,9 @@
       "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
       "file": "LICENSE-APACHE.txt",
       "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
-      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root.",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2-core-image",
@@ -818,7 +910,9 @@
       "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
       "file": "LICENSE-APACHE.txt",
       "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
-      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root.",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2-core-services",
@@ -834,7 +928,9 @@
       "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
       "file": "LICENSE-APACHE.txt",
       "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
-      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root.",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2-core-text",
@@ -850,7 +946,9 @@
       "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
       "file": "LICENSE-APACHE.txt",
       "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
-      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root.",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2-core-video",
@@ -866,7 +964,9 @@
       "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
       "file": "LICENSE-APACHE.txt",
       "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
-      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root.",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2-encode",
@@ -883,7 +983,9 @@
       "file": "LICENSE-MIT.txt",
       "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
       "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
-      "source_note": "LICENSE.md at the package revision offers MIT. Preserve Sheldon’s LICENSE.txt from 757cd841d0293341dbefd9b99d7548dec244ffde, replaced by the licensing explanation in cfb19922. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+      "source_note": "LICENSE.md at the package revision offers MIT. Preserve Sheldon’s LICENSE.txt from 757cd841d0293341dbefd9b99d7548dec244ffde, replaced by the licensing explanation in cfb19922. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826).",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2-foundation",
@@ -900,7 +1002,9 @@
       "file": "LICENSE-MIT.txt",
       "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
       "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
-      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+      "source_note": "The package revision carries Sheldon’s MIT LICENSE.txt. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826).",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2-foundation",
@@ -917,7 +1021,9 @@
       "file": "LICENSE-MIT.txt",
       "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
       "inherited_sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
-      "source_note": "LICENSE.md at the package revision offers MIT. Preserve Sheldon’s LICENSE.txt from 757cd841d0293341dbefd9b99d7548dec244ffde, replaced by the licensing explanation in cfb19922. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826)."
+      "source_note": "LICENSE.md at the package revision offers MIT. Preserve Sheldon’s LICENSE.txt from 757cd841d0293341dbefd9b99d7548dec244ffde, replaced by the licensing explanation in cfb19922. Its exact bytes also ship in objc 0.2.7. Include Marquart’s subsequent upstream notice in addition, not as a replacement (objc2 #826).",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "objc2-quartz-core",
@@ -933,7 +1039,9 @@
       "source_commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
       "file": "LICENSE-APACHE.txt",
       "sha256": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
-      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root."
+      "source_note": "The package manifest and LICENSE.md at the package commit offer Apache-2.0. The later upstream file supplies the terms, not the grant. No NOTICE in the crate or repository root.",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "openjpeg2-pure-rs",
@@ -951,7 +1059,9 @@
       "sha256": "a6af136f3e15038a666b61f376612a07d9a4e48cb7c01adbf3e33b3f14ab49b6",
       "license_id": "BSD-2-Clause",
       "declared_expression": "BSD-2-Clause",
-      "source_note": "The packaged LICENSE is a C comment. Preserve the full OpenJPEG contributor list, redistribution terms and disclaimer rather than canonical BSD text."
+      "source_note": "The packaged LICENSE is a C comment. Preserve the full OpenJPEG contributor list, redistribution terms and disclaimer rather than canonical BSD text.",
+      "source_kind": "package-file",
+      "package_file": "LICENSE"
     },
     {
       "package": "pageant",
@@ -967,7 +1077,9 @@
       "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "license_id": "Apache-2.0",
       "declared_expression": "Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "profiling",
@@ -985,7 +1097,9 @@
       "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "russh",
@@ -1003,7 +1117,9 @@
       "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "license_id": "Apache-2.0",
       "declared_expression": "Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "russh-cryptovec",
@@ -1021,7 +1137,9 @@
       "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "license_id": "Apache-2.0",
       "declared_expression": "Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "russh-util",
@@ -1039,7 +1157,9 @@
       "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "license_id": "Apache-2.0",
       "declared_expression": "Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "spirv",
@@ -1056,7 +1176,9 @@
       "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "license_id": "Apache-2.0",
       "declared_expression": "Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "svg_fmt",
@@ -1074,7 +1196,9 @@
       "sha256": "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1",
       "license_id": "MIT",
       "declared_expression": "MIT OR Apache-2.0",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     },
     {
       "package": "vsimd",
@@ -1092,7 +1216,9 @@
       "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
       "license_id": "MIT",
       "declared_expression": "MIT",
-      "source_note": ""
+      "source_note": "",
+      "source_kind": "pinned-local",
+      "package_file": null
     }
   ],
   "public_dedications": [
