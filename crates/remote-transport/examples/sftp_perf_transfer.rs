@@ -79,17 +79,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut bytes = 0;
         for (source, target, _) in &files {
             let length = source.metadata()?.len();
+            let (source_hash, readback) = if moving {
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                (
+                    Some(SourceHash {
+                        hasher: Hasher::new(),
+                        bytes: 0,
+                        length,
+                        sender,
+                        sent: false,
+                    }),
+                    Some(Readback {
+                        expected: receiver,
+                        length,
+                        elapsed: None,
+                    }),
+                )
+            } else {
+                (None, None)
+            };
             let mut input = UploadInput {
                 file: ReadHandle::buffered_file(tokio::fs::File::open(source).await?, length, None),
                 first_poll: None,
                 eof: None,
+                source_hash,
             };
             let stage = target.with_extension("part");
-            let mut readback = moving.then_some(Readback {
-                source,
-                length,
-                elapsed: None,
-            });
+            let mut readback = readback;
             let mut writer = tokio::fs::File::create_new(&stage).await?;
             let binding = Instant::now();
             if !client
@@ -223,13 +239,43 @@ impl Phases {
     }
 }
 
-// The uploader starts reading after binding the stage and probes EOF
-// after draining WRITE replies. Observe both boundaries without changing
-// the transfer path or excluding setup and verification from elapsed time.
+// Match the product move path: hash source bytes as the uploader reads them,
+// then hash the independently read-back stage instead of reopening the source.
 struct UploadInput {
     file: ReadHandle,
     first_poll: Option<Instant>,
     eof: Option<Instant>,
+    source_hash: Option<SourceHash>,
+}
+
+struct SourceHash {
+    hasher: Hasher,
+    bytes: u64,
+    length: u64,
+    sender: tokio::sync::watch::Sender<Option<blake3::Hash>>,
+    sent: bool,
+}
+
+impl SourceHash {
+    fn observe(&mut self, bytes: &[u8]) {
+        if self.sent {
+            return;
+        }
+        let count = self
+            .length
+            .saturating_sub(self.bytes)
+            .min(bytes.len() as u64) as usize;
+        self.hasher.update(&bytes[..count]);
+        self.bytes += count as u64;
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        if !self.sent && self.bytes == self.length {
+            self.sender.send_replace(Some(self.hasher.finalize()));
+            self.sent = true;
+        }
+    }
 }
 
 impl AsyncRead for UploadInput {
@@ -240,34 +286,78 @@ impl AsyncRead for UploadInput {
     ) -> Poll<std::io::Result<()>> {
         self.first_poll.get_or_insert_with(Instant::now);
         let available = buf.remaining();
-        std::task::ready!(self.file.stream.as_mut().poll_read(cx, buf))?;
-        if available != 0 && buf.remaining() == available {
-            self.eof = Some(Instant::now());
+        let filled = buf.filled().len();
+        match self.file.stream.as_mut().poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if let Some(source_hash) = &mut self.source_hash {
+                    let read = &buf.filled()[filled..];
+                    if read.is_empty() {
+                        source_hash.finish();
+                    } else {
+                        source_hash.observe(read);
+                    }
+                }
+                if available != 0 && buf.remaining() == available {
+                    self.eof = Some(Instant::now());
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
         }
-        Poll::Ready(Ok(()))
     }
 }
 
-struct Readback<'a> {
-    source: &'a Path,
+struct Readback {
+    expected: tokio::sync::watch::Receiver<Option<blake3::Hash>>,
     length: u64,
     elapsed: Option<Duration>,
 }
 
 #[async_trait::async_trait]
-impl StageReadback for Readback<'_> {
+impl StageReadback for Readback {
     async fn verify(
         &mut self,
         _: &tokio::fs::File,
         stream: &mut (dyn tokio::io::AsyncBufRead + Send + Unpin),
     ) -> std::io::Result<()> {
+        use tokio::io::AsyncReadExt;
+
         let start = Instant::now();
-        iris_core_domain::types::read_handle::compare_readback(
-            tokio::fs::File::open(self.source).await?,
-            self.length,
-            stream,
-        )
-        .await?;
+        let mut hasher = Hasher::new();
+        let mut buffer = vec![0; 256 * 1024];
+        let mut bytes = 0_u64;
+        while bytes < self.length {
+            let capacity = (self.length - bytes).min(buffer.len() as u64) as usize;
+            let count = stream.read(&mut buffer[..capacity]).await?;
+            if count == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "move readback ended early",
+                ));
+            }
+            hasher.update(&buffer[..count]);
+            bytes += count as u64;
+        }
+        let mut extra = [0; 1];
+        if stream.read(&mut extra).await? != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "move readback grew",
+            ));
+        }
+        let expected = loop {
+            if let Some(expected) = self.expected.borrow().as_ref().copied() {
+                break expected;
+            }
+            self.expected
+                .changed()
+                .await
+                .map_err(|_| std::io::Error::other("move source hash unavailable"))?;
+        };
+        if hasher.finalize() != expected {
+            return Err(std::io::Error::other("move readback verification failed"));
+        }
         self.elapsed = Some(start.elapsed());
         Ok(())
     }
