@@ -1,5 +1,8 @@
 /crates/ui-shell/tests/snapshots/*.json text eol=lf
 
-# Retain third-party notice texts with the exact bytes pinned by the bundler.
+# Keep generated notice output normalized across checkouts.
 packaging/windows/third-party-notices/*.txt text eol=lf
 packaging/third-party-notices/*.txt text eol=lf
+
+# SHA-named clarification inputs are pinned by their raw bytes.
+packaging/third-party-notices/licenses/*.txt -text
