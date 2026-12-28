@@ -66,7 +66,7 @@ jobs:
       - name: Validate macOS installer rehearsal offline
         timeout-minutes: 1
         run: python3 scripts/test-macos-installer-smoke.py
-      - name: Validate release notes offline
+      - name: Validate tagged release notes offline
         timeout-minutes: 1
         run: python3 scripts/test-release-notes.py
 
@@ -808,7 +808,7 @@ jobs:
       - name: Assemble complete release description
         shell: bash
         run: |
-          git show "${GITHUB_SHA}^:RELEASE_NOTES.md" > "$RUNNER_TEMP/iris-product-release-notes.md"
+          git show "${GITHUB_SHA}:RELEASE_NOTES.md" > "$RUNNER_TEMP/iris-product-release-notes.md"
           test -s "$RUNNER_TEMP/iris-product-release-notes.md"
           test -s "$RUNNER_TEMP/iris-unsigned-warning.md"
           {

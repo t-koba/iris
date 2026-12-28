@@ -19,13 +19,9 @@ def step(workflow, name):
 
 def release_notes_source(root=ROOT):
     path = root / "RELEASE_NOTES.md"
-    if path.is_file():
-        return path.read_text(encoding="utf-8")
-    result = subprocess.run(["git", "show", "HEAD^:RELEASE_NOTES.md"], cwd=root,
-                            capture_output=True, text=True, encoding="utf-8")
-    if result.returncode:
-        raise AssertionError("release notes are missing from the release commit and its parent")
-    return result.stdout
+    if not path.is_file():
+        raise AssertionError("release notes are missing from the tagged source tree")
+    return path.read_text(encoding="utf-8")
 
 
 def run_step(step_text, cwd, **env):
@@ -83,7 +79,7 @@ class ReleaseNotes(unittest.TestCase):
         warning = step(self.text, "Write unsigned-release warning")
         assemble = step(self.text, "Assemble complete release description")
         publish = step(self.text, "Publish complete release")
-        self.assertIn('git show "${GITHUB_SHA}^:RELEASE_NOTES.md"', assemble)
+        self.assertIn('git show "${GITHUB_SHA}:RELEASE_NOTES.md"', assemble)
         self.assertIn("iris-unsigned-warning.md", assemble)
         self.assertIn("name: Iris ${{ github.ref_name }} (unsigned)", publish)
         self.assertIn("fail_on_unmatched_files: true", publish)
@@ -102,19 +98,34 @@ class ReleaseNotes(unittest.TestCase):
                 subprocess.run(["git", *args], cwd=repo, check=True,
                                capture_output=True, text=True)
 
-            git("init", "-q")
+            git("init", "-q", "--initial-branch=main")
             git("config", "user.name", "Release notes test")
             git("config", "user.email", "release-notes-test@example.invalid")
             notes = release_notes_source()
+            (repo / "base.txt").write_text("shared base\n", encoding="utf-8")
+            git("add", "base.txt")
+            git("commit", "-m", "Create promotion base")
+            git("checkout", "-b", "dev")
             (repo / "RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
             git("add", "RELEASE_NOTES.md")
-            git("commit", "-m", "Add release notes")
-            (repo / "RELEASE_NOTES.md").unlink()
-            (repo / "release-commit").write_text("release commit\n", encoding="utf-8")
-            git("add", "-A")
-            git("commit", "-m", "Remove release notes from tagged commit")
+            git("commit", "-m", "Update release notes on dev")
+            git("checkout", "main")
+            old_notes = "# Older main release notes\n"
+            (repo / "RELEASE_NOTES.md").write_text(old_notes, encoding="utf-8")
+            git("add", "RELEASE_NOTES.md")
+            git("commit", "-m", "Keep older notes on main")
+            merge = subprocess.run(["git", "merge", "--no-ff", "--no-commit", "dev"],
+                                   cwd=repo, capture_output=True, text=True)
+            self.assertNotEqual(merge.returncode, 0, "the merge should conflict on the notes file")
+            (repo / "RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
+            git("add", "RELEASE_NOTES.md")
+            git("commit", "-m", "Promote dev release notes to main")
             sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True,
                                  capture_output=True, text=True).stdout.strip()
+            first_parent = subprocess.run(
+                ["git", "show", f"{sha}^:RELEASE_NOTES.md"], cwd=repo, check=True,
+                capture_output=True, text=True, encoding="utf-8").stdout
+            self.assertEqual(first_parent, old_notes)
 
             env = {
                 "GITHUB_SHA": sha,
@@ -142,6 +153,7 @@ class ReleaseNotes(unittest.TestCase):
             second = (runner_temp / "iris-release-description.md").read_text(encoding="utf-8")
             self.assertEqual(first, second)
             self.assertTrue(first.startswith(notes.rstrip()))
+            self.assertNotIn(old_notes, first)
             self.assertEqual(first.count("## Unsigned release and OS warnings"), 1)
             self.assertIn("Native screen-reader support is not available yet", first)
             self.assertIn("SHA-256 files verify byte equality only", first)
