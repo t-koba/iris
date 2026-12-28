@@ -298,6 +298,41 @@ async fn staged_upload_rejects_source_bytes_beyond_the_declared_length() {
 }
 
 #[tokio::test]
+async fn staged_move_skips_zero_ranges_without_changing_file_bytes() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut stage = tokio::fs::File::from_std(file.reopen().unwrap());
+    let mut payload = vec![0; 64 * 1024];
+    payload[16 * 1024..32 * 1024].fill(0x5a);
+    let mut input = payload.as_slice();
+    let (stream, server) = tokio::io::duplex(4096);
+    russh_sftp::server::run(
+        server,
+        MemorySftpServer {
+            stage: Some(file.path().to_owned()),
+            advertise_sync: true,
+            sync_success: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let client = SftpClient::init(stream, None).await.unwrap();
+
+    assert!(client
+        .try_upload_stage(
+            "/stage",
+            &mut stage,
+            Pin::<&mut &[u8]>::new(&mut input),
+            payload.len() as u64,
+            StageUpload::Move { readback: None },
+        )
+        .await
+        .expect("staged move"));
+
+    assert!(input.is_empty());
+    assert_eq!(std::fs::read(file.path()).unwrap(), payload);
+}
+
+#[tokio::test]
 async fn move_falls_back_before_writing_but_fails_after_rejected_sync() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut stage = tokio::fs::File::from_std(file.reopen().unwrap());

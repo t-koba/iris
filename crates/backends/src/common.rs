@@ -101,6 +101,7 @@ async fn copy_to_stage(
         &mut file,
         capacity,
         local_move && length.is_some_and(|len| len > capacity as u64),
+        local_move,
         |_| {},
     )
     .await

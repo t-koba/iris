@@ -19,15 +19,17 @@ pub enum WritebackHint {
 /// Batch file writes even when the network reader repeatedly goes pending.
 /// Unlike a duplex stream, a stage need not flush to unblock its reader.
 /// Request Linux writeback only for whole local Moves starting at offset zero;
-/// the caller still verifies and syncs the file before publication.
+/// the caller still verifies and syncs the file before publication. For a
+/// fresh private stage, `preserve_sparse` leaves all-zero buffers unwritten.
 pub async fn stream_to_stage(
     mut input: impl tokio::io::AsyncRead + Unpin,
     output: &mut tokio::fs::File,
     capacity: usize,
     local_move: bool,
+    preserve_sparse: bool,
     mut observe: impl FnMut(&[u8]),
 ) -> io::Result<u64> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
     #[cfg(target_os = "linux")]
     let mut pending: Option<tokio::task::JoinHandle<io::Result<()>>> = None;
     #[cfg(target_os = "linux")]
@@ -36,6 +38,8 @@ pub async fn stream_to_stage(
     let _ = local_move;
     let mut buffer = Vec::with_capacity(capacity.max(1));
     let mut copied = 0_u64;
+    let mut write_cursor = 0_u64;
+    let mut written_end = 0_u64;
     let mut eof = false;
     loop {
         buffer.clear();
@@ -50,9 +54,9 @@ pub async fn stream_to_stage(
         // Keep one outstanding hint so a slow filesystem does not stall the
         // network reader at every buffer boundary.
         if local_move
-            && copied > scheduled
+            && written_end > scheduled
             && (buffer.is_empty()
-                || copied.saturating_sub(scheduled) >= STREAM_WRITEBACK_HINT_BYTES)
+                || written_end.saturating_sub(scheduled) >= STREAM_WRITEBACK_HINT_BYTES)
             && (buffer.is_empty() || pending.as_ref().is_none_or(|task| task.is_finished()))
         {
             use std::os::fd::AsFd;
@@ -61,22 +65,37 @@ pub async fn stream_to_stage(
                 task.await??;
             }
             let fd = output.as_fd().try_clone_to_owned()?;
-            let start = std::mem::replace(&mut scheduled, copied);
+            let start = std::mem::replace(&mut scheduled, written_end);
             pending = Some(tokio::task::spawn_blocking(move || {
-                start_writeback(fd, start, copied)
+                start_writeback(fd, start, written_end)
             }));
         }
         if buffer.is_empty() {
             break;
         }
         observe(&buffer);
+        let count = buffer.len() as u64;
+        if preserve_sparse && buffer.iter().all(|byte| *byte == 0) {
+            copied += count;
+            continue;
+        }
+        if preserve_sparse && write_cursor != copied {
+            output.seek(io::SeekFrom::Start(copied)).await?;
+        }
         output.write_all(&buffer).await?;
-        copied += buffer.len() as u64;
+        copied += count;
+        write_cursor = copied;
+        written_end = copied;
     }
     output.flush().await?;
     #[cfg(target_os = "linux")]
     if let Some(task) = pending {
         task.await??;
+    }
+    if preserve_sparse && write_cursor < copied {
+        // The caller supplies a fresh private stage. Extending it creates zero
+        // bytes for skipped tail blocks, just like an ordinary file write.
+        output.set_len(copied).await?;
     }
     Ok(copied)
 }

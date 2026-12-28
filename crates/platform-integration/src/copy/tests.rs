@@ -54,6 +54,29 @@ fn opened_handle_check_rejects_alias_created_after_path_preflight() {
 }
 
 #[tokio::test]
+async fn streamed_local_move_preserves_zero_runs_and_stage_length() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("stage");
+    let mut stage = tokio::fs::File::create_new(&path)
+        .await
+        .expect("fresh stage");
+    let mut expected = vec![0; 15];
+    expected[3..6].fill(0x42);
+    expected[9..12].fill(0x24);
+    let mut observed = Vec::new();
+
+    let copied = stream_to_stage(expected.as_slice(), &mut stage, 3, false, true, |chunk| {
+        observed.extend_from_slice(chunk)
+    })
+    .await
+    .expect("stream sparse stage");
+
+    assert_eq!(copied, expected.len() as u64);
+    assert_eq!(observed, expected);
+    assert_eq!(tokio::fs::read(path).await.expect("read stage"), expected);
+}
+
+#[tokio::test]
 async fn platform_copy_preserves_bytes_and_mtime() {
     let temp = tempfile::tempdir().expect("tempdir");
     let src = temp.path().join("src.bin");

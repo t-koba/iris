@@ -166,6 +166,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &mut file,
                 capacity,
                 moving && metadata.len() > capacity as u64,
+                moving,
                 |chunk| {
                     if let Some(hash) = &mut observed {
                         hash.update(chunk);

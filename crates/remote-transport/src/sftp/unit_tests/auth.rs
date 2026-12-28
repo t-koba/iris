@@ -455,7 +455,8 @@ async fn mapped_move_binds_parallel_readback_before_payload() {
         SftpClient::connect_with_paths(&options, Some(&known_hosts_path), Some(home.path()))
             .await
             .expect("connect to loopback SFTP");
-    let payload = vec![0x5a; 8 * 1024 * 1024 + 1];
+    let mut payload = vec![0; 8 * 1024 * 1024 + 1];
+    payload[4 * 1024 * 1024..5 * 1024 * 1024].fill(0x5a);
     let mut source = payload.as_slice();
     let mut readback = ExpectedReadback(payload.clone());
     let mut stage = tokio::fs::File::from_std(stage_file.reopen().expect("open stage handle"));

@@ -36,17 +36,23 @@ pub enum StageUpload<'a> {
 // Advance the contiguous acknowledged prefix. WRITE replies may finish out
 // of order; only a prefix with every earlier range acknowledged is readable
 // back safely on the verifier channel.
-type WriteAck<'a> = Pin<Box<dyn Future<Output = (u64, io::Result<()>)> + Send + 'a>>;
+type WriteAck<'a> = Pin<Box<dyn Future<Output = (u64, io::Result<()>, bool)> + Send + 'a>>;
 
 fn note_ack(
     pending: &mut BTreeMap<u64, u64>,
     prefix: &mut u64,
     acked: Option<&tokio::sync::watch::Sender<u64>>,
-    (offset, reply): (u64, io::Result<()>),
+    written: Option<&AtomicBool>,
+    (offset, reply, wrote_bytes): (u64, io::Result<()>, bool),
     length: u64,
     write_size: usize,
 ) -> io::Result<()> {
     reply?;
+    if wrote_bytes {
+        if let Some(written) = written {
+            written.store(true, Ordering::Relaxed);
+        }
+    }
     let Some(acked) = acked else { return Ok(()) };
     pending.insert(offset, (length - offset).min(write_size as u64));
     let mut now = *prefix;
@@ -271,11 +277,21 @@ impl SftpClient {
         let (matched, parallel_match) = challenge_reads;
         // Truncate through the mount to discard cached challenge bytes.
         if !matches!(matched, Ok(bytes) if bytes == challenge) {
-            if let Some(reader) = parallel_candidate {
-                reader.finish_transfer().await?;
-            }
-            stage.set_len(0).await?;
-            stage.rewind().await?;
+            let reset = async {
+                stage.set_len(0).await?;
+                stage.rewind().await
+            };
+            let close_parallel = async {
+                match parallel_candidate {
+                    Some(reader) => reader.finish_transfer().await,
+                    None => Ok(()),
+                }
+            };
+            let (reset_result, parallel_result, writer_result) =
+                tokio::join!(reset, close_parallel, handle.finish_transfer());
+            reset_result?;
+            parallel_result?;
+            writer_result?;
             return Ok(false);
         }
         let mut parallel_handle = match (parallel_candidate, parallel_match) {
@@ -295,16 +311,64 @@ impl SftpClient {
         }
         .await;
         if let Err(error) = reset_result {
-            if let Some(reader) = parallel_handle.take() {
-                let _ = reader.finish_transfer().await;
-            }
+            let close_parallel = async {
+                match parallel_handle.take() {
+                    Some(reader) => reader.finish_transfer().await,
+                    None => Ok(()),
+                }
+            };
+            let _ = tokio::join!(close_parallel, handle.finish_transfer());
             return Err(error);
+        }
+        if is_move {
+            // Move uploads may omit all-zero ranges. Pre-size the fresh stage
+            // through the mount first so those ranges are guaranteed holes,
+            // and require the bound SFTP handle to observe the same length
+            // before consuming any source bytes.
+            let prepared = async {
+                stage.set_len(length).await?;
+                Ok::<bool, io::Error>(self.0.reply(raw.fstat(id).await)?.attrs.size == Some(length))
+            }
+            .await;
+            match prepared {
+                Ok(true) => {}
+                Ok(false) => {
+                    let reset = async {
+                        stage.set_len(0).await?;
+                        stage.rewind().await
+                    };
+                    let close_parallel = async {
+                        match parallel_handle.take() {
+                            Some(reader) => reader.finish_transfer().await,
+                            None => Ok(()),
+                        }
+                    };
+                    let (reset_result, parallel_result, writer_result) =
+                        tokio::join!(reset, close_parallel, handle.finish_transfer());
+                    reset_result?;
+                    parallel_result?;
+                    writer_result?;
+                    return Ok(false);
+                }
+                Err(error) => {
+                    let close_parallel = async {
+                        match parallel_handle.take() {
+                            Some(reader) => reader.finish_transfer().await,
+                            None => Ok(()),
+                        }
+                    };
+                    let _ = tokio::join!(close_parallel, handle.finish_transfer());
+                    return Err(error);
+                }
+            }
         }
 
         // Read through the separately bound subsystem when available; the
         // original writer handle remains the safe fallback for servers that
         // reject an additional session channel.
         let (progress, gate) = is_move.then(|| tokio::sync::watch::channel(0_u64)).unzip();
+        let wrote_any = is_move.then(|| Arc::new(AtomicBool::new(false)));
+        let upload_wrote_any = wrote_any.as_ref().map(Arc::clone);
         let upload = async move {
             let mut pending = BTreeMap::new();
             let mut prefix = 0;
@@ -324,21 +388,45 @@ impl SftpClient {
                     tokio::select! {
                         biased;
                         Some(result) = writes.next(), if !writes.is_empty() => {
-                            note_ack(&mut pending, &mut prefix, progress.as_ref(), result, length, write_size)?;
+                            note_ack(
+                                &mut pending,
+                                &mut prefix,
+                                progress.as_ref(),
+                                upload_wrote_any.as_deref(),
+                                result,
+                                length,
+                                write_size,
+                            )?;
                         }
                         result = &mut read, if writes.len() + pending.len() < window => { result?; break; }
                     }
                 }
-                let framing = raw.write_nowait(id, offset, &data[..count])?;
-                writes.push(Box::pin(async move {
-                    (
-                        offset,
-                        session
-                            .reply(framing.await)
-                            .map(|_| ())
-                            .map_err(io::Error::from),
-                    )
-                }));
+                if is_move && data[..count].iter().all(|byte| *byte == 0) {
+                    // The stage is fresh and already sized, so this range is
+                    // a zero-filled hole. Mark it acknowledged for the full
+                    // readback verifier without sending redundant SFTP data.
+                    note_ack(
+                        &mut pending,
+                        &mut prefix,
+                        progress.as_ref(),
+                        upload_wrote_any.as_deref(),
+                        (offset, Ok(()), false),
+                        length,
+                        write_size,
+                    )?;
+                } else {
+                    let framing = raw.write_nowait(id, offset, &data[..count])?;
+                    writes.push(Box::pin(async move {
+                        (
+                            offset,
+                            session
+                                .reply(framing.await)
+                                .map(|_| ())
+                                .map_err(io::Error::from),
+                            true,
+                        )
+                    }));
+                }
             }
             let drain = async {
                 while let Some(result) = writes.next().await {
@@ -346,6 +434,7 @@ impl SftpClient {
                         &mut pending,
                         &mut prefix,
                         progress.as_ref(),
+                        upload_wrote_any.as_deref(),
                         result,
                         length,
                         write_size,
@@ -378,6 +467,7 @@ impl SftpClient {
         let early_stage_sync: BoxFuture<'_, io::Result<()>> = if length > EARLY_STAGE_SYNC_BYTES {
             if let (Some(gate), Ok(mount_stage)) = (gate.as_ref(), stage.try_clone().await) {
                 let mut acknowledged = gate.clone();
+                let wrote_any = Arc::clone(wrote_any.as_ref().expect("move write tracking"));
                 // Clone the already-open mount handle, never reopen the staging
                 // pathname. Hint writeback for each acknowledged range while
                 // later writes continue; existing completion checks and the
@@ -402,14 +492,16 @@ impl SftpClient {
                         else {
                             break;
                         };
-                        let hint = iris_platform_integration::copy::hint_writeback(
-                            &mount_stage,
-                            scheduled,
-                            end,
-                        )
-                        .await;
-                        full_sync_seen |=
-                            hint == iris_platform_integration::copy::WritebackHint::FullSync;
+                        if wrote_any.load(Ordering::Relaxed) {
+                            let hint = iris_platform_integration::copy::hint_writeback(
+                                &mount_stage,
+                                scheduled,
+                                end,
+                            )
+                            .await;
+                            full_sync_seen |=
+                                hint == iris_platform_integration::copy::WritebackHint::FullSync;
+                        }
                         scheduled = end;
                     }
                     Ok(())
