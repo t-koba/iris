@@ -165,7 +165,7 @@ def validate_release_wiring(release_yml, package_ps1, release_audit, release_pol
     require("    needs: [release-preflight, windows-product-assets]\n" in package_windows,
             "package-windows must depend on the verified product assets")
     require("uses: actions/download-artifact@"
-            "d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4" in package_windows
+            "37930b1c2abaa49bbe596cd826c3c89aef350131 # v7" in package_windows
             and "name: windows-release-assets" in package_windows,
             "package-windows must download the windows-release-assets artifact")
     require(all(token in release_yml for token in ("zip_sha256", "installer_sha256")),
