@@ -17,7 +17,7 @@ Iris is a cross-platform file manager for local disks, mounted SMB/NFS shares, r
 ## Connections and availability
 
 - Direct SFTP connections are read-only. S3 moves require a non-null object version ID on standard AWS endpoints and cannot be undone.
-- On Linux, the System appearance uses the dark theme; choose Light or Dark to override it. Native screen-reader support is not available yet.
+- On Linux, System appearance follows the desktop light or dark theme; choose Light or Dark to override it. Native screen-reader support is not available yet.
 - Release packages include SHA-256 checksums and third-party notices generated offline from verified package files or exact locally pinned license texts. See the README and connection guides for provider-specific operations and recovery steps.
 
 This is Iris's first public release. Back up irreplaceable files and try operations on disposable copies before relying on them.
@@ -41,7 +41,7 @@ Iris は、ローカルディスク、マウントした SMB/NFS 共有、読み
 ### 接続先と提供環境
 
 - SFTP への直接接続は読み取り専用です。標準の AWS エンドポイントで S3 を移動するには null 以外のオブジェクトバージョン ID が必要で、取り消せません。
-- Linux の「システム」外観はダークテーマです。「ライト」または「ダーク」で変更できます。ネイティブのスクリーンリーダーにはまだ対応していません。
+- Linux の「システム」外観はデスクトップのライト／ダーク設定に追従します。「ライト」または「ダーク」で上書きできます。ネイティブのスクリーンリーダーにはまだ対応していません。
 - パッケージには SHA-256 チェックサムと、検証済みのパッケージ内ファイルまたは正確にローカル固定したライセンス文書からオフライン生成するサードパーティ通知を同梱しています。接続先ごとの操作や復旧方法は README と各接続ガイドをご覧ください。
 
 Iris の最初の公開リリースです。重要なファイルはバックアップし、信頼する前に不要なコピーで操作を試してください。

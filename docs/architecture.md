@@ -88,9 +88,9 @@ Iced 0.14 は AccessKit の意味ツリーを統合していません。Kudelma 
 
 Iris には別の UI snapshot がなく、`AppState` から複数の view 関数が通常ウィジェットと仮想化リストを組み立てます。将来の意味ツリーはこの同じ状態・描画経路から名前、役割、選択、フォーカス、操作を導き、モーダルが入力を受け持つ間は背後の項目を無効化または隠す必要があります。別に手入れするツリーや定期的な全再構築は、画面と食い違い、更新コストも増やすため採用しません。
 
-[AccessKit](https://accesskit.dev/) には Windows UI Automation、macOS NSAccessibility、Linux AT-SPI の adapter がありますが、現在の Linux adapter `accesskit_unix` 0.24.2 は `zbus` 5.19 系を要求します。これは [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html) の修正済み版 6.9.0 未満であり、Linux の配布ゲートが拒否します。Iris は同じ理由で Linux の Iced system-theme integration から `zbus` を外しています。したがって macOS/Windows だけの adapter を完成品とは扱わず、脆弱な依存の例外や自前 D-Bus adapter も追加しません。
+[AccessKit](https://accesskit.dev/) には Windows UI Automation、macOS NSAccessibility、Linux AT-SPI の adapter があります。Linux adapter `accesskit_unix` 0.24.2 の `zbus` 要件 `^5.19` は、[RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html) を修正した `zbus` 5.19.1 を受け入れます。Iced の Linux system-theme integration が使う `mundy` 0.2.3 の要件 `^5.0.0` も同じ修正版を受け入れます。Iris は Linux system-theme detection を有効にし、`Cargo.lock` で修正済み版を選びます。この修正でテーマ検出の依存は解決しますが、Iced 0.14 に意味ツリーや操作 lifecycle が加わるわけではありません。Linux の依存に例外を設けたり、自前 D-Bus adapter を追加したりする必要はありません。
 
-**判断:** app-local adapter は可能ですが、現在の Iris では三つの配布 OS を覆う安全な adapter と、仮想リスト・選択・フォーカス・ダイアログを一致させる意味モデルの両方が揃っていないため、まだ production UI に導入しません。AccessKit の修正済み Linux adapter が公開されるか、それを使う Iced 統合が利用できる時点で、既存 view から導く共有 projection を作り、すべての操作 widget の役割と action routing、focus/modal 状態を検査してから各 OS の支援技術で確認します。Iced の upstream 状況は [issue #552](https://github.com/iced-rs/iced/issues/552) を参照します。
+**判断:** Linux system-theme integration は修正済み `zbus` で利用できますが、Iced 0.14 には native accessibility tree と action lifecycle がありません。支援技術向けに独立した UI tree を追加すると通常画面と食い違うため、採用しません。保守中の Iced release に三つの配布 OS を覆う統合が入った時点で、既存 view から共有 projection を導き、仮想リスト・選択・フォーカス・ダイアログ、各操作 widget の役割と action routing を検査してから各 OS の支援技術で確認します。Iced の upstream 状況は [issue #552](https://github.com/iced-rs/iced/issues/552) を参照します。
 
 ## 主な処理の流れ
 

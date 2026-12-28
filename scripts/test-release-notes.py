@@ -65,6 +65,7 @@ class ReleaseNotes(unittest.TestCase):
             "copies and moves can use SFTP in either direction",
             "both paths refer to the same files and changes are visible both ways",
             "Direct SFTP connections are read-only",
+            "System appearance follows the desktop light or dark theme",
             "Native screen-reader support is not available yet",
             "Back up irreplaceable files",
         )
@@ -79,7 +80,7 @@ class ReleaseNotes(unittest.TestCase):
             "通常ファイルのコピーや移動を双方向で SFTP 経由にできます",
             "両方のパスが同じファイルを指し、変更が双方向に反映される場合だけ有効にしてください",
             "SFTP への直接接続は読み取り専用",
-            "Linux の「システム」外観はダークテーマです",
+            "Linux の「システム」外観はデスクトップのライト／ダーク設定に追従します",
             "ネイティブのスクリーンリーダーにはまだ対応していません",
             "重要なファイルはバックアップし",
         )

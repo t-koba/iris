@@ -99,6 +99,10 @@ harness = false
 flate2 = { workspace = true }
 embed-resource = "3.0.12"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# mundy's broad zbus range includes versions affected by RUSTSEC-2026-0724.
+zbus = { version = "5.19.1", default-features = false }
+
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # macOS keeps the system allocator (see main.rs).
 mimalloc = { version = "0.1", default-features = false }
@@ -112,6 +116,5 @@ objc2-foundation = "0.3.2"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [package.metadata.cargo-machete]
-# The md-5 crate's library name is `md5`, which cargo-machete cannot match
-# to the hyphenated dependency name; it is used by the shared thumbnail cache.
-ignored = ["md-5"]
+# md-5 is imported as `md5`; zbus constrains Iced's Linux theme adapter version.
+ignored = ["md-5", "zbus"]
