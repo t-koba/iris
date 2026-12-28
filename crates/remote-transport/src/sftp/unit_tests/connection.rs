@@ -133,9 +133,9 @@ fn sftp_connection_debug_redacts_password_and_passphrase() {
 
 #[test]
 fn transfer_window_uses_sixteen_mib_budget_within_request_cap() {
-    assert_eq!(transfer_window(SFTP_READ_CHUNK_BYTES), 64);
+    assert_eq!(transfer_window(SFTP_READ_CHUNK_BYTES), 128);
     assert_eq!(transfer_window(256 * 1024), 64);
     assert_eq!(transfer_window(TRANSFER_BUDGET_BYTES), 1);
     assert_eq!(transfer_window(TRANSFER_BUDGET_BYTES * 2), 1);
-    assert_eq!(transfer_window(0), 64);
+    assert_eq!(transfer_window(0), 128);
 }
