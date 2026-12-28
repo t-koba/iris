@@ -39,6 +39,7 @@ pub async fn stream_to_stage(
     let mut buffer = Vec::with_capacity(capacity.max(1));
     let mut copied = 0_u64;
     let mut write_cursor = 0_u64;
+    #[cfg(target_os = "linux")]
     let mut written_end = 0_u64;
     let mut eof = false;
     loop {
@@ -85,7 +86,10 @@ pub async fn stream_to_stage(
         output.write_all(&buffer).await?;
         copied += count;
         write_cursor = copied;
-        written_end = copied;
+        #[cfg(target_os = "linux")]
+        {
+            written_end = copied;
+        }
     }
     output.flush().await?;
     #[cfg(target_os = "linux")]
