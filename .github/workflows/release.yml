@@ -186,7 +186,7 @@ jobs:
             shasum -a 256 -c "$file.sha256"
           done
       - name: Stage macOS release assets
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-macos
           if-no-files-found: error
@@ -211,7 +211,7 @@ jobs:
         run: python scripts/release-audit.py macos --output audit/macos.json --native-evidence audit/native-evidence/macos.json --require-native-evidence --cargo-notices-manifest audit/macos-cargo-notices.json --require-cargo-notices
       - name: Retain macos audit evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: audit-macos
           if-no-files-found: error
@@ -235,7 +235,7 @@ jobs:
           python-version: '3.13'
       - name: Download final macOS release assets
         id: final_macos_assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: release-macos
           path: dist/macos
@@ -252,14 +252,14 @@ jobs:
           --output audit/macos-installer-smoke.json
       - name: Retain macOS installer rehearsal evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: audit-macos-installer-smoke
           if-no-files-found: error
           path: audit/macos-installer-smoke.json
       - name: Retain macOS ZIP startup evidence
         if: ${{ !cancelled() && steps.zip_startup.outcome == 'success' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: audit-macos-app-zip-startup
           if-no-files-found: error
@@ -369,7 +369,7 @@ jobs:
             sha256sum -c "$file.sha256"
           done
       - name: Stage Linux release assets
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-linux
           if-no-files-found: error
@@ -397,7 +397,7 @@ jobs:
         run: cp dist/linux/installed-ffmpeg-audit.json audit/linux-installed-ffmpeg.json
       - name: Retain linux audit evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: audit-linux
           if-no-files-found: error
@@ -433,17 +433,17 @@ jobs:
         with:
           python-version: '3.13'
       - name: Download verified Windows release assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: windows-release-assets
           path: verified/windows
       - name: Download reviewed Windows native evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: windows-native-evidence
           path: verified/windows-native-evidence
       - name: Download validated preview smoke assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: windows-preview-smoke-assets
           path: verified/windows-preview
@@ -605,7 +605,7 @@ jobs:
             Pop-Location
           }
       - name: Stage Windows release assets
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-windows
           if-no-files-found: error
@@ -632,7 +632,7 @@ jobs:
         run: python scripts/release-audit.py windows --output audit/windows.json --native-evidence verified/windows-native-evidence/windows-native-closure.json --require-native-evidence --cargo-notices-manifest verified/windows-native-evidence/cargo-notices.json --require-cargo-notices
       - name: Retain windows audit evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: audit-windows
           if-no-files-found: error
@@ -655,7 +655,7 @@ jobs:
         with:
           python-version: '3.13'
       - name: Download staged Windows portable ZIP and inventory
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: windows-release-assets
           path: verified/windows
@@ -686,7 +686,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Windows portable startup smoke failed" }
       - name: Retain Windows portable startup evidence
         if: ${{ !cancelled() && hashFiles('audit/windows-portable-startup.json') != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: audit-windows-portable-startup
           if-no-files-found: error
@@ -706,33 +706,33 @@ jobs:
         with:
           python-version: '3.13'
       - name: Download macOS audit evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: audit-macos
           path: audit/macos
       - name: Download Linux audit evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: audit-linux
           path: audit/linux
       - name: Download Windows audit evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: audit-windows
           path: audit/windows
       - name: Download Windows portable startup evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: audit-windows-portable-startup
           path: audit/windows-portable
       - name: Download staged release assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: release-*
           merge-multiple: true
           path: dist/release
       - name: Download paired parity evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: parity-*
           merge-multiple: true
@@ -780,7 +780,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Download staged release assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: release-*
           merge-multiple: true

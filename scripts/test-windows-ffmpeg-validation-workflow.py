@@ -36,8 +36,8 @@ PINNED_MSVC = ("ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 "
                "# v1.13.0")
 PINNED_TOOLCHAIN = ("dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc "
                     "# master")
-PINNED_UPLOAD = ("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 "
-                 "# v4")
+PINNED_UPLOAD = ("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 "
+                 "# v7")
 PINNED_ACTION_REFS = (PINNED_CHECKOUT, PINNED_MSVC, PINNED_TOOLCHAIN, PINNED_UPLOAD)
 ABOUT_ACTION = "./.github/actions/install-cargo-about"
 REVIEWED_LOCAL_ACTION = "./.github/actions/restore-runner-ninja"
@@ -389,7 +389,7 @@ class FailClosedContracts(unittest.TestCase):
         mutated = self.text.replace(
             "      - name: Retain bounded JSON evidence only\n",
             "      - name: Ship native binary\n"
-            "        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02\n"
+            "        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n"
             "        with:\n"
             "          name: native\n"
             "          path: target/debug/Iris.exe\n"
@@ -401,7 +401,7 @@ class FailClosedContracts(unittest.TestCase):
         mutated = self.text.replace(
             "      - name: Retain bounded JSON evidence only\n",
             "      - name: Ship native binary\n"
-            "        uses: &u actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02\n"
+            "        uses: &u actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n"
             "        with:\n"
             "          name: native\n"
             "          path: target/debug/Iris.exe\n"
@@ -412,7 +412,7 @@ class FailClosedContracts(unittest.TestCase):
     def test_rejects_flow_style_binary_upload_second_step(self):
         mutated = self.text.replace(
             "      - name: Retain bounded JSON evidence only\n",
-            "      - { name: Ship native binary, uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02, "
+            "      - { name: Ship native binary, uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9, "
             "with: { name: native, path: target/debug/Iris.exe } }\n"
             "      - name: Retain bounded JSON evidence only\n", 1)
         with self.assertRaises(ValueError):
@@ -430,7 +430,7 @@ class FailClosedContracts(unittest.TestCase):
         mutated = self.text.replace(
             "      - name: Retain bounded JSON evidence only\n",
             "      - name: Ship native binary\n"
-            "        uses:  actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02\n"
+            "        uses:  actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n"
             "        with:\n"
             "          name: native\n"
             "          path: target/debug/Iris.exe\n"
@@ -442,7 +442,7 @@ class FailClosedContracts(unittest.TestCase):
         mutated = self.text.replace(
             "      - name: Retain bounded JSON evidence only\n",
             '      - name: Ship native binary\n'
-            '        uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"\n'
+            '        uses: "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"\n'
             '        with:\n'
             '          name: native\n'
             '          path: target/debug/Iris.exe\n'
@@ -454,7 +454,7 @@ class FailClosedContracts(unittest.TestCase):
         mutated = self.text.replace(
             "      - name: Retain bounded JSON evidence only\n",
             "      - name: Ship native binary\n"
-            "        uses: 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02'\n"
+            "        uses: 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'\n"
             "        with:\n"
             "          name: native\n"
             "          path: target/debug/Iris.exe\n"
@@ -590,7 +590,7 @@ class FailClosedContracts(unittest.TestCase):
             "        uses\n        : ./.github/actions/exfiltrate\n",
             "        uses: ./.github/actions/exfiltrate\n",
             '        "\\u0075ses": ./.github/actions/exfiltrate\n',
-            '        "\\u0075ses": actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02\n',
+            '        "\\u0075ses": actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n',
         )
         for variant in variants:
             with self.subTest(variant=variant):

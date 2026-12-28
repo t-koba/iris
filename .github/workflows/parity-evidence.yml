@@ -89,7 +89,7 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: python3 scripts/parity_source_compare.py --repo . --candidate "$SOURCE_SHA" --corpus "$RUNNER_TEMP/iris-preview-corpus" --pdfium-library "$RUNNER_TEMP/iris-pdfium-stage/usr/lib/iris/libpdfium.so" --output audit/parity/linux.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: parity-linux
           path: audit/parity/linux.json
@@ -162,7 +162,7 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: python3 scripts/parity_source_compare.py --repo . --candidate "$SOURCE_SHA" --corpus "$RUNNER_TEMP/iris-preview-corpus" --output audit/parity/macos.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: parity-macos
           path: audit/parity/macos.json
@@ -350,7 +350,7 @@ jobs:
           # Git bash would put its own link.exe ahead of MSVC's.
           python3 scripts/parity_source_compare.py --repo . --candidate $env:SOURCE_SHA --corpus "$env:RUNNER_TEMP/iris-preview-corpus" --pdfium-library "$env:IRIS_VALIDATION_PDFIUM_RUNTIME/pdfium.dll" --output audit/parity/windows.json
           if ($LASTEXITCODE -ne 0) { throw "Windows paired-source parity report failed" }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: parity-windows
           path: audit/parity/windows.json

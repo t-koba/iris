@@ -357,7 +357,7 @@ jobs:
 
       - name: Retain release desktop smoke report
         if: always() && hashFiles('audit/linux-release-jxl-desktop.json') != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-release-jxl-desktop
           path: audit/linux-release-jxl-desktop.json
@@ -594,7 +594,7 @@ jobs:
 
       - name: Preserve matched SFTP rates separately from verbose fuzz logs
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sftp-rates
           path: sftp-rates.txt
@@ -887,7 +887,7 @@ jobs:
 
       - name: Upload actionlint findings on baseline mismatch
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: actionlint-findings
           path: ${{ runner.temp }}/actionlint-findings.jsonl
@@ -964,7 +964,7 @@ jobs:
         with:
           python-version: '3.13'
       - name: Download paired parity evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: parity-*
           merge-multiple: true
@@ -978,7 +978,7 @@ jobs:
           exit "$status"
       - name: Retain parity verifier evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: parity-verifier
           path: audit/parity/verifier.txt
@@ -1080,7 +1080,7 @@ jobs:
         run: |
           echo "diagnostic: macOS positive-control summary (never gate evidence)"
           python3 -c "import importlib.util, json, pathlib; spec=importlib.util.spec_from_file_location('release_parity', 'scripts/release-parity.py'); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); report=json.loads(pathlib.Path('audit/parity/aa-positive-macos.json').read_text()); policy=m.load_policy(pathlib.Path('scripts/release-parity.json')); [print(f\"positive-control {row['operation']}: effect_ns={row['effect_ns']:.3f} sd_ns={row['sd_ns']:.3f} lower_bound_ns={row['lower_bound_ns']:.3f} margin_ns={row['margin_ns']:.3f} detected={row['detected']}\") for row in m.positive_control_outcomes(report, policy)]"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: aa-parity-macos
           path: |
@@ -1285,7 +1285,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           python3 scripts/parity_source_compare.py --aa-control --schedule-rounds 32 --samples 480 --repo . --baseline $env:GITHUB_SHA --candidate $env:GITHUB_SHA --corpus "$env:RUNNER_TEMP/iris-preview-corpus" --pdfium-library "$env:IRIS_VALIDATION_PDFIUM_RUNTIME/pdfium.dll" --output audit/parity/aa-windows-r32.json
           if ($LASTEXITCODE -ne 0) { throw "Windows A/A 32-round diagnostic failed" }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: aa-parity-windows
           path: |
@@ -1317,12 +1317,12 @@ jobs:
         with:
           python-version: '3.13'
       - name: Download Windows release assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: windows-release-assets
           path: verified/windows
       - name: Download Windows native evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: windows-native-evidence
           path: verified/windows-native-evidence
@@ -1399,7 +1399,7 @@ jobs:
           print(text, end="")
           PY
       - name: Retain Windows export verifier report
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-export-rehearsal-verifier
           path: audit/windows-export-rehearsal.txt

@@ -749,7 +749,7 @@ def pinned_actionlint_contract():
         and ".github/actionlint-baseline.jsonl" in compare
         and compare.count("LC_ALL=C sort ") == 2
         and 'diff -u "$RUNNER_TEMP/actionlint-baseline.sorted.jsonl" "$RUNNER_TEMP/actionlint-findings.sorted.jsonl"' in compare
-        and "uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\n" in upload
+        and "uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7\n" in upload
         and "if: failure()\n" in upload
         and "name: actionlint-findings\n" in upload
         and "path: ${{ runner.temp }}/actionlint-findings.jsonl\n" in upload
@@ -859,19 +859,19 @@ windows_export_checkout = """      - uses: actions/checkout@3d3c42e5aac5ba805825
           persist-credentials: false
 """
 windows_export_assets_download = """      - name: Download Windows release assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: windows-release-assets
           path: verified/windows
 """
 windows_export_evidence_download = """      - name: Download Windows native evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: windows-native-evidence
           path: verified/windows-native-evidence
 """
 windows_export_upload = """      - name: Retain Windows export verifier report
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-export-rehearsal-verifier
           path: audit/windows-export-rehearsal.txt
@@ -1170,7 +1170,7 @@ checks = {
     and len(re.findall(r"run: python scripts/release-audit\.py ", release)) == 3,
     "Windows release consumes reviewed native-stage evidence end to end": (
         "        if: ${{ inputs.export_release_assets }}\n"
-        "        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\n"
+        "        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7\n"
         "        with:\n"
         "          name: windows-native-evidence\n" in win_validation
         and "python3 scripts/windows-native-evidence.py prepare" in win_validation
@@ -1278,7 +1278,7 @@ permissions:
         run: rm -rf dist/macos target/package-macos target/macos-runtime-validation
       - name: Retain JSON evidence only
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
 """ in macos,
     "preview corpus network smoke follows packaging (Linux) and native regressions (macOS)": (
         ci_job_block("linux-release").index("      - name: Package Linux AppDir and Debian installer")

@@ -409,7 +409,7 @@ ALLOWED_ACTIONS = frozenset((
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
     "ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756",
     "dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc",
-    "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
 ))
 UPLOAD_ACTION_PREFIX = "actions/upload-artifact@"
 UPLOAD_EXPORT_INPUT = "inputs.export_release_assets"
