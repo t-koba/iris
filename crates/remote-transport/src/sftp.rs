@@ -18,7 +18,7 @@ use tokio::runtime::Handle as RuntimeHandle;
 mod adapter;
 mod connection;
 mod upload;
-pub use upload::{StageUpload, StageUploadEvent, StageUploadTrace};
+pub use upload::{StageUpload, StageUploadEvent, StageUploadTrace, StageUploadTransferParameters};
 
 pub use adapter::SftpAdapter;
 pub use connection::SftpConnectionOptions;

@@ -145,8 +145,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 phases.sync(&writer).await?;
             }
             if let Some(trace) = trace.as_ref() {
+                let (read_payload, write_payload, read_request_window, write_request_window) =
+                    match trace.transfer_parameters() {
+                        Some(parameters) => (
+                            parameters.read_payload_bytes.to_string(),
+                            parameters.write_payload_bytes.to_string(),
+                            parameters.read_request_window.to_string(),
+                            parameters.write_request_window.to_string(),
+                        ),
+                        None => (
+                            "-".to_owned(),
+                            "-".to_owned(),
+                            "-".to_owned(),
+                            "-".to_owned(),
+                        ),
+                    };
                 println!(
-                    "trace=sftp_move_upload source_eof_ms={} fsync_started_ms={} fsync_finished_ms={} fstat_finished_ms={} writeback_hint_finished_ms={} readback_started_ms={} readback_finished_ms={} readback_close_started_ms={} readback_close_finished_ms={} upload_close_started_ms={} upload_close_finished_ms={} returned_ms={:.3}",
+                    "trace=sftp_move_upload read_payload_bytes={} write_payload_bytes={} read_request_window={} write_request_window={} source_eof_ms={} fsync_started_ms={} fsync_finished_ms={} fstat_finished_ms={} writeback_hint_finished_ms={} readback_started_ms={} readback_finished_ms={} readback_close_started_ms={} readback_close_finished_ms={} upload_close_started_ms={} upload_close_finished_ms={} returned_ms={:.3}",
+                    read_payload,
+                    write_payload,
+                    read_request_window,
+                    write_request_window,
                     trace_ms(trace, StageUploadEvent::SourceEof),
                     trace_ms(trace, StageUploadEvent::FsyncStarted),
                     trace_ms(trace, StageUploadEvent::FsyncFinished),

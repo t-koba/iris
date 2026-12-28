@@ -2,6 +2,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -55,13 +56,23 @@ pub enum StageUploadEvent {
 
 const STAGE_UPLOAD_EVENT_COUNT: usize = StageUploadEvent::UploadCloseFinished as usize + 1;
 
-/// Lightweight, optional timestamps for one measured staged upload.
+/// Effective SFTP payload sizes after peer/client limits, plus bounded request windows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StageUploadTransferParameters {
+    pub read_payload_bytes: usize,
+    pub write_payload_bytes: usize,
+    pub read_request_window: usize,
+    pub write_request_window: usize,
+}
+
+/// Lightweight, optional timing and transfer parameters for one measured staged upload.
 ///
 /// Event times are relative to the caller-supplied origin. The collector does
 /// not affect transfer decisions and is intended for focused performance traces.
 pub struct StageUploadTrace {
     origin: Instant,
     events: [AtomicU64; STAGE_UPLOAD_EVENT_COUNT],
+    transfer_parameters: Mutex<Option<StageUploadTransferParameters>>,
 }
 
 impl StageUploadTrace {
@@ -69,6 +80,7 @@ impl StageUploadTrace {
         Self {
             origin,
             events: std::array::from_fn(|_| AtomicU64::new(0)),
+            transfer_parameters: Mutex::new(None),
         }
     }
 
@@ -89,6 +101,17 @@ impl StageUploadTrace {
             .load(Ordering::Relaxed)
             .checked_sub(1)
             .map(Duration::from_nanos)
+    }
+
+    fn set_transfer_parameters(&self, parameters: StageUploadTransferParameters) {
+        if let Ok(mut slot) = self.transfer_parameters.lock() {
+            *slot = Some(parameters);
+        }
+    }
+
+    /// Available after the move upload binds its parallel SFTP readback handle.
+    pub fn transfer_parameters(&self) -> Option<StageUploadTransferParameters> {
+        self.transfer_parameters.lock().ok().and_then(|slot| *slot)
     }
 }
 
@@ -361,6 +384,14 @@ impl SftpClient {
             }
             (None, _) => None,
         };
+        if let (Some(trace), Some(reader)) = (trace, parallel_handle.as_ref()) {
+            trace.set_transfer_parameters(StageUploadTransferParameters {
+                read_payload_bytes: reader.session.read_size,
+                write_payload_bytes: write_size,
+                read_request_window: transfer_window(reader.session.read_size),
+                write_request_window: window,
+            });
+        }
         let reset_result = async {
             stage.set_len(offset).await?;
             if self.0.reply(raw.fstat(id).await)?.attrs.size != Some(offset) {

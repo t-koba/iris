@@ -11,6 +11,7 @@ mod sftp;
 pub use sftp::{
     SftpAdapter, SftpClient, SftpConnectionOptions, SftpDirCursor, SftpDirEntry, SftpError,
     SftpMetadata, SftpStatusCode, StageUpload, StageUploadEvent, StageUploadTrace,
+    StageUploadTransferParameters,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
