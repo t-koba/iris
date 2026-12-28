@@ -311,6 +311,27 @@ impl SftpClient {
             let mut writes: stream::FuturesUnordered<WriteAck<'_>> =
                 stream::FuturesUnordered::new();
             let session = &self.0;
+            // Queue a server fsync for each completed interval of
+            // acknowledged writes, so the flush overlaps the remaining
+            // writes and the readback instead of tailing the transfer.
+            // The final fsync below still gates publication.
+            let mut syncs: stream::FuturesUnordered<
+                Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>>,
+            > = stream::FuturesUnordered::new();
+            let mut next_sync_at = EARLY_STAGE_SYNC_BYTES;
+            macro_rules! queue_due_syncs {
+                () => {
+                    if is_move {
+                        while prefix >= next_sync_at && next_sync_at < length {
+                            syncs.push(Box::pin(async move {
+                                session.reply(raw.fsync(id).await)?;
+                                Ok::<(), io::Error>(())
+                            }));
+                            next_sync_at += EARLY_STAGE_SYNC_BYTES;
+                        }
+                    }
+                };
+            }
             let mut data = vec![0; length.min(write_size as u64) as usize];
             let mut reader = reader;
             for offset in (0..length).step_by(write_size) {
@@ -325,6 +346,10 @@ impl SftpClient {
                         biased;
                         Some(result) = writes.next(), if !writes.is_empty() => {
                             note_ack(&mut pending, &mut prefix, progress.as_ref(), result, length, write_size)?;
+                            queue_due_syncs!();
+                        }
+                        Some(result) = syncs.next(), if !syncs.is_empty() => {
+                            result?;
                         }
                         result = &mut read, if writes.len() + pending.len() < window => { result?; break; }
                     }
@@ -350,6 +375,10 @@ impl SftpClient {
                         length,
                         write_size,
                     )?;
+                    queue_due_syncs!();
+                }
+                while let Some(result) = syncs.next().await {
+                    result?;
                 }
                 let mut extra = [0; 1];
                 if reader.read(&mut extra).await? != 0 {
