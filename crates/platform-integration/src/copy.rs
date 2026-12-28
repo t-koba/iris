@@ -4,6 +4,10 @@ use std::{io, path::Path};
 /// Coalesce progressive stage writeback hints over this many contiguous bytes.
 pub const WRITEBACK_HINT_INTERVAL_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Start local-stage writeback before the final sync tail builds up.
+#[cfg(target_os = "linux")]
+const STREAM_WRITEBACK_HINT_BYTES: u64 = 1024 * 1024;
+
 /// Result of attempting a best-effort stage writeback hint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WritebackHint {
@@ -48,7 +52,7 @@ pub async fn stream_to_stage(
         if local_move
             && copied > scheduled
             && (buffer.is_empty()
-                || copied.saturating_sub(scheduled) >= WRITEBACK_HINT_INTERVAL_BYTES)
+                || copied.saturating_sub(scheduled) >= STREAM_WRITEBACK_HINT_BYTES)
             && (buffer.is_empty() || pending.as_ref().is_none_or(|task| task.is_finished()))
         {
             use std::os::fd::AsFd;
