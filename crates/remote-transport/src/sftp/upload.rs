@@ -86,10 +86,11 @@ async fn read_stage_challenge(
 }
 
 impl SftpClient {
-    // Pool one verifier session per writer. Prefer a separate SSH connection
-    // when default trust paths are available, so bulk readback does not share
-    // the writer's SSH packet stream. Fall back to another channel on that
-    // authenticated connection. A timed-out session is terminal for the job.
+    // Pool one verifier SFTP subsystem per session. Prefer a second channel on
+    // the authenticated SSH connection: it has an independent request loop
+    // without another login. If the server cannot open that channel, use a
+    // second SSH connection. A timed-out session is terminal for the job, so
+    // never spend a login on its verifier.
     async fn verifier_client(&self) -> Option<SftpClient> {
         if self.has_timed_out() {
             return None;
@@ -99,28 +100,29 @@ impl SftpClient {
             return Some(client.clone());
         }
         *slot = None;
-        if let Some(options) = self.0.connection_options.as_ref() {
-            if let Ok(client) =
-                Self::connect_inner(options, None, None, Arc::clone(&self.0.timed_out)).await
-            {
-                *slot = Some(client.clone());
-                return Some(client);
+        if let Some(ssh) = self.0.ssh.as_ref() {
+            if let Ok(stream) = open_sftp_channel(ssh).await {
+                if let Ok(client) = Self::init_with_timeout(
+                    stream,
+                    None,
+                    self.0.setup_timeout,
+                    Arc::clone(&self.0.timed_out),
+                    None,
+                )
+                .await
+                {
+                    *slot = Some(client.clone());
+                    return Some(client);
+                }
             }
         }
         if self.has_timed_out() {
             return None;
         }
-        let ssh = self.0.ssh.as_ref()?;
-        let stream = open_sftp_channel(ssh).await.ok()?;
-        let client = Self::init_with_timeout(
-            stream,
-            None,
-            self.0.setup_timeout,
-            Arc::clone(&self.0.timed_out),
-            None,
-        )
-        .await
-        .ok()?;
+        let options = self.0.connection_options.as_ref()?;
+        let client = Self::connect_inner(options, None, None, Arc::clone(&self.0.timed_out))
+            .await
+            .ok()?;
         *slot = Some(client.clone());
         Some(client)
     }
