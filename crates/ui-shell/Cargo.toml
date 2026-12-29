@@ -100,8 +100,8 @@ flate2 = { workspace = true }
 embed-resource = "3.0.12"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# mundy's broad zbus range includes versions affected by RUSTSEC-2026-0724.
-zbus = { version = "5.19.1", default-features = false }
+# Keep mundy's broad zbus range on fixed zbus/zvariant for RUSTSEC-2026-0724, -0740 and -0741.
+zbus = { version = "5.19.2", default-features = false }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # macOS keeps the system allocator (see main.rs).
