@@ -216,13 +216,17 @@ pub fn parse_date_end(value: &str) -> Option<i64> {
 
 fn parse_date_range(value: &str) -> Option<RangeFilter<i64>> {
     let (start, end) = value.split_once("..")?;
-    Some(RangeFilter {
-        min: (!start.is_empty())
-            .then(|| parse_date_start(start))
-            .flatten(),
-        max: (!end.is_empty()).then(|| parse_date_end(end)).flatten(),
-    })
-    .filter(|range| range.min.is_some() || range.max.is_some())
+    let min = if start.is_empty() {
+        None
+    } else {
+        Some(parse_date_start(start)?)
+    };
+    let max = if end.is_empty() {
+        None
+    } else {
+        Some(parse_date_end(end)?)
+    };
+    (min.is_some() || max.is_some()).then_some(RangeFilter { min, max })
 }
 
 /// The local `YYYY-MM-DD` date shown for an epoch-second timestamp.
@@ -390,6 +394,46 @@ mod tests {
                 max: Some(2_000_000),
             })
         );
+    }
+
+    #[test]
+    fn date_ranges_reject_invalid_bounds_but_keep_open_ends() {
+        let start = parse_date_start("2024-01-02").unwrap();
+        let end = parse_date_end("2024-01-31").unwrap();
+        for (token, expected) in [
+            (
+                "date:2024-01-02..",
+                RangeFilter {
+                    min: Some(start),
+                    max: None,
+                },
+            ),
+            (
+                "date:..2024-01-31",
+                RangeFilter {
+                    min: None,
+                    max: Some(end),
+                },
+            ),
+        ] {
+            let parsed = parse_filter_tokens(token);
+            assert!(parsed.warnings.is_empty(), "{token}");
+            assert_eq!(parsed.model.date, Some(expected), "{token}");
+        }
+
+        for token in ["date:not-a-date..2024-01-31", "date:2024-01-02..not-a-date"] {
+            let parsed = parse_filter_tokens(&format!("{token} text:keep"));
+            assert_eq!(parsed.model.date, None, "{token}");
+            assert_eq!(parsed.model.text, "keep", "{token}");
+            assert_eq!(
+                parsed.warnings,
+                [ParseWarning {
+                    token: token.into(),
+                    reason: "invalid date range".into(),
+                }],
+                "{token}"
+            );
+        }
     }
 
     #[test]
