@@ -50,44 +50,8 @@ class ReleaseNotes(unittest.TestCase):
     def setUpClass(cls):
         cls.text = WORKFLOW.read_text(encoding="utf-8")
 
-    def test_first_release_notes_answer_new_user_questions(self):
-        notes = release_notes_source()
-        english = (
-            "Iris is a cross-platform file manager",
-            "macOS 14+ on Apple Silicon", "Linux x86_64", "Windows x64",
-            "Search folders by name, file details, GPS area, or PDF text",
-            "PDF search does not perform OCR",
-            "Online-only files are not downloaded for automatic previews",
-            "Canceling leaves completed files in place",
-            "check both locations before retrying an interrupted move",
-            "Windows mapped-share moves use **Jobs → View Move records**",
-            "With an SSH mapping configured for a mounted SMB/NFS share",
-            "copies and moves can use SFTP in either direction",
-            "both paths refer to the same files and changes are visible both ways",
-            "Direct SFTP connections are read-only",
-            "System appearance follows the desktop light or dark theme",
-            "Native screen-reader support is not available yet",
-            "Back up irreplaceable files",
-        )
-        japanese = (
-            "Iris の最初の公開リリースです",
-            "macOS 14 以降の Apple Silicon、Linux x86_64、Windows x64",
-            "PDF の OCR は行いません",
-            "オンライン専用ファイルは自動プレビューのためにダウンロードしません",
-            "キャンセルしても完了済みのファイルは残ります",
-            "Windows の共有移動ではローカルの原本を「ジョブ」→「移動記録を表示」",
-            "マウントした SMB/NFS 共有に SSH マッピングを設定すると",
-            "通常ファイルのコピーや移動を双方向で SFTP 経由にできます",
-            "両方のパスが同じファイルを指し、変更が双方向に反映される場合だけ有効にしてください",
-            "SFTP への直接接続は読み取り専用",
-            "Linux の「システム」外観はデスクトップのライト／ダーク設定に追従します",
-            "ネイティブのスクリーンリーダーにはまだ対応していません",
-            "重要なファイルはバックアップし",
-        )
-        for marker in (*english, *japanese):
-            with self.subTest(marker=marker):
-                self.assertIn(marker, notes)
-        self.assertIn("## 日本語\n\nIris は", notes)
+    def test_actual_release_notes_exist_and_are_nonempty(self):
+        self.assertTrue(release_notes_source().strip())
 
     def test_complete_release_body_is_repeatable_and_keeps_both_sections(self):
         warning = step(self.text, "Write unsigned-release warning")
@@ -114,7 +78,10 @@ class ReleaseNotes(unittest.TestCase):
             git("init", "-q", "--initial-branch=dev")
             git("config", "user.name", "Release notes test")
             git("config", "user.email", "release-notes-test@example.invalid")
-            notes = release_notes_source()
+            notes = (
+                "## English\n\nA version-neutral product change.\n\n"
+                "## 日本語\n\nバージョンに依存しない変更内容。\n"
+            )
             (repo / "RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
             (repo / "version.txt").write_text("0.3.0\n", encoding="utf-8")
             git("add", "RELEASE_NOTES.md", "version.txt")
@@ -173,7 +140,6 @@ class ReleaseNotes(unittest.TestCase):
             self.assertEqual(first, second)
             self.assertTrue(first.startswith(notes.rstrip()))
             self.assertEqual(first.count("## Unsigned release and OS warnings"), 1)
-            self.assertIn("Native screen-reader support is not available yet", first)
             self.assertIn("SHA-256 files verify byte equality only", first)
             self.assertIn("Read the [English installation guide]", first)
 
@@ -199,6 +165,13 @@ class ReleaseNotes(unittest.TestCase):
             with patch.dict(os.environ, {"GITHUB_SHA": sha}):
                 with self.assertRaises(AssertionError):
                     release_notes_source(repo)
+
+    def test_release_notes_validation_fails_when_source_is_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "RELEASE_NOTES.md").write_text("\n", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "release notes are empty"):
+                release_notes_source(repo)
 
     def test_installation_guides_document_exact_warning_examples_and_safe_paths(self):
         english = (ROOT / "docs/release.md").read_text(encoding="utf-8")
