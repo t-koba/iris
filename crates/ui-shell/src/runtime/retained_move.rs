@@ -180,6 +180,7 @@ async fn prepare_retained_proposal_inner(
         Share(Box<ShareSource>),
         Local(std::sync::Arc<LocalFsAdapter>),
     }
+    let job_store = std::sync::Arc::clone(&runtime.job_store);
     let source = source.clone();
     let destination_path = destination_path.to_owned();
     let prepared = tokio::task::spawn_blocking(move || {
@@ -251,7 +252,7 @@ async fn prepare_retained_proposal_inner(
             iris_transfer::executor::RetainedMoveProposal::propose(
                 adapter,
                 &selected,
-                std::sync::Arc::clone(&runtime.job_store),
+                job_store,
                 reservation,
             )
             .await
