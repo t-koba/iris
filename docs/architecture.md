@@ -84,13 +84,13 @@ graph TD
 
 ### アクセシビリティ
 
-Iced 0.14 は AccessKit の意味ツリーを統合していません。Kudelma の [2026-11 spike](https://github.com/brylie/Kudelma/blob/main/docs/research/2026-11-a11y-beside-iced-spike.md) は `window::run` と macOS の `SubclassingAdapter` で Iced を fork せず既存ウィンドウに接続し、支援技術の操作をアプリの通常メッセージへ戻せることを示しています。ただし、その UI は Iris と異なり単一の plain-data snapshot から描画し、spike 自身も VoiceOver の名前・値の問題、フォーカス、モーダル、未対応ウィジェットを残し、Windows と Linux は未検証です。これは接続方法の実現可能性であり、Iris の完成した支援技術対応ではありません。
+Iced 0.14 は AccessKit の意味ツリーを統合していません。[`accesskit_xplat`](https://crates.io/crates/accesskit_xplat) 0.2.3 は既存ウィンドウの raw handle に OS adapter を接続できますが、Iced widget から意味ツリーを構築したり、操作・フォーカス・overlay の lifecycle を管理したりはしません。Iced の [AccessKit PR #3111](https://github.com/iced-rs/iced/pull/3111) は draft のままで、説明上も Button と Text のみを対象とし、`Operation` と Winit 依存の設計課題を残しています。macOS の接続例があることだけでは、三つの配布 OS を覆う Iris の支援技術対応になりません。
 
-Iris には別の UI snapshot がなく、`AppState` から複数の view 関数が通常ウィジェットと仮想化リストを組み立てます。将来の意味ツリーはこの同じ状態・描画経路から名前、役割、選択、フォーカス、操作を導き、モーダルが入力を受け持つ間は背後の項目を無効化または隠す必要があります。別に手入れするツリーや定期的な全再構築は、画面と食い違い、更新コストも増やすため採用しません。
+Iris は `AppState` から通常 widget と仮想化リストを組み立てます。描画済みの行だけを包む方式では、未表示の項目、overlay、モーダル、選択とフォーカス、ファイル操作の各 widget を一貫して表せず、画面と意味ツリーが食い違います。独立した UI tree や対象範囲を限定した adapter は採用しません。
 
-[AccessKit](https://accesskit.dev/) には Windows UI Automation、macOS NSAccessibility、Linux AT-SPI の adapter があります。Linux adapter `accesskit_unix` 0.24.2 の `zbus` 要件 `^5.19` は、[RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html) を修正した `zbus` 5.19.1 を受け入れます。Iced の Linux system-theme integration が使う `mundy` 0.2.3 の要件 `^5.0.0` も同じ修正版を受け入れます。Iris は Linux system-theme detection を有効にし、`Cargo.lock` で修正済み版を選びます。この修正でテーマ検出の依存は解決しますが、Iced 0.14 に意味ツリーや操作 lifecycle が加わるわけではありません。Linux の依存に例外を設けたり、自前 D-Bus adapter を追加したりする必要はありません。
+Linux の system-theme integration は `mundy` 0.2.3 経由で D-Bus を使い、`Cargo.lock` は修正済みの `zbus` 5.19.2 と `zvariant` 5.15.2 を選びます。これはテーマ検出の依存を修正しますが、Iced 0.14 に意味ツリーや操作 lifecycle を加えるものではありません。
 
-**判断:** Linux system-theme integration は修正済み `zbus` で利用できますが、Iced 0.14 には native accessibility tree と action lifecycle がありません。支援技術向けに独立した UI tree を追加すると通常画面と食い違うため、採用しません。保守中の Iced release に三つの配布 OS を覆う統合が入った時点で、既存 view から共有 projection を導き、仮想リスト・選択・フォーカス・ダイアログ、各操作 widget の役割と action routing を検査してから各 OS の支援技術で確認します。Iced の upstream 状況は [issue #552](https://github.com/iced-rs/iced/issues/552) を参照します。
+**判断:** 現在の Iced 0.14 で Iris のネイティブな画面読み上げ対応を提供できる、保守可能で完全な統合方法は確認できません。Iced に統合が入るか、実際の widget tree から役割・状態・操作を一貫して導く公開 API が得られた時点で、仮想リスト、選択・フォーカス、overlay とダイアログ、主要なファイル操作を含めて再評価します。現状の制限は [リリースノート](../RELEASE_NOTES.md) に明記しています。
 
 ## 主な処理の流れ
 
