@@ -623,6 +623,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn callback_stops_when_the_listing_consumer_cancels() {
+        let (sender, receiver) = mpsc::channel(1);
+        sender.send(EnumerationEvent::Accepted).await.unwrap();
+        let callback = Enumerator {
+            path: PathBuf::from("/run/user/1000/gvfs/share"),
+            sender,
+        };
+        let task = tokio::spawn(async move {
+            callback
+                .got_info(vec![vec![
+                    attr("standard::name", b"first\0".to_vec()),
+                    attr("standard::type", 1u32),
+                ]])
+                .await;
+        });
+        tokio::task::yield_now().await;
+        drop(receiver);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("cancelled listing callback returns")
+            .expect("callback task completes");
+    }
+
+    #[tokio::test]
     async fn malformed_name_types_fail_the_callback_instead_of_dropping_rows() {
         let (sender, mut receiver) = mpsc::channel(1);
         let callback = Enumerator {
