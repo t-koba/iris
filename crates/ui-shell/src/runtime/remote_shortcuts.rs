@@ -258,6 +258,30 @@ impl AppRuntime {
             .clone()
     }
 
+    /// Require one valid mapping on the SMB side; ambiguity falls back to the mount.
+    pub(super) fn has_mapped_smb_route(
+        &self,
+        source_kind: VolumeKind,
+        source_path: &Path,
+        destination_kind: VolumeKind,
+        destination_path: &Path,
+    ) -> bool {
+        let (upload, download) = self.lookup_transport_mappings(destination_path, source_path);
+        match (upload, download) {
+            (Some(mapping), None) => {
+                source_kind == VolumeKind::Local
+                    && destination_kind == VolumeKind::Smb
+                    && mapping.validate().is_ok()
+            }
+            (None, Some(mapping)) => {
+                source_kind == VolumeKind::Smb
+                    && destination_kind == VolumeKind::Local
+                    && mapping.validate().is_ok()
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn has_mapped_parent(&self, destination: &Path) -> bool {
         let dest_dir = destination.parent().unwrap_or(destination);
         let mappings = self

@@ -41,6 +41,62 @@ fn mapped_native_copy_keeps_unix_trash_eligibility() {
     assert_eq!(runtime.can_undo_local_copy(&destination), cfg!(unix));
 }
 
+#[test]
+fn mapped_smb_route_requires_a_mapping_on_the_share_side() {
+    let temp = tempfile::tempdir().unwrap();
+    let mount = temp.path().join("mount");
+    let local = temp.path().join("local");
+    std::fs::create_dir_all(&mount).unwrap();
+    std::fs::create_dir_all(&local).unwrap();
+    let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+    runtime.set_remote_transport_mappings(vec![mapping(&mount)]);
+
+    assert!(runtime.has_mapped_smb_route(
+        VolumeKind::Local,
+        &local.join("source"),
+        VolumeKind::Smb,
+        &mount.join("destination"),
+    ));
+    assert!(runtime.has_mapped_smb_route(
+        VolumeKind::Smb,
+        &mount.join("source"),
+        VolumeKind::Local,
+        &local.join("destination"),
+    ));
+    assert!(!runtime.has_mapped_smb_route(
+        VolumeKind::Local,
+        &local.join("source"),
+        VolumeKind::Smb,
+        &local.join("destination"),
+    ));
+    assert!(!runtime.has_mapped_smb_route(
+        VolumeKind::Smb,
+        &local.join("source"),
+        VolumeKind::Local,
+        &local.join("destination"),
+    ));
+
+    let mut ambiguous = mapping(&local);
+    ambiguous.id = "m2".into();
+    runtime.set_remote_transport_mappings(vec![mapping(&mount), ambiguous]);
+    assert!(!runtime.has_mapped_smb_route(
+        VolumeKind::Local,
+        &local.join("source"),
+        VolumeKind::Smb,
+        &mount.join("destination"),
+    ));
+
+    let mut invalid = mapping(&mount);
+    invalid.remote_base_path = "relative".into();
+    runtime.set_remote_transport_mappings(vec![invalid]);
+    assert!(!runtime.has_mapped_smb_route(
+        VolumeKind::Local,
+        &local.join("source"),
+        VolumeKind::Smb,
+        &mount.join("destination"),
+    ));
+}
+
 #[tokio::test]
 async fn failed_ssh_setup_is_shared_by_siblings_but_not_the_next_copy() {
     let temp = tempfile::tempdir().unwrap();

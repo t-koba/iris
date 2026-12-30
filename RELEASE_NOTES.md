@@ -14,7 +14,7 @@ Iris is a cross-platform file manager for local disks, mounted SMB/NFS shares, r
 
 - File jobs show progress and keep conflict choices and cancellation per file. Canceling leaves completed files in place; check both locations before retrying an interrupted move.
 - Moves verify the destination before removing the source when the connection supports safe recovery. Undo and recovery options vary by operating system and destination; Windows mapped-share moves use **Jobs → View Move records** for the local source, and leave a `.iris-recovery` file on the share.
-- With an SSH mapping configured for a mounted SMB/NFS share, eligible regular-file copies and moves can use SFTP in either direction. Enable this only when both paths refer to the same files and changes are visible both ways. If a mapping is ambiguous or the server cannot provide required synchronization, Iris uses the mount instead. Verified network moves may use extra bandwidth and take longer than copies. Mapped SFTP moves avoid redundant SFTP or local-stage writes for all-zero blocks while continuing to verify the complete file.
+- With an SSH mapping for a mounted SMB/NFS share, eligible regular-file copies and moves to or from a separate local disk can carry data over SFTP per file. Conflicts and destination installation remain in the normal transfer path. Use a mapping only when both paths refer to the same files and changes are visible both ways. If a mapping is ambiguous or the server cannot provide required synchronization, Iris uses the mount instead. Verified network moves may use extra bandwidth and take longer than copies. Mapped SFTP moves avoid redundant SFTP or local-stage writes for all-zero blocks while continuing to verify the complete file.
 
 ## Connections and availability
 
@@ -40,7 +40,7 @@ Iris は、ローカルディスク、マウントした SMB/NFS 共有、読み
 
 - ファイルごとに進行状況と競合の選択を管理します。キャンセルしても完了済みのファイルは残ります。移動が中断した場合は、再試行前に移動元と移動先を確認してください。
 - 安全な復旧が可能な接続では、移動先を照合してから原本を削除します。「元に戻す」と復旧方法は OS や接続先によって異なります。Windows の共有移動ではローカルの原本を「ジョブ」→「移動記録を表示」から、共有上の原本を `.iris-recovery` ファイルから復元します。
-- マウントした SMB/NFS 共有に SSH マッピングを設定すると、条件を満たす通常ファイルのコピーや移動を双方向で SFTP 経由にできます。両方のパスが同じファイルを指し、変更が双方向に反映される場合だけ有効にしてください。マッピングが曖昧な場合やサーバーが必要な同期に対応しない場合は、マウント経由で転送します。ネットワーク上の移動は照合のためコピーより通信量が増え、時間がかかる場合があります。マウントした SFTP 移動では、全ゼロのブロックについて不要な SFTP またはローカルステージへの書き込みを省きながら、ファイル全体の照合を続けます。
+- マウントした SMB/NFS 共有に SSH マッピングを設定すると、別のローカルディスクとの間で条件を満たす通常ファイルのコピーや移動データを SFTP でファイル単位に転送できます。競合処理と転送先への公開は通常の転送経路に残ります。両方のパスが同じファイルを指し、変更が双方向に反映される場合だけ有効にしてください。マッピングが曖昧な場合やサーバーが必要な同期に対応しない場合は、マウント経由で転送します。ネットワーク上の移動は照合のためコピーより通信量が増え、時間がかかる場合があります。マウントした SFTP 移動では、全ゼロのブロックについて不要な SFTP またはローカルステージへの書き込みを省きながら、ファイル全体の照合を続けます。
 
 ### 接続先と提供環境
 

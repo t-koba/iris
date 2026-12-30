@@ -769,8 +769,16 @@ impl AppRuntime {
             && matches!(dst_resolved.kind, VolumeKind::Nfs | VolumeKind::Local)
             && !self.is_virtual_display_path(&src.display_path)
             && !self.is_virtual_display_path(&dst.to_string_lossy());
+        // Native SMB mounts are localfs-backed; a valid, one-sided mapping opts them into SFTP.
+        let mapped_smb_relay = !same_backend
+            && concrete_fs(&src_resolved)
+            && concrete_fs(&dst_resolved)
+            && !self.is_virtual_display_path(&src.display_path)
+            && !self.is_virtual_display_path(&dst.to_string_lossy())
+            && self.has_mapped_smb_route(src_resolved.kind, src_path, dst_resolved.kind, dst);
+        let transfer_relay = filesystem_relay || mapped_smb_relay;
         let verified_move =
-            cfg!(any(target_os = "linux", target_os = "macos")) && is_move && filesystem_relay;
+            cfg!(any(target_os = "linux", target_os = "macos")) && is_move && transfer_relay;
         let mut server_side_move = false;
         if is_move && !verified_move {
             match context.require_move_method(&src_resolved, &dst_resolved, same_backend)? {
@@ -880,7 +888,7 @@ impl AppRuntime {
             None
         };
         // Only verified filesystem moves can bind an SSH stream to the held source.
-        let mapped = if filesystem_relay && (!is_move || verified_move) {
+        let mapped = if transfer_relay && (!is_move || verified_move) {
             let cancel = control.cancel_token();
             tokio::select! {
                 biased;
