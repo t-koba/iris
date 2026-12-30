@@ -304,7 +304,7 @@ async fn streamed_overwrite_refuses_existing_symlink() {
 async fn nfs_publishes_only_complete_staged_files_without_replacement() {
     let temp = TempDir::new().expect("tempdir");
     let backend_id = BackendId("nfs-conflict-test".into());
-    let adapter = LocalFsAdapter::nfs_mount(temp.path().into(), backend_id.clone());
+    let adapter = LocalFsAdapter::network_mount(temp.path().into(), backend_id.clone());
     let src = file_ref(&backend_id, "src");
     let dst = file_ref(&backend_id, "dst");
     std::fs::write(temp.path().join("src"), b"source").expect("source");

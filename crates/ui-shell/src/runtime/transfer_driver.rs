@@ -960,7 +960,7 @@ impl AppRuntime {
             let root = dst_resolved.root_path.clone();
             let id = dst_resolved.backend_id.clone();
             let mut writer = if dst_resolved.kind == VolumeKind::Nfs {
-                LocalFsAdapter::nfs_mount(root, id)
+                LocalFsAdapter::network_mount(root, id)
             } else {
                 tokio::task::spawn_blocking(move || LocalFsAdapter::new(root, id))
                     .await

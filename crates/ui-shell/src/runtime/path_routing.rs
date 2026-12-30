@@ -14,44 +14,52 @@ enum DisplayBackendMatch {
 
 impl AppRuntime {
     pub(super) fn register_volume_backend(&self, volume: &MountedVolume) -> Option<BackendId> {
-        if volume.kind != VolumeKind::Nfs {
-            return None;
-        }
-        let backend_id = BackendId(format!("nfs:{}", volume.mount_path.to_str()?));
+        let protocol = match volume.kind {
+            VolumeKind::Smb => "smb",
+            VolumeKind::Nfs => "nfs",
+            _ => return None,
+        };
+        let backend_id = BackendId(format!("{protocol}:{}", volume.mount_path.to_str()?));
 
-        let mut registered_backends = self
-            .registered_backends
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if registered_backends
-            .iter()
-            .any(|backend| backend.root_path == volume.mount_path)
-        {
+        loop {
+            let mut registered_backends = self
+                .registered_backends
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(existing) = registered_backends
+                .iter()
+                .find(|backend| backend.root_path == volume.mount_path)
+            {
+                if existing.kind == volume.kind {
+                    return Some(existing.backend_id.clone());
+                }
+                drop(registered_backends);
+                self.unregister_mount(&volume.mount_path);
+                continue;
+            }
+
+            let adapter = Arc::new(LocalFsAdapter::network_mount(
+                volume.mount_path.clone(),
+                backend_id.clone(),
+            ));
+            self.registry
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .register(backend_id.clone(), adapter);
+            registered_backends.push(RegisteredBackend {
+                oauth_client: None,
+                oauth_token_revoker: None,
+                backend_id: backend_id.clone(),
+                root_path: volume.mount_path.clone(),
+                kind: volume.kind,
+                display_name: volume.name.clone(),
+                // Like local disks, mount routes need no inode at registration.
+                // Resolve actual file identities on access, never stat a potentially
+                // offline server under the registry lock on the UI thread.
+                root_stable_id: StableId("root".into()),
+            });
             return Some(backend_id);
         }
-
-        let adapter = Arc::new(LocalFsAdapter::nfs_mount(
-            volume.mount_path.clone(),
-            backend_id.clone(),
-        ));
-
-        self.registry
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .register(backend_id.clone(), adapter);
-        registered_backends.push(RegisteredBackend {
-            oauth_client: None,
-            oauth_token_revoker: None,
-            backend_id: backend_id.clone(),
-            root_path: volume.mount_path.clone(),
-            kind: volume.kind,
-            display_name: volume.name.clone(),
-            // Like local disks, mount routes need no inode at registration.
-            // Resolve actual file identities on access, never stat a potentially
-            // offline server under the registry lock on the UI thread.
-            root_stable_id: StableId("root".into()),
-        });
-        Some(backend_id)
     }
 
     fn registered_route(&self, path: &Path) -> Option<ResolvedBackend> {

@@ -54,7 +54,7 @@ fn destination_reservation_rejects_untrusted_roots_and_invalid_paths() {
     fs::create_dir(&root).unwrap();
     let leaf = Path::new("new");
     assert!(missing.reserve_move_destination(leaf).is_err());
-    assert!(LocalFsAdapter::nfs_mount(root.clone(), id.clone())
+    assert!(LocalFsAdapter::network_mount(root.clone(), id.clone())
         .reserve_move_destination(leaf)
         .is_err());
     let adapter = LocalFsAdapter::new(root.clone(), id);

@@ -3,6 +3,55 @@ mod webdav;
 use super::*;
 use crate::i18n::{initialize, tr};
 
+#[test]
+fn mounted_smb_and_nfs_backends_register_and_follow_mount_lifecycle() {
+    let temp = tempfile::tempdir().unwrap();
+    let smb_path = temp.path().join("smb");
+    let nfs_path = temp.path().join("nfs");
+    std::fs::create_dir_all(&smb_path).unwrap();
+    std::fs::create_dir_all(&nfs_path).unwrap();
+    let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+
+    let smb_id = runtime
+        .register_network_mount(&smb_path, NetworkMountProtocol::Smb)
+        .unwrap();
+    let nfs_id = runtime
+        .register_network_mount(&nfs_path, NetworkMountProtocol::Nfs)
+        .unwrap();
+    assert_ne!(smb_id, nfs_id);
+    assert_eq!(runtime.resolve_backend(&smb_path).backend_id, smb_id);
+    assert_eq!(runtime.resolve_backend(&smb_path).kind, VolumeKind::Smb);
+    assert_eq!(runtime.resolve_backend(&nfs_path).backend_id, nfs_id);
+    assert_eq!(runtime.resolve_backend(&nfs_path).kind, VolumeKind::Nfs);
+
+    runtime.sync_mounted_backends(&[]);
+    assert_eq!(runtime.resolve_backend(&smb_path).kind, VolumeKind::Local);
+    assert_eq!(runtime.resolve_backend(&nfs_path).kind, VolumeKind::Local);
+
+    let volumes = [
+        MountedVolume {
+            name: "smb".into(),
+            mount_path: smb_path.clone(),
+            ejectable: true,
+            kind: VolumeKind::Smb,
+            remote: None,
+        },
+        MountedVolume {
+            name: "nfs".into(),
+            mount_path: nfs_path.clone(),
+            ejectable: true,
+            kind: VolumeKind::Nfs,
+            remote: None,
+        },
+    ];
+    runtime.sync_mounted_backends(&volumes);
+    assert_eq!(runtime.resolve_backend(&smb_path).kind, VolumeKind::Smb);
+    assert_eq!(runtime.resolve_backend(&nfs_path).kind, VolumeKind::Nfs);
+    runtime.sync_mounted_backends(&[]);
+    assert_eq!(runtime.resolve_backend(&smb_path).kind, VolumeKind::Local);
+    assert_eq!(runtime.resolve_backend(&nfs_path).kind, VolumeKind::Local);
+}
+
 #[tokio::test]
 async fn missing_user_root_keeps_only_private_caches_on_disk() {
     let runtime = AppRuntime::initialize_at(None);

@@ -256,8 +256,8 @@ impl LocalFsAdapter {
         }
     }
 
-    /// On Unix, new streamed files require an exclusive hard link. No rename-based exclusion.
-    pub fn nfs_mount(root: PathBuf, backend_id: BackendId) -> Self {
+    /// Network mounts use conservative, non-cloning staged writes.
+    pub fn network_mount(root: PathBuf, backend_id: BackendId) -> Self {
         Self {
             root,
             backend_id,

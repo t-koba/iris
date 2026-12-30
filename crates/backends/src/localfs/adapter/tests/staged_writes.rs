@@ -852,7 +852,7 @@ fn cancelled_streamed_write_removes_partial_staging() {
         let temp = TempDir::new().unwrap();
         let backend_id = BackendId("stream-cancel-test".into());
         let adapter = if mounted {
-            LocalFsAdapter::nfs_mount(temp.path().into(), backend_id.clone())
+            LocalFsAdapter::network_mount(temp.path().into(), backend_id.clone())
         } else {
             LocalFsAdapter::new(temp.path().into(), backend_id.clone())
         };
