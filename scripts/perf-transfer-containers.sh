@@ -25,6 +25,7 @@ smb_user=iris
 smb_port="${IRIS_PERF_SMB_PORT:-1445}"
 smb_mount="${IRIS_PERF_SMB_MOUNT:-}"
 cifs_stages="${IRIS_PERF_CIFS_STAGES:-0}"
+cifs_stage_mount=""
 smb_paging_files="${IRIS_PERF_SMB_PAGING_FILES:-0}"
 skip_smb="${IRIS_PERF_SKIP_SMB:-0}"
 skip_sftp="${IRIS_PERF_SKIP_SFTP:-0}"
@@ -75,10 +76,13 @@ Environment:
   IRIS_PERF_SMB_PORT         Loopback SMB port (default: 1445).
   IRIS_PERF_CIFS_STAGES=1    Also test SFTP over a Linux SMB3 mount (both Docker servers,
                              cifs-utils and noninteractive sudo required).
+                             With IRIS_PERF_APP_COPY=1, run the application mapped-SMB
+                             functional test instead of low-level or throughput runs.
   IRIS_PERF_SMB_MOUNT        Existing SMB mount path to benchmark. If unset,
                              macOS is auto-mounted; Linux prints mount guidance.
   IRIS_PERF_SFTP_BASELINE    Compare to a trusted dev sftp_perf_transfer binary.
-  IRIS_PERF_APP_COPY=1       Run the Linux application copy test instead of SFTP benchmarks.
+  IRIS_PERF_APP_COPY=1       Run a Linux application transfer test instead of benchmarks.
+                             Combine with IRIS_PERF_CIFS_STAGES=1 for mapped SMB over CIFS.
   IRIS_PERF_SKIP_SMB=1       Run only SFTP benchmarks.
   IRIS_PERF_SKIP_SFTP=1      Run only SMB integration/benchmarks.
   IRIS_PERF_SMB_MIN_PROTOCOL Samba server minimum protocol (for example SMB2_10).
@@ -321,18 +325,23 @@ roundtrip_sftp_fixture() {
   )
 }
 
+run_application_transfer_test() {
+  local test_name="$1" fixture_mount="$2" log="$3"
+  (
+    cd "$repo_root"
+    export IRIS_FIXTURE_USER=iris IRIS_FIXTURE_PASSWORD=iris
+    export IRIS_FIXTURE_PORT="$sftp_port" IRIS_FIXTURE_MOUNT="$fixture_mount"
+    export XDG_DATA_HOME="$HOME/.local/share" XDG_CONFIG_HOME="$HOME/.config"
+    mkdir -p "$XDG_DATA_HOME"
+    cargo test --locked -p iris-ui-shell --lib "$test_name" -- --ignored --nocapture | tee "$log"
+    grep -q '1 passed' "$log"
+  )
+}
+
 run_sftp_benchmarks() {
   prepare_known_hosts
   if [[ "${IRIS_PERF_APP_COPY:-0}" == 1 ]]; then
-    (
-      cd "$repo_root"
-      export IRIS_FIXTURE_USER=iris IRIS_FIXTURE_PASSWORD=iris
-      export IRIS_FIXTURE_PORT="$sftp_port" IRIS_FIXTURE_MOUNT="$stage_root"
-      export XDG_DATA_HOME="$HOME/.local/share" XDG_CONFIG_HOME="$HOME/.config"
-      mkdir -p "$XDG_DATA_HOME"
-      cargo test --locked -p iris-ui-shell --lib mapped_ssh_container -- --ignored --nocapture | tee "$work_root/app-copy.log"
-      grep -q '1 passed' "$work_root/app-copy.log"
-    )
+    run_application_transfer_test mapped_ssh_container "$stage_root" "$work_root/app-copy.log"
     return
   fi
   if [[ -n "${IRIS_PERF_SFTP_BASELINE:-}" ]]; then
@@ -544,26 +553,39 @@ EOF
   esac
 }
 
-# Run the same SSH client against a second view of the stage directory.
 # Keep the mount outside the recursively cleaned fixture tree, even on error.
-roundtrip_cifs_stages() (
-  local share
-  share=$(mktemp -d /tmp/iris-cifs.XXXXXXXX)
-  trap 'if mountpoint -q "$share"; then sudo -n umount "$share" || exit 1; fi; rmdir "$share"' EXIT
+# Call from a subshell so the per-mount EXIT trap cannot replace main cleanup.
+mount_cifs_stage() {
+  cifs_stage_mount=$(mktemp -d /tmp/iris-cifs.XXXXXXXX)
+  trap 'if mountpoint -q "$cifs_stage_mount"; then sudo -n umount "$cifs_stage_mount" || exit 1; fi; rmdir "$cifs_stage_mount"' EXIT
   # Samba does not observe writes through the separate SSH server. Request
   # fresh attributes and uncached data rather than depending on SMB leases.
-  sudo -n mount -t cifs //127.0.0.1/bench "$share" \
+  sudo -n mount -t cifs //127.0.0.1/bench "$cifs_stage_mount" \
     -o "port=$smb_port,username=$smb_user,password=iris,vers=3.1.1,seal,uid=$(id -u),dir_mode=0700,file_mode=0600,actimeo=0,cache=none,nolease,nosuid,nodev,noexec"
+}
+
+# Run the same SSH client against a second view of the stage directory.
+roundtrip_cifs_stages() (
+  mount_cifs_stage
   local source="$payload_root/cifs.bin" output="$work_root/sftp-download/cifs.bin"
   head -c 1048576 /dev/urandom >"$source"
-  roundtrip_sftp_fixture "$source" "$output" "$share/stages"
-  cmp "$source" "$share/stages/cifs.bin"
+  roundtrip_sftp_fixture "$source" "$output" "$cifs_stage_mount/stages"
+  cmp "$source" "$cifs_stage_mount/stages/cifs.bin"
   cmp "$source" "$output"
   cmp "$source" "$work_root/sftp-download/cifs.moved"
 )
 
+run_cifs_application_test() (
+  mount_cifs_stage
+  run_application_transfer_test mapped_smb_container "$cifs_stage_mount/stages" "$work_root/app-smb.log"
+)
+
 run_smb_benchmarks() {
   start_samba
+  if [[ "$cifs_stages" == 1 && "${IRIS_PERF_APP_COPY:-0}" == 1 ]]; then
+    run_cifs_application_test
+    return
+  fi
   (
     cd "$repo_root"
     IRIS_SMB_HOST=127.0.0.1 \
@@ -764,7 +786,7 @@ if [[ "$skip_sftp" != "1" ]]; then
 fi
 
 if [[ "$cifs_stages" == 1 ]]; then
-  if [[ "$(uname -s)" != Linux || "$skip_sftp" != 0 || "$skip_smb" != 0 || -n "$work_root$smb_mount${IRIS_PERF_SFTP_BASELINE:-}" || "${IRIS_PERF_APP_COPY:-0}" == 1 ]]; then
+  if [[ "$(uname -s)" != Linux || "$skip_sftp" != 0 || "$skip_smb" != 0 || -n "$work_root$smb_mount${IRIS_PERF_SFTP_BASELINE:-}" ]]; then
     echo "CIFS stage testing requires both Linux containers and a fresh work root" >&2
     exit 2
   fi
@@ -792,7 +814,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [[ "$skip_smb" != 1 || ( "${IRIS_PERF_APP_COPY:-0}" != 1 && -z "${IRIS_PERF_SFTP_BASELINE:-}" ) ]]; then
+if [[ "${IRIS_PERF_APP_COPY:-0}" != 1 && ( "$skip_smb" != 1 || -z "${IRIS_PERF_SFTP_BASELINE:-}" ) ]]; then
   make_payloads
 fi
 if [[ "$skip_sftp" != "1" ]]; then
@@ -802,7 +824,11 @@ if [[ "$skip_sftp" != "1" ]]; then
     stage_root="$work_root/samba-share/stages"
   fi
   start_sftp
-  run_sftp_benchmarks
+  if [[ "$cifs_stages" == 1 && "${IRIS_PERF_APP_COPY:-0}" == 1 ]]; then
+    prepare_known_hosts
+  else
+    run_sftp_benchmarks
+  fi
 fi
 
 if [[ "$skip_smb" != "1" ]]; then

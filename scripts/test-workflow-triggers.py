@@ -626,6 +626,19 @@ def windows_vcpkg_timeout_contract():
     )
 
 
+def mapped_smb_application_contract():
+    """Exercise mapped SMB through the real CIFS fixture as a functional gate."""
+    step = ci_step_block("Mapped SMB application transfers", "linux-containers-fuzz")
+    return (
+        step
+        and 'IRIS_PERF_APP_COPY: "1"' in step
+        and 'IRIS_PERF_CIFS_STAGES: "1"' in step
+        and "run: bash ./scripts/perf-transfer-containers.sh" in step
+        and "IRIS_PERF_SKIP" not in step
+        and ci.count("Mapped SMB application transfers") == 1
+    )
+
+
 def windows_transfer_contract():
     """Require actual passes for native safety probes, including both Move checks."""
     step = ci_step_block("Windows file and transfer regressions", "windows-minimal")
@@ -1179,6 +1192,8 @@ checks = {
         and "python3 scripts/windows-native-evidence.py seal" in release
         and "--require-native-evidence" in release
     ),
+    "Mapped SMB application transfers run in the hosted CIFS flow":
+        mapped_smb_application_contract(),
     "CI reruns bounded SMB diagnostics for exact invalid-parameter/access-denied statuses": (
         smb_diagnostic_status_contract()
         and "IRIS_PERF_SKIP_SFTP=1" in ci

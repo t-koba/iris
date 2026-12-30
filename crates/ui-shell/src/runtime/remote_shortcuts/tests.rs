@@ -482,3 +482,231 @@ async fn mapped_ssh_container() {
     assert_eq!(mounted.undoable, undoable);
     runtime.complete_job(&JobId(2));
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "scripts/perf-transfer-containers.sh supplies the Samba/CIFS and SSH servers"]
+async fn mapped_smb_container() {
+    use std::{env, fs, os::unix::fs::PermissionsExt};
+    let mount = PathBuf::from(env::var_os("IRIS_FIXTURE_MOUNT").unwrap());
+    let mut map = mapping(&mount);
+    map.host = "127.0.0.1".into();
+    map.ssh_port = env::var("IRIS_FIXTURE_PORT").unwrap().parse().unwrap();
+    map.remote_base_path = "/stages".into();
+    map.auth = crate::remote_transport::SshAuthKind::Password;
+    map.ssh_username = env::var("IRIS_FIXTURE_USER").unwrap();
+    map.ssh_password = env::var("IRIS_FIXTURE_PASSWORD").unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(&local.path().join("runtime"));
+    runtime
+        .register_network_mount(&mount, NetworkMountProtocol::Smb)
+        .unwrap();
+    let source = local.path().join("source");
+    let payload: Vec<_> = (0u32..600_000).flat_map(u32::to_le_bytes).collect();
+    fs::write(&source, &payload).unwrap();
+    // This CIFS fixture mounts files as mode 0600; verified moves preserve it.
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    let remote = mount.join("remote-source");
+    fs::write(&remote, &payload).unwrap();
+    let copy = |job, src: &Path, dst: &Path, index| {
+        let object = runtime.object_ref_for_drop_path(src).unwrap();
+        runtime.clone().apply_pending_item(
+            JobId(job),
+            index,
+            PendingFileItem::new(object, dst.to_string_lossy().into_owned()),
+            false,
+            ConflictResolution::Fail,
+            0,
+        )
+    };
+    let move_file = |job, from: &Path, to: &Path, replay| {
+        let mut item = PendingFileItem::new(
+            runtime.object_ref_for_drop_path(from).unwrap(),
+            to.to_string_lossy().into_owned(),
+        );
+        item.replay_source = replay;
+        runtime
+            .clone()
+            .apply_pending_item(JobId(job), 0, item, true, ConflictResolution::Fail, 0)
+    };
+
+    // The same mount route is observable when no mapping is configured.
+    runtime.set_remote_transport_mappings(Vec::new());
+    let fallback = mount.join("fallback");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mounted = STAGE_READY
+        .scope(
+            Box::new(move |route| tx.send(route).unwrap()),
+            copy(1, &source, &fallback, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap(), Route::Mount);
+    assert!(mounted.applied);
+    assert_eq!(fs::read(&fallback).unwrap(), payload);
+    fs::remove_file(&fallback).unwrap();
+    runtime.complete_job(&JobId(1));
+    let fallback_download = local.path().join("fallback-download");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mounted = STAGE_READY
+        .scope(
+            Box::new(move |route| tx.send(route).unwrap()),
+            copy(2, &remote, &fallback_download, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap(), Route::Mount);
+    assert!(mounted.applied);
+    assert_eq!(fs::read(&fallback_download).unwrap(), payload);
+    fs::remove_file(&fallback_download).unwrap();
+    runtime.complete_job(&JobId(2));
+
+    runtime.set_remote_transport_mappings(vec![map.clone()]);
+    let uploaded = mount.join("uploaded-copy");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let copied = STAGE_READY
+        .scope(
+            Box::new(move |route| tx.send(route).unwrap()),
+            copy(3, &source, &uploaded, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap(), Route::Upload);
+    assert!(copied.applied);
+    assert_eq!(fs::read(&uploaded).unwrap(), payload);
+    assert_eq!(fs::read(&source).unwrap(), payload);
+    fs::remove_file(&uploaded).unwrap();
+    runtime.complete_job(&JobId(3));
+    let downloaded = local.path().join("downloaded-copy");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let copied = STAGE_READY
+        .scope(
+            Box::new(move |route| tx.send(route).unwrap()),
+            copy(4, &remote, &downloaded, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap(), Route::Download);
+    assert!(copied.applied && copied.undoable && runtime.can_undo_local_copy(&downloaded));
+    assert_eq!(fs::read(&downloaded).unwrap(), payload);
+    runtime
+        .delete_copy_revision(
+            &downloaded,
+            &copied.install_receipt.unwrap(),
+            &runtime.backend_error_guidance(),
+        )
+        .await
+        .unwrap();
+    assert!(!downloaded.exists());
+    runtime.complete_job(&JobId(4));
+
+    // Conflicts and cancellation stay per-file after the SFTP route is selected.
+    let mut job = 100;
+    for (upload, src) in [(true, source.as_path()), (false, remote.as_path())] {
+        for moving in [false, true] {
+            for fault in ["conflict", "cancel"] {
+                job += 1;
+                let parent = if upload {
+                    mount.as_path()
+                } else {
+                    local.path()
+                };
+                let dir = tempfile::tempdir_in(parent).unwrap();
+                let dst = dir.path().join("target");
+                let target = dst.clone();
+                let cancel = runtime.clone();
+                let (observed, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let result = STAGE_READY
+                    .scope(
+                        Box::new(move |direction| {
+                            observed.send(direction).unwrap();
+                            if fault == "conflict" {
+                                fs::write(&target, b"winner").unwrap();
+                            } else {
+                                cancel.cancel_job(&JobId(job));
+                            }
+                        }),
+                        runtime.clone().apply_pending_item(
+                            JobId(job),
+                            0,
+                            PendingFileItem::new(
+                                runtime.object_ref_for_drop_path(src).unwrap(),
+                                dst.to_string_lossy().into_owned(),
+                            ),
+                            moving,
+                            ConflictResolution::Fail,
+                            0,
+                        ),
+                    )
+                    .await;
+                assert_eq!(
+                    rx.try_recv().unwrap(),
+                    if upload {
+                        Route::Upload
+                    } else {
+                        Route::Download
+                    },
+                    "{fault}: upload={upload}, move={moving}"
+                );
+                assert!(result.is_err(), "{fault}: upload={upload}, move={moving}");
+                assert_eq!(fs::read(src).unwrap(), payload);
+                if fault == "conflict" {
+                    assert_eq!(fs::read(&dst).unwrap(), b"winner");
+                    fs::remove_file(&dst).unwrap();
+                }
+                assert!(!dst.exists());
+                assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+                if fault != "cancel" {
+                    runtime.complete_job(&JobId(job));
+                }
+            }
+        }
+    }
+
+    // Move recovery uses the install receipt and refuses a replaced source.
+    let moved = local.path().join("moved");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let result = STAGE_READY
+        .scope(
+            Box::new(move |route| tx.send(route).unwrap()),
+            move_file(200, &remote, &moved, None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap(), Route::Download);
+    assert!(result.applied && result.undoable && !remote.exists());
+    assert_eq!(fs::read(&moved).unwrap(), payload);
+    let Some(crate::undo::InstallReceipt::Local {
+        source: receipt, ..
+    }) = result.install_receipt
+    else {
+        panic!("no move receipt")
+    };
+    runtime.complete_job(&JobId(200));
+    let held = local.path().join("held");
+    fs::rename(&moved, &held).unwrap();
+    fs::copy(&held, &moved).unwrap();
+    fs::File::open(&moved)
+        .unwrap()
+        .set_modified(fs::metadata(&held).unwrap().modified().unwrap())
+        .unwrap();
+    assert!(move_file(201, &moved, &remote, Some(receipt.clone()))
+        .await
+        .is_err());
+    runtime.complete_job(&JobId(201));
+    assert!(moved.exists() && !remote.exists());
+    fs::remove_file(&moved).unwrap();
+    fs::rename(&held, &moved).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let reversed = STAGE_READY
+        .scope(
+            Box::new(move |route| tx.send(route).unwrap()),
+            move_file(202, &moved, &remote, Some(receipt)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap(), Route::Upload);
+    assert!(reversed.applied && reversed.undoable && !moved.exists());
+    assert_eq!(fs::read(&remote).unwrap(), payload);
+    runtime.complete_job(&JobId(202));
+}
