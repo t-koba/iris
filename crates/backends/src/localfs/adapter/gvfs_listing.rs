@@ -258,8 +258,10 @@ fn raw_entry(directory: &Path, info: Vec<Attribute>) -> Option<RawListEntry> {
         }
     }
 
-    let name = name?;
-    if name.is_empty()
+    // GVFS exposes standard::name as a GLib byte string (`^ay`), including its NUL.
+    let mut name = name?;
+    if name.pop() != Some(0)
+        || name.is_empty()
         || name.as_slice() == b"."
         || name.as_slice() == b".."
         || name.contains(&b'/')
@@ -406,7 +408,7 @@ mod tests {
         let file = raw_entry(
             directory,
             vec![
-                attr("standard::name", b"file.bin".to_vec()),
+                attr("standard::name", b"file.bin\0".to_vec()),
                 attr("standard::type", 1u32),
                 attr("standard::size", 42u64),
                 attr("time::modified", 1_700_000_000u64),
@@ -431,7 +433,7 @@ mod tests {
         let symlink = raw_entry(
             directory,
             vec![
-                attr("standard::name", b"link".to_vec()),
+                attr("standard::name", b"link\0".to_vec()),
                 attr("standard::type", 3u32),
                 attr("standard::is-symlink", true),
                 attr("standard::size", 5u64),
@@ -452,10 +454,12 @@ mod tests {
     #[test]
     fn byte_string_names_preserve_native_path_bytes() {
         let bytes = vec![b'f', 0xff, b'o'];
+        let mut wire_name = bytes.clone();
+        wire_name.push(0);
         let entry = raw_entry(
             Path::new("/run/user/1000/gvfs/share"),
             vec![
-                attr("standard::name", bytes.clone()),
+                attr("standard::name", wire_name),
                 attr("standard::type", 1u32),
             ],
         )
@@ -468,10 +472,26 @@ mod tests {
     fn unsafe_or_incomplete_names_are_not_joined_into_directory_paths() {
         let directory = Path::new("/run/user/1000/gvfs/share");
         for name in ["", ".", "..", "../escape", "a/b"] {
+            let mut wire_name = name.as_bytes().to_vec();
+            wire_name.push(0);
             assert!(raw_entry(
                 directory,
                 vec![
-                    attr("standard::name", name.as_bytes().to_vec()),
+                    attr("standard::name", wire_name),
+                    attr("standard::type", 1u32)
+                ]
+            )
+            .is_none());
+        }
+        for malformed in [
+            b"file.bin".to_vec(),
+            b"file.bin\0\0".to_vec(),
+            b"fi\0le.bin\0".to_vec(),
+        ] {
+            assert!(raw_entry(
+                directory,
+                vec![
+                    attr("standard::name", malformed),
                     attr("standard::type", 1u32)
                 ]
             )
@@ -520,7 +540,7 @@ mod tests {
         };
         callback
             .got_info(vec![vec![
-                attr("standard::name", b"file.bin".to_vec()),
+                attr("standard::name", b"file.bin\0".to_vec()),
                 attr("standard::type", 1u32),
                 attr("standard::size", 42u64),
                 attr("time::modified", 1_700_000_000u64),
@@ -558,7 +578,7 @@ mod tests {
         let entry = raw_entry(
             Path::new("/run/user/1000/gvfs/share"),
             vec![
-                attr("standard::name", b"file.bin".to_vec()),
+                attr("standard::name", b"file.bin\0".to_vec()),
                 attr("standard::type", 1u32),
                 attr("standard::size", "not-a-size".to_string()),
                 attr("time::modified", 1_700_000_000u64),
