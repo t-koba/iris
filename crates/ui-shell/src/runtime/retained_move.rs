@@ -337,7 +337,9 @@ mod tests {
             .expect("SMB mount worker failed")
             .expect("could not mount test SMB share");
         eprintln!("retained SMB test: mounted fixture share");
-        let temp = tempfile::tempdir().expect("create local test directory");
+        // The local retained destination rejects reparse ancestors; the system temp path may use one.
+        let workspace = std::env::current_dir().expect("get test working directory");
+        let temp = tempfile::tempdir_in(workspace).expect("create local test directory");
         let share_dir = tempfile::tempdir_in(&mounted.mount_path)
             .expect("create test directory on mounted SMB share");
         let local_dir = temp.path().join("local");
