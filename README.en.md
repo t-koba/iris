@@ -22,11 +22,12 @@ of photos, RAW images, video, and PDFs.
   On Linux and macOS, moving to a new name verifies the staged file before sending the original
   to Trash. For moves from a share, Iris uses the mount instead of SSH if it cannot bind
   the SSH reader to the original with a temporary hard link.
-  Windows asks about each file separately when moving between NTFS and a supported mapped share drive.
+  Windows asks about each file separately when moving regular files between local NTFS
+  and a mounted SMB share, with or without an SSH mapping.
   Cancel stops the selection without reversing completed moves. Unconfirmed files are not queued across restarts.
-  For moves from a share, SSH requires temporary hard links. Recover local originals in Jobs;
-  share originals stay in the original folder with `.iris-recovery`
-  appended and must be restored or removed manually.
+  For moves from a share, an SSH mapping uses a temporary hard link when available;
+  otherwise the mount supplies the source. Recover local originals in Jobs; share originals
+  stay in the original folder with `.iris-recovery` appended and must be restored or removed manually.
 - **Previews:** JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, AVIF, JPEG 2000, JPEG XR, JPEG XL, and
   HEIC/HEIF; embedded RAW previews for ARW, CR3, DNG, NEF, and NRW (CR2, ORF, RAF, RW2, and X3F are
   also available with `raw-full`); video thumbnails through FFmpeg; and PDFs.

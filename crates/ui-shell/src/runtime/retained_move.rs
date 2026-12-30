@@ -56,6 +56,14 @@ fn is_retained_move_backend_id(id: &str) -> bool {
 }
 
 #[cfg(windows)]
+fn is_retained_share_endpoint(
+    kind: iris_platform_integration::mount::VolumeKind,
+    mapped: bool,
+) -> bool {
+    matches!(kind, iris_platform_integration::mount::VolumeKind::Smb) || mapped
+}
+
+#[cfg(windows)]
 impl super::AppRuntime {
     /// Routing only. Do not probe a potentially remote filesystem on the UI thread.
     pub(crate) fn retained_move_candidate(
@@ -74,7 +82,9 @@ impl super::AppRuntime {
             return false;
         }
         let dst = self.drive_route_id(dst_path);
-        *src != dst && is_retained_move_backend_id(&dst.0)
+        let src_is_share = src.0.starts_with("smb:") || self.has_mapped_parent(src_path);
+        let dst_is_share = dst.0.starts_with("smb:") || self.has_mapped_parent(dst_path);
+        *src != dst && is_retained_move_backend_id(&dst.0) && !(src_is_share && dst_is_share)
     }
 }
 
@@ -196,8 +206,10 @@ async fn prepare_retained_proposal_inner(
         let relative = dst_path
             .strip_prefix(&dst_resolved.root_path)
             .map_err(|error| error.to_string())?;
-        let from_share = runtime.has_mapped_parent(src_path);
-        let to_share = runtime.has_mapped_parent(dst_path);
+        let from_share =
+            is_retained_share_endpoint(src_resolved.kind, runtime.has_mapped_parent(src_path));
+        let to_share =
+            is_retained_share_endpoint(dst_resolved.kind, runtime.has_mapped_parent(dst_path));
         if from_share && to_share {
             return Err("Retained Move requires a local endpoint".into());
         }
@@ -264,9 +276,12 @@ mod tests {
     fn mounted_smb_is_a_retained_move_endpoint_in_both_directions() {
         use iris_platform_integration::mount::NetworkMountProtocol;
         let temp = tempfile::tempdir().unwrap();
+        use iris_platform_integration::mount::VolumeKind;
         let share = temp.path().join("share");
+        let other_share = temp.path().join("other-share");
         let local = temp.path().join("local");
         std::fs::create_dir_all(&share).unwrap();
+        std::fs::create_dir_all(&other_share).unwrap();
         std::fs::create_dir_all(&local).unwrap();
         let share_source = share.join("from-share.bin");
         let local_source = local.join("from-local.bin");
@@ -276,15 +291,25 @@ mod tests {
         runtime
             .register_network_mount(&share, NetworkMountProtocol::Smb)
             .unwrap();
+        runtime
+            .register_network_mount(&other_share, NetworkMountProtocol::Smb)
+            .unwrap();
+        assert!(is_retained_share_endpoint(VolumeKind::Smb, false));
+        assert!(!is_retained_share_endpoint(VolumeKind::Local, false));
 
         let from_share = runtime.object_ref_for_drop_path(&share_source).unwrap();
         let from_local = runtime.object_ref_for_drop_path(&local_source).unwrap();
         let local_destination = local.join("to-local.bin");
         let share_destination = share.join("to-share.bin");
+        let other_share_destination = other_share.join("to-other-share.bin");
         assert!(runtime
             .retained_move_candidate(&from_share, local_destination.to_string_lossy().as_ref(),));
         assert!(runtime
             .retained_move_candidate(&from_local, share_destination.to_string_lossy().as_ref(),));
+        assert!(!runtime.retained_move_candidate(
+            &from_share,
+            other_share_destination.to_string_lossy().as_ref(),
+        ));
     }
 
     #[test]
