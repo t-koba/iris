@@ -710,3 +710,145 @@ async fn mapped_smb_container() {
     assert_eq!(fs::read(&remote).unwrap(), payload);
     runtime.complete_job(&JobId(202));
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "scripts/perf-transfer-containers.sh runs this report-only equal-result benchmark"]
+async fn mapped_smb_application_benchmark() {
+    use std::{
+        env, fs,
+        io::Read,
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+
+    fn median(values: &mut [Duration]) -> Duration {
+        values.sort_unstable();
+        values[values.len() / 2]
+    }
+
+    let mount = PathBuf::from(env::var_os("IRIS_FIXTURE_MOUNT").unwrap());
+    let mut map = mapping(&mount);
+    map.host = "127.0.0.1".into();
+    map.ssh_port = env::var("IRIS_FIXTURE_PORT").unwrap().parse().unwrap();
+    map.remote_base_path = "/stages".into();
+    map.auth = crate::remote_transport::SshAuthKind::Password;
+    map.ssh_username = env::var("IRIS_FIXTURE_USER").unwrap();
+    map.ssh_password = env::var("IRIS_FIXTURE_PASSWORD").unwrap();
+
+    let byte_count = env::var("IRIS_PERF_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(64 * 1024 * 1024);
+    assert!(byte_count > 0);
+    let mut payload = vec![0; byte_count];
+    fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut payload)
+        .unwrap();
+
+    let local = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(&local.path().join("runtime"));
+    runtime
+        .register_network_mount(&mount, NetworkMountProtocol::Smb)
+        .unwrap();
+    let move_file = |job, from: &Path, to: &Path| {
+        let item = PendingFileItem::new(
+            runtime.object_ref_for_drop_path(from).unwrap(),
+            to.to_string_lossy().into_owned(),
+        );
+        runtime
+            .clone()
+            .apply_pending_item(JobId(job), 0, item, true, ConflictResolution::Fail, 0)
+    };
+
+    let mut job = 300;
+    for upload in [true, false] {
+        let mut mount_times = Vec::new();
+        let mut mapped_times = Vec::new();
+        let mut mount_validation = Vec::new();
+        let mut mapped_validation = Vec::new();
+        for repeat in 0..3 {
+            for mapped in if repeat % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            } {
+                job += 1;
+                runtime.set_remote_transport_mappings(if mapped {
+                    vec![map.clone()]
+                } else {
+                    Vec::new()
+                });
+                let stem = format!(
+                    "perf-{}-{mapped}-{repeat}",
+                    if upload { "upload" } else { "download" }
+                );
+                let (source, destination) = if upload {
+                    (
+                        local.path().join(format!("{stem}-source")),
+                        mount.join(format!("{stem}-destination")),
+                    )
+                } else {
+                    (
+                        mount.join(format!("{stem}-source")),
+                        local.path().join(format!("{stem}-destination")),
+                    )
+                };
+                fs::write(&source, &payload).unwrap();
+                if upload {
+                    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+
+                let started = Instant::now();
+                let (route_tx, mut route_rx) = tokio::sync::mpsc::unbounded_channel();
+                let result = STAGE_READY
+                    .scope(
+                        Box::new(move |route| route_tx.send(route).unwrap()),
+                        move_file(job, &source, &destination),
+                    )
+                    .await
+                    .unwrap();
+                let elapsed = started.elapsed();
+                let expected_route = if mapped {
+                    if upload {
+                        Route::Upload
+                    } else {
+                        Route::Download
+                    }
+                } else {
+                    Route::Mount
+                };
+                assert_eq!(route_rx.try_recv().unwrap(), expected_route);
+                assert!(result.applied && result.undoable);
+                assert!(!source.exists());
+
+                let verify_started = Instant::now();
+                assert_eq!(fs::read(&destination).unwrap(), payload);
+                let validation = verify_started.elapsed();
+                runtime.complete_job(&JobId(job));
+
+                if mapped {
+                    mapped_times.push(elapsed);
+                    mapped_validation.push(validation);
+                } else {
+                    mount_times.push(elapsed);
+                    mount_validation.push(validation);
+                }
+            }
+        }
+        let mount_total = median(&mut mount_times);
+        let mapped_total = median(&mut mapped_times);
+        let mount_readback = median(&mut mount_validation);
+        let mapped_readback = median(&mut mapped_validation);
+        eprintln!(
+            "mapped SMB equal-result Move{} bytes={} repeats=3 mount_total_ms={:.2} mapped_sftp_total_ms={:.2} mount_external_readback_ms={:.2} mapped_external_readback_ms={:.2}",
+            if upload { "Upload" } else { "Download" },
+            byte_count,
+            mount_total.as_secs_f64() * 1000.0,
+            mapped_total.as_secs_f64() * 1000.0,
+            mount_readback.as_secs_f64() * 1000.0,
+            mapped_readback.as_secs_f64() * 1000.0,
+        );
+    }
+}

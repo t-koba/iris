@@ -580,6 +580,14 @@ jobs:
           IRIS_PERF_CIFS_STAGES: "1"
         run: bash ./scripts/perf-transfer-containers.sh
 
+      - name: Measure mapped SMB move performance
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
+        env:
+          IRIS_PERF_APP_BENCHMARK: "1"
+          IRIS_PERF_CIFS_STAGES: "1"
+          IRIS_PERF_BYTES: "67108864"
+        run: bash ./scripts/perf-transfer-containers.sh
+
       - name: Compare mapped SFTP throughput with dev baseline
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'
         env:

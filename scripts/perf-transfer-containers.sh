@@ -25,6 +25,7 @@ smb_user=iris
 smb_port="${IRIS_PERF_SMB_PORT:-1445}"
 smb_mount="${IRIS_PERF_SMB_MOUNT:-}"
 cifs_stages="${IRIS_PERF_CIFS_STAGES:-0}"
+app_benchmark="${IRIS_PERF_APP_BENCHMARK:-0}"
 cifs_stage_mount=""
 smb_paging_files="${IRIS_PERF_SMB_PAGING_FILES:-0}"
 skip_smb="${IRIS_PERF_SKIP_SMB:-0}"
@@ -77,12 +78,15 @@ Environment:
   IRIS_PERF_CIFS_STAGES=1    Also test SFTP over a Linux SMB3 mount (both Docker servers,
                              cifs-utils and noninteractive sudo required).
                              With IRIS_PERF_APP_COPY=1, run the application mapped-SMB
-                             functional test instead of low-level or throughput runs.
+                             functional test. IRIS_PERF_APP_BENCHMARK=1 runs a separate
+                             report-only equal-result move benchmark.
   IRIS_PERF_SMB_MOUNT        Existing SMB mount path to benchmark. If unset,
                              macOS is auto-mounted; Linux prints mount guidance.
   IRIS_PERF_SFTP_BASELINE    Compare to a trusted dev sftp_perf_transfer binary.
-  IRIS_PERF_APP_COPY=1       Run a Linux application transfer test instead of benchmarks.
-                             Combine with IRIS_PERF_CIFS_STAGES=1 for mapped SMB over CIFS.
+  IRIS_PERF_APP_COPY=1       Run the Linux application mapped-SMB functional test.
+  IRIS_PERF_APP_BENCHMARK=1  Compare application MoveUpload/MoveDownload through mapped
+                             SFTP and the SMB mount; report timings without a speed gate.
+                             Requires IRIS_PERF_CIFS_STAGES=1 and is separate from functional CI.
   IRIS_PERF_SKIP_SMB=1       Run only SFTP benchmarks.
   IRIS_PERF_SKIP_SFTP=1      Run only SMB integration/benchmarks.
   IRIS_PERF_SMB_MIN_PROTOCOL Samba server minimum protocol (for example SMB2_10).
@@ -331,6 +335,7 @@ run_application_transfer_test() {
     cd "$repo_root"
     export IRIS_FIXTURE_USER=iris IRIS_FIXTURE_PASSWORD=iris
     export IRIS_FIXTURE_PORT="$sftp_port" IRIS_FIXTURE_MOUNT="$fixture_mount"
+    export IRIS_PERF_BYTES="$bytes"
     export XDG_DATA_HOME="$HOME/.local/share" XDG_CONFIG_HOME="$HOME/.config"
     mkdir -p "$XDG_DATA_HOME"
     cargo test --locked -p iris-ui-shell --lib "$test_name" -- --ignored --nocapture | tee "$log"
@@ -576,12 +581,17 @@ roundtrip_cifs_stages() (
 )
 
 run_cifs_application_test() (
+  local test_name="${1:-mapped_smb_container}" log="${2:-$work_root/app-smb.log}"
   mount_cifs_stage
-  run_application_transfer_test mapped_smb_container "$cifs_stage_mount/stages" "$work_root/app-smb.log"
+  run_application_transfer_test "$test_name" "$cifs_stage_mount/stages" "$log"
 )
 
 run_smb_benchmarks() {
   start_samba
+  if [[ "$cifs_stages" == 1 && "$app_benchmark" == 1 ]]; then
+    run_cifs_application_test mapped_smb_application_benchmark "$work_root/app-smb-benchmark.log"
+    return
+  fi
   if [[ "$cifs_stages" == 1 && "${IRIS_PERF_APP_COPY:-0}" == 1 ]]; then
     run_cifs_application_test
     return
@@ -755,6 +765,14 @@ if [[ "$skip_smb" != 1 ]]; then validate_port IRIS_PERF_SMB_PORT "$smb_port"; fi
 if [[ "$skip_sftp" != 1 ]]; then validate_port IRIS_PERF_SFTP_PORT "$sftp_port"; fi
 validate_timeout IRIS_PERF_READY_TIMEOUT_SECONDS "$ready_timeout"
 validate_timeout IRIS_PERF_SSH_KEYSCAN_TIMEOUT_SECONDS "$ssh_keyscan_timeout"
+if [[ "$app_benchmark" != "0" && "$app_benchmark" != "1" ]]; then
+  echo "IRIS_PERF_APP_BENCHMARK must be 0 or 1" >&2
+  exit 2
+fi
+if [[ "$app_benchmark" == "1" && ( "$cifs_stages" != "1" || "${IRIS_PERF_APP_COPY:-0}" == "1" ) ]]; then
+  echo "IRIS_PERF_APP_BENCHMARK requires CIFS stages and cannot run with IRIS_PERF_APP_COPY" >&2
+  exit 2
+fi
 if [[ "$sftp_security_smoke" != "0" && "$sftp_security_smoke" != "1" ]]; then
   echo "IRIS_PERF_SFTP_SECURITY_SMOKE must be 0 or 1" >&2
   exit 2
@@ -814,7 +832,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [[ "${IRIS_PERF_APP_COPY:-0}" != 1 && ( "$skip_smb" != 1 || -z "${IRIS_PERF_SFTP_BASELINE:-}" ) ]]; then
+if [[ "${IRIS_PERF_APP_COPY:-0}" != 1 && "$app_benchmark" != 1 && ( "$skip_smb" != 1 || -z "${IRIS_PERF_SFTP_BASELINE:-}" ) ]]; then
   make_payloads
 fi
 if [[ "$skip_sftp" != "1" ]]; then
@@ -824,7 +842,7 @@ if [[ "$skip_sftp" != "1" ]]; then
     stage_root="$work_root/samba-share/stages"
   fi
   start_sftp
-  if [[ "$cifs_stages" == 1 && "${IRIS_PERF_APP_COPY:-0}" == 1 ]]; then
+  if [[ "$cifs_stages" == 1 && ( "${IRIS_PERF_APP_COPY:-0}" == 1 || "$app_benchmark" == 1 ) ]]; then
     prepare_known_hosts
   else
     run_sftp_benchmarks

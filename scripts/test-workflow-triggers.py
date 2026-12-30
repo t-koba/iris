@@ -639,6 +639,19 @@ def mapped_smb_application_contract():
     )
 
 
+def mapped_smb_application_benchmark_contract():
+    """Keep equal-result mapped SMB performance reporting separate and manual."""
+    step = ci_step_block("Measure mapped SMB move performance", "linux-containers-fuzz")
+    return (
+        step
+        and "if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/mizu'" in step
+        and 'IRIS_PERF_APP_BENCHMARK: "1"' in step
+        and 'IRIS_PERF_CIFS_STAGES: "1"' in step
+        and "run: bash ./scripts/perf-transfer-containers.sh" in step
+        and "IRIS_PERF_SKIP" not in step
+    )
+
+
 def windows_transfer_contract():
     """Require actual passes for native safety probes, including both Move checks."""
     step = ci_step_block("Windows file and transfer regressions", "windows-minimal")
@@ -1194,6 +1207,8 @@ checks = {
     ),
     "Mapped SMB application transfers run in the hosted CIFS flow":
         mapped_smb_application_contract(),
+    "Mapped SMB move performance is a separate manual report":
+        mapped_smb_application_benchmark_contract(),
     "CI reruns bounded SMB diagnostics for exact invalid-parameter/access-denied statuses": (
         smb_diagnostic_status_contract()
         and "IRIS_PERF_SKIP_SFTP=1" in ci

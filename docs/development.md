@@ -101,6 +101,8 @@ Linux の `IRIS_PERF_CIFS_STAGES=1` は両コンテナと `cifs-utils`、非対�
 
 Linux で `IRIS_PERF_CIFS_STAGES=1 IRIS_PERF_APP_COPY=1` を設定すると、同じ Samba/CIFS フィクスチャでアプリの転送処理だけを実行します。マウントした SMB 共有へのアップロードと共有からのダウンロードが SFTP 経路を選ぶこと、マッピングがない場合はマウント経路になること、ファイル単位の競合・キャンセル・移動の復旧と取り消しを確認し、速度測定は行いません。
 
+手動のレポート専用比較では `IRIS_PERF_CIFS_STAGES=1 IRIS_PERF_APP_BENCHMARK=1` を使います。MoveUpload と MoveDownload をマッピング経由とマウント経由で同じ内容・同じ最終状態まで実行し、操作全体の中央値と操作後の追加読み戻し検証時間を別々に出力します。これは機能テストとは別で、速度の合否判定は行いません。
+
 SMB は 3.1.1（暗号化）、3.0（AES-CCM）、2.1（署名）の 3 通りです。
 
 ### fuzz
