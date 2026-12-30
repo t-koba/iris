@@ -331,18 +331,23 @@ mod tests {
             share_path: share_name,
             username: None,
         };
+        eprintln!("retained SMB test: mounting fixture share");
         let mounted = tokio::task::spawn_blocking(move || mount_network_share(&request))
             .await
-            .unwrap()
-            .unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let share_dir = tempfile::tempdir_in(&mounted.mount_path).unwrap();
+            .expect("SMB mount worker failed")
+            .expect("could not mount test SMB share");
+        eprintln!("retained SMB test: mounted fixture share");
+        let temp = tempfile::tempdir().expect("create local test directory");
+        let share_dir = tempfile::tempdir_in(&mounted.mount_path)
+            .expect("create test directory on mounted SMB share");
         let local_dir = temp.path().join("local");
-        std::fs::create_dir_all(&local_dir).unwrap();
+        std::fs::create_dir_all(&local_dir).expect("create local source directory");
+        eprintln!("retained SMB test: created share and local directories");
         let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
         runtime
             .register_network_mount(&mounted.mount_path, NetworkMountProtocol::Smb)
-            .unwrap();
+            .expect("register mounted SMB share");
+        eprintln!("retained SMB test: registered fixture share");
 
         let share_source_path = share_dir.path().join("from-share.bin");
         let local_source_path = local_dir.join("from-local.bin");
@@ -353,16 +358,17 @@ mod tests {
 
         let share_source = runtime
             .object_ref_for_drop_path(&share_source_path)
-            .unwrap();
+            .expect("resolve SMB source file");
         let local_source = runtime
             .object_ref_for_drop_path(&local_source_path)
-            .unwrap();
+            .expect("resolve local source file");
         assert!(!runtime.has_mapped_parent(&share_source_path));
         assert!(!runtime.has_mapped_parent(&share_destination));
         assert!(runtime
             .retained_move_candidate(&share_source, local_destination.to_string_lossy().as_ref(),));
         assert!(runtime
             .retained_move_candidate(&local_source, share_destination.to_string_lossy().as_ref(),));
+        eprintln!("retained SMB test: both move directions are candidates");
 
         let (share_proposal, share_review) = prepare_retained_proposal_inner(
             runtime.clone(),
@@ -370,8 +376,9 @@ mod tests {
             local_destination.to_string_lossy().as_ref(),
         )
         .await
-        .unwrap()
-        .unwrap();
+        .expect("share-to-local preparation failed")
+        .expect("share-to-local move was not eligible");
+        eprintln!("retained SMB test: prepared share-to-local move");
         assert!(matches!(&share_proposal, Proposal::Share(_)));
         assert!(share_review.2.ends_with(".iris-recovery"));
 
@@ -381,10 +388,12 @@ mod tests {
             share_destination.to_string_lossy().as_ref(),
         )
         .await
-        .unwrap()
-        .unwrap();
+        .expect("local-to-share preparation failed")
+        .expect("local-to-share move was not eligible");
+        eprintln!("retained SMB test: prepared local-to-share move");
         assert!(matches!(&local_proposal, Proposal::Local(_)));
         drop((share_proposal, local_proposal));
+        println!("IRIS_UNMAPPED_SMB_RETAINED_MOVE_OK");
     }
 
     #[test]
