@@ -156,10 +156,13 @@ pub(crate) async fn prepare_retained_proposal(
     crate::state::PendingFileItem,
     Result<Option<RetainedMoveReview>, String>,
 ) {
-    let outcome = prepare_retained_proposal_inner(&item.source, &item.destination_path).await;
+    let runtime = super::app_runtime();
+    let outcome =
+        prepare_retained_proposal_inner(runtime.clone(), &item.source, &item.destination_path)
+            .await;
     let review = outcome.map(|prepared| {
         prepared.map(|(proposal, review)| {
-            super::app_runtime().store_retained_move_proposal(&job_id, proposal);
+            runtime.store_retained_move_proposal(&job_id, proposal);
             review
         })
     });
@@ -168,6 +171,7 @@ pub(crate) async fn prepare_retained_proposal(
 
 #[cfg(windows)]
 async fn prepare_retained_proposal_inner(
+    runtime: std::sync::Arc<AppRuntime>,
     source: &iris_core_domain::types::object::ObjectRef,
     destination_path: &str,
 ) -> Result<Option<(Proposal, RetainedMoveReview)>, String> {
@@ -176,7 +180,6 @@ async fn prepare_retained_proposal_inner(
         Share(Box<ShareSource>),
         Local(std::sync::Arc<LocalFsAdapter>),
     }
-    let runtime = super::app_runtime();
     let source = source.clone();
     let destination_path = destination_path.to_owned();
     let prepared = tokio::task::spawn_blocking(move || {
@@ -310,6 +313,77 @@ mod tests {
             &from_share,
             other_share_destination.to_string_lossy().as_ref(),
         ));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unmapped_smb_share_prepares_moves_in_both_local_directions() {
+        let Ok(share_name) = std::env::var("IRIS_TEST_SHARE_NAME") else {
+            return;
+        };
+        use iris_platform_integration::mount::{
+            mount_network_share, NetworkMountProtocol, NetworkMountRequest,
+        };
+        let request = NetworkMountRequest {
+            protocol: NetworkMountProtocol::Smb,
+            server: "localhost".into(),
+            share_path: share_name,
+            username: None,
+        };
+        let mounted = tokio::task::spawn_blocking(move || mount_network_share(&request))
+            .await
+            .unwrap()
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let share_dir = tempfile::tempdir_in(&mounted.mount_path).unwrap();
+        let local_dir = temp.path().join("local");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        runtime
+            .register_network_mount(&mounted.mount_path, NetworkMountProtocol::Smb)
+            .unwrap();
+
+        let share_source_path = share_dir.path().join("from-share.bin");
+        let local_source_path = local_dir.join("from-local.bin");
+        let local_destination = local_dir.join("to-local.bin");
+        let share_destination = share_dir.path().join("to-share.bin");
+        std::fs::write(&share_source_path, b"share source").unwrap();
+        std::fs::write(&local_source_path, b"local source").unwrap();
+
+        let share_source = runtime
+            .object_ref_for_drop_path(&share_source_path)
+            .unwrap();
+        let local_source = runtime
+            .object_ref_for_drop_path(&local_source_path)
+            .unwrap();
+        assert!(!runtime.has_mapped_parent(&share_source_path));
+        assert!(!runtime.has_mapped_parent(&share_destination));
+        assert!(runtime
+            .retained_move_candidate(&share_source, local_destination.to_string_lossy().as_ref(),));
+        assert!(runtime
+            .retained_move_candidate(&local_source, share_destination.to_string_lossy().as_ref(),));
+
+        let (share_proposal, share_review) = prepare_retained_proposal_inner(
+            runtime.clone(),
+            &share_source,
+            local_destination.to_string_lossy().as_ref(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(&share_proposal, Proposal::Share(_)));
+        assert!(share_review.2.ends_with(".iris-recovery"));
+
+        let (local_proposal, _) = prepare_retained_proposal_inner(
+            runtime,
+            &local_source,
+            share_destination.to_string_lossy().as_ref(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(&local_proposal, Proposal::Local(_)));
+        drop((share_proposal, local_proposal));
     }
 
     #[test]
