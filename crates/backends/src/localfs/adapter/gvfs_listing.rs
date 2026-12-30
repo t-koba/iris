@@ -19,6 +19,7 @@ const GVFS_TRACKER_INTERFACE: &str = "org.gtk.vfs.MountTracker";
 const GVFS_MOUNT_INTERFACE: &str = "org.gtk.vfs.Mount";
 const GVFS_ATTRIBUTES: &str = "standard::name,standard::type,standard::size,standard::is-symlink,time::modified,time::modified-usec,time::created,time::created-usec";
 const GVFS_FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
+const GVFS_ENUMERATION_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const GVFS_CHANNEL_CAPACITY: usize = 200;
 
 static NEXT_ENUMERATOR_ID: AtomicU64 = AtomicU64::new(1);
@@ -128,9 +129,7 @@ pub(super) async fn try_directory_entries(
     let first = tokio::time::timeout(GVFS_FALLBACK_TIMEOUT, receiver.recv())
         .await
         .ok()??;
-    if matches!(&first, EnumerationEvent::Failed(_)) {
-        return None;
-    }
+    let first = first_listing_event(&mut receiver, first, GVFS_ENUMERATION_IDLE_TIMEOUT).await?;
     Some(enumeration_stream(
         receiver, connection, backend, parent, first,
     ))
@@ -229,6 +228,36 @@ enum EnumerationEvent {
     Done,
     Accepted,
     Failed(String),
+}
+
+async fn first_listing_event(
+    receiver: &mut mpsc::Receiver<EnumerationEvent>,
+    mut event: EnumerationEvent,
+    idle_timeout: Duration,
+) -> Option<EnumerationEvent> {
+    loop {
+        match event {
+            ready @ (EnumerationEvent::Entry(_) | EnumerationEvent::Done) => return Some(ready),
+            EnumerationEvent::Accepted => {
+                event = receive_event(receiver, idle_timeout).await.ok()?
+            }
+            EnumerationEvent::Failed(_) => return None,
+        }
+    }
+}
+
+async fn receive_event(
+    receiver: &mut mpsc::Receiver<EnumerationEvent>,
+    idle_timeout: Duration,
+) -> io::Result<EnumerationEvent> {
+    match tokio::time::timeout(idle_timeout, receiver.recv()).await {
+        Ok(Some(event)) => Ok(event),
+        Ok(None) => Err(io::Error::other("GVFS enumerator closed before completion")),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "GVFS enumeration stopped responding before completion",
+        )),
+    }
 }
 
 fn raw_entry(directory: &Path, info: Vec<Attribute>) -> Option<RawListEntry> {
@@ -352,14 +381,13 @@ fn enumeration_stream(
             loop {
                 let event = match state.first.take() {
                     Some(event) => event,
-                    None => match state.receiver.recv().await {
-                        Some(event) => event,
-                        None => {
+                    None => match receive_event(&mut state.receiver, GVFS_ENUMERATION_IDLE_TIMEOUT)
+                        .await
+                    {
+                        Ok(event) => event,
+                        Err(error) => {
                             state.done = true;
-                            return Some((
-                                Err(io::Error::other("GVFS enumerator closed before completion")),
-                                state,
-                            ));
+                            return Some((Err(error), state));
                         }
                     },
                 };
@@ -529,6 +557,43 @@ mod tests {
             Path::new("/run/user/1000/gvfs-old/share"),
             root
         ));
+    }
+
+    #[tokio::test]
+    async fn accepted_enumeration_without_callbacks_falls_back_before_any_row() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender.send(EnumerationEvent::Accepted).await.unwrap();
+        let accepted = receiver.recv().await.unwrap();
+        assert!(
+            first_listing_event(&mut receiver, accepted, Duration::from_millis(5))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn enumeration_idle_after_a_row_is_an_incomplete_listing_error() {
+        let (sender, mut receiver) = mpsc::channel(2);
+        sender.send(EnumerationEvent::Accepted).await.unwrap();
+        sender
+            .send(EnumerationEvent::Entry(RawListEntry {
+                path: PathBuf::from("/run/user/1000/gvfs/share/file"),
+                name: "file".to_string(),
+                entry_type: RawEntryType::Unknown,
+                bulk_attrs: None,
+            }))
+            .await
+            .unwrap();
+        let accepted = receiver.recv().await.unwrap();
+        let first = first_listing_event(&mut receiver, accepted, Duration::from_millis(5))
+            .await
+            .expect("entry arrives");
+        assert!(matches!(first, EnumerationEvent::Entry(_)));
+        let error = match receive_event(&mut receiver, Duration::from_millis(5)).await {
+            Err(error) => error,
+            Ok(_) => panic!("idle enumeration unexpectedly produced an event"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]
