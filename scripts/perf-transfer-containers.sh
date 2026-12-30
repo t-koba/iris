@@ -76,7 +76,7 @@ Environment:
                              /usr/share/keyrings/debian-archive-keyring.gpg).
   IRIS_PERF_SMB_PORT         Loopback SMB port (default: 1445).
   IRIS_PERF_CIFS_STAGES=1    Also test SFTP over a Linux SMB3 mount (both Docker servers,
-                             cifs-utils and noninteractive sudo required).
+                             cifs-utils, coreutils timeout and noninteractive sudo required).
                              With IRIS_PERF_APP_COPY=1, run the application mapped-SMB
                              functional test. IRIS_PERF_APP_BENCHMARK=1 runs a separate
                              report-only equal-result move benchmark.
@@ -563,10 +563,22 @@ EOF
 mount_cifs_stage() {
   cifs_stage_mount=$(mktemp -d /tmp/iris-cifs.XXXXXXXX)
   trap 'if mountpoint -q "$cifs_stage_mount"; then sudo -n umount "$cifs_stage_mount" || exit 1; fi; rmdir "$cifs_stage_mount"' EXIT
-  # Samba does not observe writes through the separate SSH server. Request
-  # fresh attributes and uncached data rather than depending on SMB leases.
-  sudo -n mount -t cifs //127.0.0.1/bench "$cifs_stage_mount" \
-    -o "port=$smb_port,username=$smb_user,password=iris,vers=3.1.1,seal,uid=$(id -u),dir_mode=0700,file_mode=0600,actimeo=0,cache=none,nolease,nosuid,nodev,noexec"
+  # A listening TCP port can precede smbd's session handler. Let the real
+  # mount handshake establish readiness, but bound each attempt and the retries.
+  local attempt mount_error
+  for attempt in 1 2 3 4 5; do
+    if mount_error=$(timeout 5s sudo -n mount -t cifs //127.0.0.1/bench "$cifs_stage_mount" \
+      -o "port=$smb_port,username=$smb_user,password=iris,vers=3.1.1,seal,uid=$(id -u),dir_mode=0700,file_mode=0600,actimeo=0,cache=none,nolease,nosuid,nodev,noexec" 2>&1); then
+      return 0
+    fi
+    if mountpoint -q "$cifs_stage_mount"; then return 0; fi
+    if [[ "$attempt" == 5 ]]; then
+      printf '%s\n' "$mount_error" >&2
+      echo "SMB mount did not become ready after $attempt attempts" >&2
+      return 1
+    fi
+    sleep 1
+  done
 }
 
 # Run the same SSH client against a second view of the stage directory.
@@ -810,6 +822,7 @@ if [[ "$cifs_stages" == 1 ]]; then
   fi
   require_cmd mountpoint
   require_cmd mount.cifs
+  require_cmd timeout
 fi
 
 if [[ -z "$work_root" ]]; then
