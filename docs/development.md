@@ -103,6 +103,8 @@ Linux で `IRIS_PERF_CIFS_STAGES=1 IRIS_PERF_APP_COPY=1` を設定すると、�
 
 手動のレポート専用比較では `IRIS_PERF_CIFS_STAGES=1 IRIS_PERF_APP_BENCHMARK=1` を使います。MoveUpload と MoveDownload をマッピング経由とマウント経由で同じ内容・同じ最終状態まで実行し、操作全体の中央値と操作後の追加読み戻し検証時間を別々に出力します。これは機能テストとは別で、速度の合否判定は行いません。
 
+2026-12-30 の hosted Linux CI（run `52690776529`）では、64 MiB の同一ランダム payload を 3 組、経路順を交互にして測定しました。`apply_pending_item` 全体の中央値は MoveUpload が mounted SMB 506.55 ms / mapped SFTP 1278.82 ms、MoveDownload が mounted SMB 341.95 ms / mapped SFTP 761.03 ms でした。操作後に宛先全体を読む外部 byte 検証の中央値は、それぞれ 75.07 / 71.72 ms と 41.76 / 42.41 ms で、操作時間には含めません。各試行で経路、成功結果、元ファイル削除を確認し、宛先の全バイトを検証しました。この単一 runner と fixture の結果は一般的なネットワーク性能を示さず、速度の合否判定やユーザー向け速度主張には使いません。
+
 SMB は 3.1.1（暗号化）、3.0（AES-CCM）、2.1（署名）の 3 通りです。
 
 ### fuzz
