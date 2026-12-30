@@ -51,6 +51,11 @@ fn is_concrete_local_adapter(resolved: &ResolvedBackend) -> bool {
 }
 
 #[cfg(windows)]
+fn is_retained_move_backend_id(id: &str) -> bool {
+    id.starts_with("local") || id.starts_with("smb:")
+}
+
+#[cfg(windows)]
 impl super::AppRuntime {
     /// Routing only. Do not probe a potentially remote filesystem on the UI thread.
     pub(crate) fn retained_move_candidate(
@@ -61,16 +66,15 @@ impl super::AppRuntime {
         let src_path = Path::new(&source.display_path);
         let dst_path = Path::new(destination_path);
         let src = &source.key.backend_id;
-        if source.local_path_is_lossy || !src.0.starts_with("local") {
-            return false;
-        }
-        if self.parse_virtual_path(src_path).is_some()
+        if source.local_path_is_lossy
+            || !is_retained_move_backend_id(&src.0)
+            || self.parse_virtual_path(src_path).is_some()
             || self.parse_virtual_path(dst_path).is_some()
         {
             return false;
         }
         let dst = self.drive_route_id(dst_path);
-        *src != dst && dst.0.starts_with("local")
+        *src != dst && is_retained_move_backend_id(&dst.0)
     }
 }
 
@@ -175,12 +179,11 @@ async fn prepare_retained_proposal_inner(
         }
         use iris_platform_integration::mount::VolumeKind;
         if src_resolved.backend_id == dst_resolved.backend_id
-            || !dst_resolved.backend_id.0.starts_with("local")
+            || !matches!(dst_resolved.kind, VolumeKind::Local | VolumeKind::Smb)
         {
             return Err("Move destination backend changed before consent".into());
         }
-        if src_resolved.kind != VolumeKind::Local
-            || dst_resolved.kind != VolumeKind::Local
+        if !matches!(src_resolved.kind, VolumeKind::Local | VolumeKind::Smb)
             || !src_path.starts_with(&src_resolved.root_path)
             || !is_concrete_local_adapter(&src_resolved)
             || !is_concrete_local_adapter(&dst_resolved)
@@ -255,6 +258,34 @@ async fn prepare_retained_proposal_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn mounted_smb_is_a_retained_move_endpoint_in_both_directions() {
+        use iris_platform_integration::mount::NetworkMountProtocol;
+        let temp = tempfile::tempdir().unwrap();
+        let share = temp.path().join("share");
+        let local = temp.path().join("local");
+        std::fs::create_dir_all(&share).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        let share_source = share.join("from-share.bin");
+        let local_source = local.join("from-local.bin");
+        std::fs::write(&share_source, b"share").unwrap();
+        std::fs::write(&local_source, b"local").unwrap();
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        runtime
+            .register_network_mount(&share, NetworkMountProtocol::Smb)
+            .unwrap();
+
+        let from_share = runtime.object_ref_for_drop_path(&share_source).unwrap();
+        let from_local = runtime.object_ref_for_drop_path(&local_source).unwrap();
+        let local_destination = local.join("to-local.bin");
+        let share_destination = share.join("to-share.bin");
+        assert!(runtime
+            .retained_move_candidate(&from_share, local_destination.to_string_lossy().as_ref(),));
+        assert!(runtime
+            .retained_move_candidate(&from_local, share_destination.to_string_lossy().as_ref(),));
+    }
 
     #[test]
     fn retained_destination_requires_absent_leaf_and_existing_parent() {

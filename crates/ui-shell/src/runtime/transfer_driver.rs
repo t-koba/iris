@@ -762,20 +762,28 @@ impl AppRuntime {
         let concrete_fs = |backend: &ResolvedBackend| {
             (backend.adapter.as_ref() as &dyn std::any::Any).is::<LocalFsAdapter>()
         };
-        let filesystem_relay = !same_backend
-            && concrete_fs(&src_resolved)
-            && concrete_fs(&dst_resolved)
-            && matches!(src_resolved.kind, VolumeKind::Nfs | VolumeKind::Local)
-            && matches!(dst_resolved.kind, VolumeKind::Nfs | VolumeKind::Local)
-            && !self.is_virtual_display_path(&src.display_path)
-            && !self.is_virtual_display_path(&dst.to_string_lossy());
-        // Native SMB mounts are localfs-backed; a valid, one-sided mapping opts them into SFTP.
+        // A valid one-sided SMB mapping substitutes SFTP for the mount data path;
+        // otherwise all mounted local filesystems keep the verified filesystem relay.
         let mapped_smb_relay = !same_backend
             && concrete_fs(&src_resolved)
             && concrete_fs(&dst_resolved)
             && !self.is_virtual_display_path(&src.display_path)
             && !self.is_virtual_display_path(&dst.to_string_lossy())
             && self.has_mapped_smb_route(src_resolved.kind, src_path, dst_resolved.kind, dst);
+        let filesystem_relay = !mapped_smb_relay
+            && !same_backend
+            && concrete_fs(&src_resolved)
+            && concrete_fs(&dst_resolved)
+            && matches!(
+                src_resolved.kind,
+                VolumeKind::Nfs | VolumeKind::Smb | VolumeKind::Local
+            )
+            && matches!(
+                dst_resolved.kind,
+                VolumeKind::Nfs | VolumeKind::Smb | VolumeKind::Local
+            )
+            && !self.is_virtual_display_path(&src.display_path)
+            && !self.is_virtual_display_path(&dst.to_string_lossy());
         let transfer_relay = filesystem_relay || mapped_smb_relay;
         let verified_move =
             cfg!(any(target_os = "linux", target_os = "macos")) && is_move && transfer_relay;
@@ -959,7 +967,8 @@ impl AppRuntime {
             };
             let root = dst_resolved.root_path.clone();
             let id = dst_resolved.backend_id.clone();
-            let mut writer = if dst_resolved.kind == VolumeKind::Nfs {
+            let kind = dst_resolved.kind;
+            let mut writer = if matches!(kind, VolumeKind::Nfs | VolumeKind::Smb) {
                 LocalFsAdapter::network_mount(root, id)
             } else {
                 tokio::task::spawn_blocking(move || LocalFsAdapter::new(root, id))

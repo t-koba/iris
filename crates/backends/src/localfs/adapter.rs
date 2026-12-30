@@ -100,7 +100,7 @@ pub struct LocalFsAdapter {
     root: PathBuf,
     backend_id: BackendId,
     can_clone: bool,
-    /// NFS mount: no trash, range writes, reflink or unverified no-replace mutations.
+    /// Network mount: no trash, range writes, reflink or unverified no-replace mutations.
     network_mount: bool,
     pub(super) transport: Option<Box<dyn StageTransport>>,
     #[cfg(windows)]

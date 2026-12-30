@@ -41,6 +41,49 @@ fn mapped_native_copy_keeps_unix_trash_eligibility() {
     assert_eq!(runtime.can_undo_local_copy(&destination), cfg!(unix));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn registered_smb_mount_keeps_unmapped_cross_backend_moves() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let mount = temp.path().join("share");
+    let local = temp.path().join("local");
+    fs::create_dir_all(&mount).unwrap();
+    fs::create_dir_all(&local).unwrap();
+    let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+    runtime
+        .register_network_mount(&mount, NetworkMountProtocol::Smb)
+        .unwrap();
+    let share_path = mount.join("photo.jpg");
+    let local_path = local.join("photo.jpg");
+    let payload = b"ordinary mounted SMB move";
+    fs::write(&share_path, payload).unwrap();
+
+    let move_file = |job, source: &Path, destination: &Path| {
+        runtime.clone().apply_pending_item(
+            JobId(job),
+            0,
+            PendingFileItem::new(
+                runtime.object_ref_for_drop_path(source).unwrap(),
+                destination.to_string_lossy().into_owned(),
+            ),
+            true,
+            ConflictResolution::Fail,
+            0,
+        )
+    };
+    let out = move_file(1, &share_path, &local_path).await.unwrap();
+    assert!(out.applied && !share_path.exists());
+    assert_eq!(fs::read(&local_path).unwrap(), payload);
+    runtime.complete_job(&JobId(1));
+
+    let returned = mount.join("returned.jpg");
+    let out = move_file(2, &local_path, &returned).await.unwrap();
+    assert!(out.applied && !local_path.exists());
+    assert_eq!(fs::read(&returned).unwrap(), payload);
+    runtime.complete_job(&JobId(2));
+}
+
 #[test]
 fn mapped_smb_route_requires_a_mapping_on_the_share_side() {
     let temp = tempfile::tempdir().unwrap();
