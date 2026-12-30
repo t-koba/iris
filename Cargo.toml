@@ -120,6 +120,8 @@ aws-smithy-http-client = { version = "1", default-features = false, features = [
 # GUI
 # Enable Linux system-theme detection; the lockfile resolves zbus at a patched release.
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "thread-pool", "x11", "wayland", "tokio", "linux-theme-detection", "image-without-codecs", "canvas", "advanced"] }
+# Keep Linux theme and GVFS D-Bus transports on one patched bus stack.
+zbus = { version = "5.19.2", default-features = false, features = ["async-io"] }
 
 # Crypto (for VerifyStrong)
 aes = "0.9"

@@ -7,6 +7,7 @@ Iris is a cross-platform file manager for local disks, mounted SMB/NFS shares, r
 - View two folders side by side, switch between list and grid layouts, and use tabs to keep locations open.
 - Search folders by name, file details, GPS area, or PDF text. PDF search does not perform OCR.
 - Invalid date-range endpoints now warn instead of silently widening a filter.
+- Linux shares mounted through GVFS can provide file details in batches, reducing per-file metadata requests for size/date sorting and filtering.
 - Preview photos and embedded RAW images, video, PDFs, and text. Online-only files are not downloaded for automatic previews.
 
 ## Copy, move, and recover
@@ -32,6 +33,7 @@ Iris は、ローカルディスク、マウントした SMB/NFS 共有、読み
 - 2 つのフォルダーを並べて表示し、リスト／グリッド表示やタブを使って場所を切り替えられます。
 - 名前、ファイル情報、GPS の範囲、PDF 本文でフォルダーを検索できます。PDF の OCR は行いません。
 - 日付範囲の端点が不正な場合は警告し、検索範囲が意図せず広がることを防ぎます。
+- Linux では、GVFS 経由でマウントした共有が対応する場合、一覧情報の一括取得によりサイズ／日付の並べ替えや絞り込みでの個別メタデータ要求を減らします。
 - 写真、RAW の埋め込み画像、動画、PDF、テキストをプレビューできます。オンライン専用ファイルは自動プレビューのためにダウンロードしません。
 
 ### コピー・移動・復旧

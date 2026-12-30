@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod gvfs_listing;
 #[cfg(any(target_os = "macos", test))]
 mod macos_listing;
 
@@ -608,6 +610,21 @@ async fn next_batch(
 /// Keep the cursor in the stream so dropping a pane load stops after at most
 /// one in-flight batch and never leaves a cursor in the adapter registry.
 pub async fn local_directory_entries(
+    path: PathBuf,
+    backend: BackendId,
+    parent: StableId,
+) -> std::io::Result<futures_util::stream::BoxStream<'static, std::io::Result<ListedEntry>>> {
+    #[cfg(target_os = "linux")]
+    if let Some(entries) =
+        gvfs_listing::try_directory_entries(path.clone(), backend.clone(), parent.clone()).await
+    {
+        return Ok(entries);
+    }
+
+    read_directory_entries(path, backend, parent).await
+}
+
+async fn read_directory_entries(
     path: PathBuf,
     backend: BackendId,
     parent: StableId,
