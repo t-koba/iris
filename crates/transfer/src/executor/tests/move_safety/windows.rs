@@ -501,7 +501,7 @@ async fn retained_proposal_success_restores_after_restart() {
                 username: None,
             })
             .unwrap();
-            assert_eq!(drive.kind, VolumeKind::OtherNetwork);
+            assert_eq!(drive.kind, VolumeKind::Smb);
             assert!(drive.ejectable);
             assert!(drive.mount_path.join("fixture").is_file());
             drive.mount_path
