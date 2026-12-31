@@ -26,6 +26,7 @@ version.dll           # version resources
 uxtheme.dll           # Windows theme APIs
 ws2_32.dll            # Winsock (Rust std networking)
 mswsock.dll           # Winsock extensions
+mpr.dll               # Multiple Provider Router (WNet provider discovery)
 opengl32.dll          # Windows OpenGL implementation
 bcrypt.dll            # CNG (Rust crypto)
 bcryptprimitives.dll  # Windows CNG primitives
