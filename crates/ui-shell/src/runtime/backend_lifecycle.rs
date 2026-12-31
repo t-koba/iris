@@ -251,12 +251,12 @@ impl AppRuntime {
             .map(|backend| backend.root_path.clone())
             .collect();
 
-        for volume in volumes {
-            self.register_volume_backend(volume);
-        }
-
         for mount_path in stale_mounts {
             self.unregister_mount(&mount_path);
+        }
+
+        for volume in volumes {
+            self.register_volume_backend(volume);
         }
     }
 }

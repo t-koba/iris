@@ -47,6 +47,27 @@ fn mounted_smb_and_nfs_backends_register_and_follow_mount_lifecycle() {
     runtime.sync_mounted_backends(&volumes);
     assert_eq!(runtime.resolve_backend(&smb_path).kind, VolumeKind::Smb);
     assert_eq!(runtime.resolve_backend(&nfs_path).kind, VolumeKind::Nfs);
+
+    let replacements = [
+        MountedVolume {
+            name: "nfs replacement".into(),
+            mount_path: smb_path.clone(),
+            ejectable: true,
+            kind: VolumeKind::Nfs,
+            remote: None,
+        },
+        MountedVolume {
+            name: "smb replacement".into(),
+            mount_path: nfs_path.clone(),
+            ejectable: true,
+            kind: VolumeKind::Smb,
+            remote: None,
+        },
+    ];
+    runtime.sync_mounted_backends(&replacements);
+    assert_eq!(runtime.resolve_backend(&smb_path).kind, VolumeKind::Nfs);
+    assert_eq!(runtime.resolve_backend(&nfs_path).kind, VolumeKind::Smb);
+
     runtime.sync_mounted_backends(&[]);
     assert_eq!(runtime.resolve_backend(&smb_path).kind, VolumeKind::Local);
     assert_eq!(runtime.resolve_backend(&nfs_path).kind, VolumeKind::Local);
