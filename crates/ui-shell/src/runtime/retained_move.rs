@@ -323,7 +323,8 @@ mod tests {
             return;
         };
         use iris_platform_integration::mount::{
-            mount_network_share, NetworkMountProtocol, NetworkMountRequest,
+            list_mounted_volumes, mount_network_share, unmount_volume, NetworkMountProtocol,
+            NetworkMountRequest, VolumeKind,
         };
         let request = NetworkMountRequest {
             protocol: NetworkMountProtocol::Smb,
@@ -346,10 +347,16 @@ mod tests {
         std::fs::create_dir_all(&local_dir).expect("create local source directory");
         eprintln!("retained SMB test: created share and local directories");
         let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
-        runtime
-            .register_network_mount(&mounted.mount_path, NetworkMountProtocol::Smb)
-            .expect("register mounted SMB share");
-        eprintln!("retained SMB test: registered fixture share");
+        let volumes = list_mounted_volumes().expect("enumerate mapped SMB drive");
+        assert!(volumes.iter().any(|volume| {
+            volume.mount_path == mounted.mount_path && volume.kind == VolumeKind::Smb
+        }));
+        runtime.sync_mounted_backends(&volumes);
+        assert_eq!(
+            runtime.resolve_backend(&mounted.mount_path).kind,
+            VolumeKind::Smb
+        );
+        eprintln!("retained SMB test: discovery registered fixture share");
 
         let share_source_path = share_dir.path().join("from-share.bin");
         let local_source_path = local_dir.join("from-local.bin");
@@ -385,7 +392,7 @@ mod tests {
         assert!(share_review.2.ends_with(".iris-recovery"));
 
         let (local_proposal, _) = prepare_retained_proposal_inner(
-            runtime,
+            runtime.clone(),
             &local_source,
             share_destination.to_string_lossy().as_ref(),
         )
@@ -395,6 +402,14 @@ mod tests {
         eprintln!("retained SMB test: prepared local-to-share move");
         assert!(matches!(&local_proposal, Proposal::Local(_)));
         drop((share_proposal, local_proposal));
+        drop(share_dir);
+        unmount_volume(&mounted.mount_path).expect("unmount test SMB share");
+        let volumes = list_mounted_volumes().expect("enumerate after SMB unmount");
+        runtime.sync_mounted_backends(&volumes);
+        assert_eq!(
+            runtime.resolve_backend(&mounted.mount_path).kind,
+            VolumeKind::Local
+        );
         println!("IRIS_UNMAPPED_SMB_RETAINED_MOVE_OK");
     }
 

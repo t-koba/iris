@@ -322,9 +322,21 @@ pub fn mount_network_share(request: &NetworkMountRequest) -> Result<MountedVolum
         std::thread::sleep(Duration::from_millis(500));
         let volumes = list_mounted_volumes()?;
         #[cfg(windows)]
-        let found = volumes
-            .into_iter()
-            .find(|v| v.kind == VolumeKind::OtherNetwork && v.name == drive);
+        let found = {
+            let requested_kind = request.protocol.kind();
+            volumes
+                .into_iter()
+                .find(|volume| {
+                    volume.name == drive
+                        && (volume.kind == requested_kind
+                            || volume.kind == VolumeKind::OtherNetwork)
+                })
+                .map(|mut volume| {
+                    // This drive was just mounted by our protocol-specific command.
+                    volume.kind = requested_kind;
+                    volume
+                })
+        };
         #[cfg(not(windows))]
         let found = find_existing_network_mount(&volumes, request);
         if let Some(volume) = found {
@@ -1124,6 +1136,7 @@ fn proc_field(mut field: &[u8]) -> std::ffi::OsString {
 #[cfg(target_os = "windows")]
 fn list_mounted_volumes_windows() -> Result<Vec<MountedVolume>, PlatformError> {
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    use windows_sys::Win32::Storage::InstallableFileSystems::{WNNC_NET_MS_NFS, WNNC_NET_SMB};
 
     // SAFETY: GetLogicalDrives takes no arguments. Bits 0 through 25 name A: through Z:.
     let drives = unsafe { GetLogicalDrives() };
@@ -1132,6 +1145,11 @@ fn list_mounted_volumes_windows() -> Result<Vec<MountedVolume>, PlatformError> {
             message: format!("GetLogicalDrives: {}", std::io::Error::last_os_error()),
         });
     }
+
+    // DRIVE_REMOTE alone does not identify a protocol. Resolve only providers
+    // that Windows itself reports for SMB and NFS; unknown providers stay generic.
+    let smb_provider = windows_network_provider_name(WNNC_NET_SMB);
+    let nfs_provider = windows_network_provider_name(WNNC_NET_MS_NFS);
     let mut volumes = Vec::new();
     for letter in b'A'..=b'Z' {
         if drives & (1 << (letter - b'A')) == 0 {
@@ -1141,19 +1159,137 @@ fn list_mounted_volumes_windows() -> Result<Vec<MountedVolume>, PlatformError> {
         // SAFETY: root is a live, nul-terminated UTF-16 drive root with trailing slash.
         let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
         let name = format!("{}:", char::from(letter));
+        let kind = if drive_type == 4 {
+            let provider = windows_drive_provider(&name);
+            classify_windows_network_provider(
+                provider.as_deref(),
+                smb_provider.as_deref(),
+                nfs_provider.as_deref(),
+            )
+        } else {
+            VolumeKind::Local
+        };
         volumes.push(MountedVolume {
             mount_path: PathBuf::from(format!("{name}\\")),
             name,
             remote: None,
             ejectable: matches!(drive_type, 2 | 4), // DRIVE_REMOVABLE or DRIVE_REMOTE
-            kind: if drive_type == 4 {
-                VolumeKind::OtherNetwork
-            } else {
-                VolumeKind::Local
-            },
+            kind,
         });
     }
     Ok(volumes)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_network_provider_name(network_type: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::WNet::WNetGetProviderNameW;
+
+    let mut buffer = [0u16; 256];
+    let mut length = buffer.len() as u32;
+    // SAFETY: the output buffer is writable for `length` UTF-16 code units.
+    let result = unsafe { WNetGetProviderNameW(network_type, buffer.as_mut_ptr(), &mut length) };
+    if result != NO_ERROR {
+        return None;
+    }
+    let end = buffer.iter().position(|unit| *unit == 0)?;
+    String::from_utf16(&buffer[..end]).ok()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_drive_provider(local_name: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::WNet::{
+        WNetGetConnectionW, WNetGetResourceInformationW, NETRESOURCEW, RESOURCETYPE_DISK,
+    };
+
+    // A Windows path is at most 32,767 UTF-16 code units; the mapped drive's
+    // remote name is its share root, but keep the protocol's full path bound.
+    let local_name: Vec<u16> = local_name.encode_utf16().chain([0]).collect();
+    let mut remote_name = vec![0u16; 32768];
+    let mut remote_name_length = remote_name.len() as u32;
+    // SAFETY: local_name is nul-terminated and remote_name is a writable output buffer.
+    let result = unsafe {
+        WNetGetConnectionW(
+            local_name.as_ptr(),
+            remote_name.as_mut_ptr(),
+            &mut remote_name_length,
+        )
+    };
+    if result != NO_ERROR {
+        return None;
+    }
+    let remote_name_end = remote_name.iter().position(|unit| *unit == 0)?;
+    if remote_name_end == 0 {
+        return None;
+    }
+    remote_name.truncate(remote_name_end + 1);
+
+    let resource = NETRESOURCEW {
+        dwType: RESOURCETYPE_DISK,
+        lpRemoteName: remote_name.as_mut_ptr(),
+        ..Default::default()
+    };
+    // WNet returns the NETRESOURCEW and its strings in this caller-owned buffer.
+    let mut buffer = vec![0usize; 16 * 1024];
+    let mut buffer_length = (buffer.len() * std::mem::size_of::<usize>()) as u32;
+    let mut system_path = std::ptr::null_mut();
+    // SAFETY: resource is initialized and the aligned output buffer has `buffer_length` bytes.
+    let result = unsafe {
+        WNetGetResourceInformationW(
+            &resource,
+            buffer.as_mut_ptr().cast(),
+            &mut buffer_length,
+            &mut system_path,
+        )
+    };
+    if result != NO_ERROR {
+        return None;
+    }
+    // SAFETY: WNetGetResourceInformationW writes a NETRESOURCEW at the buffer start.
+    let info = unsafe { *buffer.as_ptr().cast::<NETRESOURCEW>() };
+    windows_wide_string_in_buffer(info.lpProvider.cast_const(), &buffer)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_wide_string_in_buffer(value: *const u16, buffer: &[usize]) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    let start = buffer.as_ptr() as usize;
+    let end = start.checked_add(buffer.len() * std::mem::size_of::<usize>())?;
+    let address = value as usize;
+    if address < start || address >= end || (address - start) % std::mem::size_of::<u16>() != 0 {
+        return None;
+    }
+    let units = (end - address) / std::mem::size_of::<u16>();
+    // SAFETY: WNet returns this pointer into the caller-owned buffer; its bounds
+    // are checked above before forming the UTF-16 slice.
+    let value = unsafe { std::slice::from_raw_parts(value, units) };
+    let end = value.iter().position(|unit| *unit == 0)?;
+    String::from_utf16(&value[..end]).ok()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn classify_windows_network_provider(
+    provider: Option<&str>,
+    smb_provider: Option<&str>,
+    nfs_provider: Option<&str>,
+) -> VolumeKind {
+    let Some(provider) = provider.filter(|provider| !provider.is_empty()) else {
+        return VolumeKind::OtherNetwork;
+    };
+    if smb_provider
+        .is_some_and(|expected| !expected.is_empty() && provider.eq_ignore_ascii_case(expected))
+    {
+        VolumeKind::Smb
+    } else if nfs_provider
+        .is_some_and(|expected| !expected.is_empty() && provider.eq_ignore_ascii_case(expected))
+    {
+        VolumeKind::Nfs
+    } else {
+        VolumeKind::OtherNetwork
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1365,6 +1501,38 @@ mod tests {
             // Unknown, no root, remote, optical, unrecognized.
             assert!(!is_local_windows_drive_type(other), "drive type {other}");
         }
+    }
+
+    #[test]
+    fn windows_network_provider_detection_does_not_assume_every_remote_drive_is_smb() {
+        assert_eq!(
+            classify_windows_network_provider(
+                Some("Microsoft Windows Network"),
+                Some("microsoft windows network"),
+                Some("Microsoft NFS"),
+            ),
+            VolumeKind::Smb
+        );
+        assert_eq!(
+            classify_windows_network_provider(
+                Some("Microsoft NFS"),
+                Some("Microsoft Windows Network"),
+                Some("Microsoft NFS"),
+            ),
+            VolumeKind::Nfs
+        );
+        assert_eq!(
+            classify_windows_network_provider(
+                Some("Other Network Provider"),
+                Some("Microsoft Windows Network"),
+                Some("Microsoft NFS"),
+            ),
+            VolumeKind::OtherNetwork
+        );
+        assert_eq!(
+            classify_windows_network_provider(None, Some("Microsoft Windows Network"), None),
+            VolumeKind::OtherNetwork
+        );
     }
 
     #[test]

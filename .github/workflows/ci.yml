@@ -823,7 +823,7 @@ jobs:
               $uiResults = cargo test -p iris-ui-shell --lib --locked --no-default-features --features minimal unmapped_smb_share_prepares_moves_in_both_local_directions -- --nocapture | Tee-Object -Variable uiResults
               if ($LASTEXITCODE -or !($uiResults -match 'IRIS_UNMAPPED_SMB_RETAINED_MOVE_OK')) { throw 'Unmapped SMB retained moves failed' }
             } finally {
-              try { Remove-SmbMapping -RemotePath "\\localhost\$name" -Force -ErrorAction Stop }
+              try { Remove-SmbMapping -RemotePath "\\localhost\$name" -Force -ErrorAction SilentlyContinue }
               finally { Remove-SmbShare -Name $name -Force }
             }
           } finally { Remove-Item $dir.FullName -Recurse -Force }

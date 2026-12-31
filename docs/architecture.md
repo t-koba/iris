@@ -103,6 +103,8 @@ Linux の system-theme integration は `mundy` 0.2.3 経由で D-Bus を使い�
 
 リモートのストレージ（SMB・S3・pCloud・WebDAV・Google Drive・OneDrive）は `BackendAdapter::list_names` でページ単位に読みます。画面上は `/__iris_remote__/<backend_id>/...` という仮想パスで表します。
 
+マウント済みボリュームのルートは OS ごとの識別情報から登録します。Windows では `DRIVE_REMOTE` だけで SMB と決めず、WNet が返すネットワークプロバイダーを SMB/NFS の既知プロバイダーと照合します。判別できないプロバイダーは `OtherNetwork` のままにし、アンマウント後の一覧更新では古い SMB/NFS ルートを解除します。
+
 Google Drive 上の Google ドキュメント、スプレッドシート、スライド、図形描画は、それぞれ `.docx`、`.xlsx`、`.pptx`、`.svg` として表示され、コピー時にもその拡張子が付きます。Drive 上の名前やファイル ID は変わりません。エクスポートにはダウンロード権限が必要で、上限は 10,000,000 バイトです。エクスポートの部分読み取りや、その他の Google Workspace 形式の読み取りには対応しません。
 
 Drive は同じ接続内でファイルやフォルダを ID のまま移動できます。Drive API v3 の `revisions.get` はファイル ID とリビジョン ID で特定のリビジョンを取得できますが、`files.update`（ゴミ箱への移動）と `files.delete` はファイル ID を対象とし、API リファレンスはリビジョンに条件付けた削除を保証していません。また、v2→v3 の比較表では Files の `etag` は v3 にありません ([revisions.get](https://developers.google.com/workspace/drive/api/reference/rest/v3/revisions/get)、[files.update](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/update)、[files.delete](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/delete)、[v2/v3 比較](https://developers.google.com/workspace/drive/api/guides/v2-to-v3-reference))。したがって、コピー後の確認とゴミ箱への移動の間に別の変更が入っても、その更新を残すことを証明できません。Drive を転送元とする別のバックエンドへの新規 Move はコピー前に拒否します。既存の宛先をスキップする場合、通常の Copy や明示的な削除、記録済みの Move の回復はこの制限の対象外です。
