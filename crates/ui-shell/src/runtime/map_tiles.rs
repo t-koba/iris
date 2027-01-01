@@ -39,15 +39,16 @@ impl AppRuntime {
     }
 
     pub fn cached_map_tile(&self, tile: TileCoord) -> Option<Vec<u8>> {
-        let path = self.map_tile_cache_path(tile)?;
+        let dir = self.cache_dir("map-tiles")?;
+        let path = existing_map_tile_path(&dir, &tile_cache_relative_path(tile), false)?;
         let metadata = std::fs::metadata(&path).ok()?;
         if metadata.len() > MAX_TILE_BYTES as u64 {
-            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(&path);
             return None;
         }
         let bytes = std::fs::read(&path).ok()?;
         if !is_png(&bytes) {
-            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(&path);
             return None;
         }
         touch_map_tile_file(&path);
@@ -117,13 +118,16 @@ impl AppRuntime {
         let Some(dir) = self.cache_dir("map-tiles") else {
             return Ok(());
         };
-        let path = dir.join(tile_cache_relative_path(tile));
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        let tmp = path.with_extension("png.tmp");
-        std::fs::write(&tmp, bytes).map_err(|error| error.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|error| error.to_string())?;
+        let path = prepare_map_tile_path(&dir, &tile_cache_relative_path(tile))?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| "map tile has no cache directory".to_string())?;
+        use std::io::Write;
+        let mut temp =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        temp.write_all(bytes).map_err(|error| error.to_string())?;
+        temp.persist(&path)
+            .map_err(|error| error.error.to_string())?;
         let writes = self.map_tile_cache_writes.fetch_add(1, Ordering::Relaxed);
         if writes == 0 || (writes + 1).is_multiple_of(MAP_TILE_CACHE_MAINTENANCE_INTERVAL) {
             evict_map_tile_cache_dir(&dir, DEFAULT_TILE_CACHE_LIMIT_BYTES)?;
@@ -150,9 +154,98 @@ fn is_png(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n")
 }
 
+fn canonical_map_tile_root(dir: &Path) -> Result<Option<PathBuf>, String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => std::fs::canonicalize(dir)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn existing_map_tile_path(dir: &Path, relative: &Path, directory: bool) -> Option<PathBuf> {
+    let root = canonical_map_tile_root(dir).ok()??;
+    let components = relative.components().collect::<Vec<_>>();
+    if components.is_empty() {
+        return None;
+    }
+    let mut path = root.clone();
+    for (index, component) in components.iter().enumerate() {
+        let std::path::Component::Normal(name) = component else {
+            return None;
+        };
+        path.push(name);
+        let metadata = std::fs::symlink_metadata(&path).ok()?;
+        if metadata.file_type().is_symlink() {
+            return None;
+        }
+        let last = index + 1 == components.len();
+        if last {
+            if directory != metadata.is_dir() || (!directory && !metadata.is_file()) {
+                return None;
+            }
+        } else if !metadata.is_dir() {
+            return None;
+        }
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    canonical.starts_with(&root).then_some(canonical)
+}
+
+fn prepare_map_tile_path(dir: &Path, relative: &Path) -> Result<PathBuf, String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err("map tile cache root is not a real directory".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(dir).map_err(|error| error.to_string())?;
+        }
+        Err(error) => return Err(error.to_string()),
+    }
+    let root = std::fs::canonicalize(dir).map_err(|error| error.to_string())?;
+    let components = relative.components().collect::<Vec<_>>();
+    if components.is_empty() {
+        return Err("map tile path is empty".to_string());
+    }
+    let mut parent = root.clone();
+    for (index, component) in components.iter().enumerate() {
+        let std::path::Component::Normal(name) = component else {
+            return Err("map tile path is not relative".to_string());
+        };
+        let path = parent.join(name);
+        let last = index + 1 == components.len();
+        if last {
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+                Ok(_) => return Err("map tile path is not a regular file".to_string()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            return Ok(path);
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => return Err("map tile path contains a non-directory component".to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&path).map_err(|error| error.to_string())?;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+        parent = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
+        if !parent.starts_with(&root) {
+            return Err("map tile path escapes the owned cache".to_string());
+        }
+    }
+    Err("map tile path has no file name".to_string())
+}
+
 fn evict_map_tile_cache_dir(dir: &Path, max_bytes: u64) -> Result<(), String> {
+    let Some(root) = canonical_map_tile_root(dir)? else {
+        return Ok(());
+    };
     let mut files = Vec::new();
-    collect_map_tile_files(dir, &mut files)?;
+    collect_map_tile_files(&root, &root, &mut files)?;
     let mut total = files.iter().map(|file| file.bytes).sum::<u64>();
     if total <= max_bytes {
         return Ok(());
@@ -163,7 +256,13 @@ fn evict_map_tile_cache_dir(dir: &Path, max_bytes: u64) -> Result<(), String> {
         if total <= max_bytes {
             break;
         }
-        match std::fs::remove_file(&file.path) {
+        let Some(relative) = file.path.strip_prefix(&root).ok() else {
+            continue;
+        };
+        let Some(path) = existing_map_tile_path(&root, relative, false) else {
+            continue;
+        };
+        match std::fs::remove_file(path) {
             Ok(()) => total = total.saturating_sub(file.bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 total = total.saturating_sub(file.bytes);
@@ -197,25 +296,51 @@ struct MapTileFile {
     modified: SystemTime,
 }
 
-fn collect_map_tile_files(dir: &Path, files: &mut Vec<MapTileFile>) -> Result<(), String> {
+fn collect_map_tile_files(
+    root: &Path,
+    dir: &Path,
+    files: &mut Vec<MapTileFile>,
+) -> Result<(), String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Ok(());
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.to_string()),
         };
-        if metadata.is_dir() {
-            collect_map_tile_files(&path, files)?;
-        } else if path.extension().and_then(|value| value.to_str()) == Some("png") {
-            files.push(MapTileFile {
-                path,
-                bytes: metadata.len(),
-                modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            });
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let Some(relative) = path.strip_prefix(root).ok() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if let Some(path) = existing_map_tile_path(root, relative, true) {
+                collect_map_tile_files(root, &path, files)?;
+            }
+        } else if file_type.is_file()
+            && path.extension().and_then(|value| value.to_str()) == Some("png")
+        {
+            if let Some(path) = existing_map_tile_path(root, relative, false) {
+                let metadata = match std::fs::metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.to_string()),
+                };
+                files.push(MapTileFile {
+                    path,
+                    bytes: metadata.len(),
+                    modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                });
+            }
         }
     }
     Ok(())
@@ -256,6 +381,70 @@ mod tests {
             })
             .unwrap();
         assert!(path.ends_with(Path::new("map-tiles").join("8").join("227").join("100.png")));
+    }
+
+    #[test]
+    fn writes_and_reads_owned_map_tiles() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        let tile = TileCoord {
+            z: 8,
+            x: 227,
+            y: 100,
+        };
+        let bytes = b"\x89PNG\r\n\x1a\nfixture";
+
+        runtime.write_map_tile(tile, bytes).expect("write tile");
+
+        assert_eq!(
+            runtime.cached_map_tile(tile).as_deref(),
+            Some(bytes.as_slice())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn map_tile_cache_does_not_follow_symlinked_files_or_directories() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+        let cache_dir = runtime.cache_dir("map-tiles").unwrap();
+        let tile = TileCoord {
+            z: 8,
+            x: 227,
+            y: 100,
+        };
+        let png = b"\x89PNG\r\n\x1a\nfixture";
+        let outside_file = temp.path().join("outside.png");
+        std::fs::write(&outside_file, png).expect("write outside tile");
+        let tile_path = cache_dir.join(tile_cache_relative_path(tile));
+        std::fs::create_dir_all(tile_path.parent().unwrap()).expect("create tile parent");
+        symlink(&outside_file, &tile_path).expect("create tile symlink");
+
+        assert!(runtime.cached_map_tile(tile).is_none());
+        evict_map_tile_cache_dir(&cache_dir, 0).expect("evict cache");
+        assert!(tile_path.exists());
+        assert!(outside_file.exists());
+
+        let linked_tile = TileCoord {
+            z: 9,
+            x: 227,
+            y: 100,
+        };
+        let outside_dir = temp.path().join("outside-dir");
+        let outside_tile = outside_dir.join(tile_cache_relative_path(linked_tile));
+        std::fs::create_dir_all(outside_tile.parent().unwrap()).expect("create outside parent");
+        let outside_bytes = b"outside-owned-data";
+        std::fs::write(&outside_tile, outside_bytes).expect("write outside directory tile");
+        let linked_root = cache_dir.join("9");
+        symlink(&outside_dir, &linked_root).expect("create cache directory symlink");
+
+        assert!(runtime.cached_map_tile(linked_tile).is_none());
+        assert!(runtime.write_map_tile(linked_tile, png).is_err());
+        evict_map_tile_cache_dir(&cache_dir, 0).expect("evict cache");
+        assert!(linked_root.exists());
+        assert_eq!(std::fs::read(&outside_tile).unwrap(), outside_bytes);
     }
 
     #[test]
