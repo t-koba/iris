@@ -13,73 +13,15 @@ enum DisplayBackendMatch {
 }
 
 /// Returns the path relative to a backend root without rewriting the path used
-/// for I/O. Windows `canonicalize` changes a drive prefix to `VerbatimDisk`;
-/// mounted-volume roots are registered as `Disk`, so only that drive-prefix
-/// spelling difference is treated as the same root.
+/// for I/O. Windows drive/verbatim-prefix equivalence is shared with mapped
+/// transport lookup.
 pub(super) fn root_relative_path(path: &Path, root: &Path) -> Result<std::path::PathBuf, String> {
-    let error = match path.strip_prefix(root) {
-        Ok(relative) => return Ok(relative.to_path_buf()),
-        Err(error) => error,
-    };
-
-    #[cfg(windows)]
-    if let Some(relative) = strip_verbatim_drive_prefix(path, root) {
-        return Ok(relative);
-    }
-
-    Err(error.to_string())
+    iris_platform_integration::path::strip_path_prefix(path, root)
+        .map_err(|error| error.to_string())
 }
 
 fn root_prefix_matches(path: &Path, root: &Path) -> bool {
-    path.strip_prefix(root).is_ok() || {
-        #[cfg(windows)]
-        {
-            strip_verbatim_drive_prefix(path, root).is_some()
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
-    }
-}
-
-#[cfg(windows)]
-fn strip_verbatim_drive_prefix(path: &Path, root: &Path) -> Option<std::path::PathBuf> {
-    use std::path::{Component, Prefix};
-
-    fn same_drive_prefix(left: Prefix<'_>, right: Prefix<'_>) -> bool {
-        matches!(
-            (left, right),
-            (Prefix::Disk(a), Prefix::Disk(b))
-                | (Prefix::Disk(a), Prefix::VerbatimDisk(b))
-                | (Prefix::VerbatimDisk(a), Prefix::Disk(b))
-                | (Prefix::VerbatimDisk(a), Prefix::VerbatimDisk(b))
-                if a.eq_ignore_ascii_case(&b)
-        )
-    }
-
-    let mut path_components = path.components();
-    let mut root_components = root.components();
-    let (Some(Component::Prefix(path_prefix)), Some(Component::Prefix(root_prefix))) =
-        (path_components.next(), root_components.next())
-    else {
-        return None;
-    };
-    if !same_drive_prefix(path_prefix.kind(), root_prefix.kind()) {
-        return None;
-    }
-
-    for root_component in root_components {
-        if path_components.next()? != root_component {
-            return None;
-        }
-    }
-
-    let mut relative = std::path::PathBuf::new();
-    for component in path_components {
-        relative.push(component.as_os_str());
-    }
-    Some(relative)
+    iris_platform_integration::path::path_starts_with_root(path, root)
 }
 
 impl AppRuntime {

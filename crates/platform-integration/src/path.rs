@@ -1,6 +1,77 @@
 use crate::error::PlatformError;
 use std::path::{Component, Path, PathBuf};
 
+/// Path-root matching used for local mounts. On Windows, `canonicalize` may
+/// turn a drive prefix into `VerbatimDisk`; treat that spelling as the same
+/// drive root without rewriting the path used for I/O.
+pub fn path_starts_with_root(path: &Path, root: &Path) -> bool {
+    path.starts_with(root) || {
+        #[cfg(windows)]
+        {
+            strip_verbatim_drive_prefix(path, root).is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
+/// Returns the path under `root`, accepting Windows ordinary/verbatim spellings
+/// of the same drive while leaving the remaining components untouched.
+pub fn strip_path_prefix(path: &Path, root: &Path) -> Result<PathBuf, std::path::StripPrefixError> {
+    let error = match path.strip_prefix(root) {
+        Ok(relative) => return Ok(relative.to_path_buf()),
+        Err(error) => error,
+    };
+
+    #[cfg(windows)]
+    if let Some(relative) = strip_verbatim_drive_prefix(path, root) {
+        return Ok(relative);
+    }
+
+    Err(error)
+}
+
+#[cfg(windows)]
+fn strip_verbatim_drive_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+
+    fn same_drive_prefix(left: Prefix<'_>, right: Prefix<'_>) -> bool {
+        matches!(
+            (left, right),
+            (Prefix::Disk(a), Prefix::Disk(b))
+                | (Prefix::Disk(a), Prefix::VerbatimDisk(b))
+                | (Prefix::VerbatimDisk(a), Prefix::Disk(b))
+                | (Prefix::VerbatimDisk(a), Prefix::VerbatimDisk(b))
+                if a.eq_ignore_ascii_case(&b)
+        )
+    }
+
+    let mut path_components = path.components();
+    let mut root_components = root.components();
+    let (Some(Component::Prefix(path_prefix)), Some(Component::Prefix(root_prefix))) =
+        (path_components.next(), root_components.next())
+    else {
+        return None;
+    };
+    if !same_drive_prefix(path_prefix.kind(), root_prefix.kind()) {
+        return None;
+    }
+
+    for root_component in root_components {
+        if path_components.next()? != root_component {
+            return None;
+        }
+    }
+
+    let mut relative = PathBuf::new();
+    for component in path_components {
+        relative.push(component.as_os_str());
+    }
+    Some(relative)
+}
+
 /// Resolves `child` under `parent`, rejecting paths that escape it (directory traversal).
 pub fn ensure_within(parent: &Path, child: &Path) -> Result<PathBuf, PlatformError> {
     let resolved = resolve_within(parent, child)?;

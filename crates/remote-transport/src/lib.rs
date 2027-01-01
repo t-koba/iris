@@ -219,7 +219,11 @@ impl RemoteTransportMapping {
         if self.local_mount_path.is_empty() {
             return None;
         }
-        let relative = local.strip_prefix(&self.local_mount_path).ok()?;
+        let relative = iris_platform_integration::path::strip_path_prefix(
+            local,
+            Path::new(&self.local_mount_path),
+        )
+        .ok()?;
         let mut remote = self.remote_base_path.trim_end_matches('/').to_owned();
         for component in relative.components() {
             let std::path::Component::Normal(name) = component else {
@@ -336,7 +340,7 @@ impl MappingTable {
         let mut selected = None;
         for mapping in mappings.iter().filter(|m| m.enabled) {
             let root = Path::new(&mapping.local_mount_path);
-            if !path.starts_with(root) {
+            if !iris_platform_integration::path::path_starts_with_root(path, root) {
                 continue;
             }
             let components = root.components().count();

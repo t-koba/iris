@@ -35,6 +35,29 @@ fn remote_path_builds_correctly() {
         .is_none());
 }
 
+#[cfg(windows)]
+#[test]
+fn canonicalized_drive_paths_keep_their_mapped_remote_target() {
+    let mapping = mk(r"Z:\share", "/data/share", "host");
+    let canonical = Path::new(r"\\?\Z:\share\photos\image.raw");
+    let different_drive = Path::new(r"\\?\Y:\share\photos\image.raw");
+
+    assert_eq!(
+        MappingTable::lookup_for_local_path(std::slice::from_ref(&mapping), canonical)
+            .map(|found| found.host.as_str()),
+        Some("host")
+    );
+    assert_eq!(
+        mapping.remote_path_for(canonical).as_deref(),
+        Some("/data/share/photos/image.raw")
+    );
+    assert!(
+        MappingTable::lookup_for_local_path(std::slice::from_ref(&mapping), different_drive)
+            .is_none()
+    );
+    assert!(mapping.remote_path_for(different_drive).is_none());
+}
+
 #[test]
 fn only_a_unique_deepest_enabled_mount_selects_a_server() {
     let mut mappings = vec![
