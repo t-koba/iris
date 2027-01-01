@@ -15,7 +15,7 @@ Iris is a cross-platform file manager for local disks, mounted SMB/NFS shares, r
 
 ## Copy, move, and recover
 
-- File jobs show progress and keep conflict choices and cancellation per file. Canceling a symlink copy or move before its link operation starts leaves the source and existing destination untouched; completed files stay in place. Check both locations before retrying an interrupted move.
+- File jobs show progress and keep conflict choices and cancellation per file. Canceling during the initial source-folder listing stops before the destination folder is created. Canceling a symlink copy or move before its link operation starts leaves the source and existing destination untouched; completed files stay in place. Check both locations before retrying an interrupted move.
 - Moves verify the destination before removing the source when the connection supports safe recovery. Undo and recovery options vary by operating system and destination; Windows moves between local NTFS and mounted SMB shares use **Jobs → View Move records** for local sources; a share source leaves a `.iris-recovery` file for manual recovery.
 - Windows keeps provider-identified system-mapped SMB/NFS shares on the correct route after refresh and at startup. Canonicalized SMB paths that Windows returns as verbatim UNC roots remain attached to their mapped share or subfolder, including server/share case differences, and use the same file identity as the mapped-drive spelling for safe move handling; other remote drives stay local.
 - With an SSH mapping for a mounted SMB/NFS share, eligible regular-file copies and moves to or from a separate local disk can carry data over SFTP per file. Conflicts and destination installation remain in the normal transfer path. Use a mapping only when both paths refer to the same files and changes are visible both ways. If a mapping is ambiguous or the server cannot provide required synchronization, Iris uses the mount instead. Verified network moves may use extra bandwidth and take longer than copies. Mapped SFTP moves avoid redundant SFTP or local-stage writes for all-zero blocks while continuing to verify the complete file.
@@ -45,7 +45,7 @@ Iris は、ローカルディスク、マウントした SMB/NFS 共有、読み
 
 ### コピー・移動・復旧
 
-- ファイルごとに進行状況と競合の選択を管理します。シンボリックリンクのコピー／移動は、リンク操作の開始前にキャンセルすると元のリンクと既存の転送先を変更しません。完了済みのファイルは残ります。移動が中断した場合は、再試行前に移動元と移動先を確認してください。
+- ファイルごとに進行状況と競合の選択を管理します。フォルダー転送前の元一覧取得中にキャンセルすると、転送先フォルダーを作成する前に停止します。シンボリックリンクのコピー／移動は、リンク操作の開始前にキャンセルすると元のリンクと既存の転送先を変更しません。完了済みのファイルは残ります。移動が中断した場合は、再試行前に移動元と移動先を確認してください。
 - 安全な復旧が可能な接続では、移動先を照合してから原本を削除します。「元に戻す」と復旧方法は OS や接続先によって異なります。Windows ではローカル NTFS とマウント済み SMB 共有の間で移動できます。ローカルの原本は「ジョブ」→「移動記録を表示」から、共有上の原本は `.iris-recovery` ファイルから手動で復元します。
 - Windows ではネットワークプロバイダーに基づいてシステムにマウントした SMB/NFS 共有を識別し、ボリューム更新後や起動時も正しい共有経路を維持します。Windows が拡張 UNC ルートとして返す SMB の正規化パスも、マップ先が共有内のサブフォルダーの場合やサーバー名／共有名の大文字・小文字が異なる場合を含め、元のマップ済み共有に対応します。マップ済みドライブ表記と同じ項目として認識し、共有に適した安全な移動処理を行います。その他のリモートドライブはこれらの共有として扱いません。
 - マウントした SMB/NFS 共有に SSH マッピングを設定すると、別のローカルディスクとの間で条件を満たす通常ファイルのコピーや移動データを SFTP でファイル単位に転送できます。競合処理と転送先への公開は通常の転送経路に残ります。両方のパスが同じファイルを指し、変更が双方向に反映される場合だけ有効にしてください。マッピングが曖昧な場合やサーバーが必要な同期に対応しない場合は、マウント経由で転送します。ネットワーク上の移動は照合のためコピーより通信量が増え、時間がかかる場合があります。マウントした SFTP 移動では、全ゼロのブロックについて不要な SFTP またはローカルステージへの書き込みを省きながら、ファイル全体の照合を続けます。

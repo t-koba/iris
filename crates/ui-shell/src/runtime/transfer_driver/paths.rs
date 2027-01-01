@@ -412,7 +412,9 @@ impl AppRuntime {
             } else {
                 None
             };
-            let children = self.list_directory_children(source, &src_resolved).await?;
+            let children = self
+                .list_directory_children(source, &src_resolved, Some(control))
+                .await?;
             if is_drive_source
                 && children
                     .iter()
@@ -602,6 +604,7 @@ impl AppRuntime {
                             &dst_ref,
                             &dst_resolved,
                             high_risk_path,
+                            control,
                         )
                         .await?;
                     }

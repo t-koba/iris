@@ -59,6 +59,21 @@ impl ResolvedBackend {
     }
 }
 
+async fn await_directory_io<T>(
+    control: Option<&TransferControl>,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    let Some(control) = control else {
+        return Ok(future.await);
+    };
+    let cancel = control.cancel_token();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("transfer canceled".into()),
+        result = future => Ok(result),
+    }
+}
+
 impl AppRuntime {
     pub(crate) fn transfer_destination_for_source(
         &self,
@@ -923,6 +938,7 @@ impl AppRuntime {
         &self,
         dir: &ObjectRef,
         resolved: &ResolvedBackend,
+        control: Option<&TransferControl>,
     ) -> Result<Vec<ListEntry>, String> {
         dir.ensure_operable().map_err(|error| error.to_string())?;
         if self.negative_cache_contains(
@@ -943,19 +959,38 @@ impl AppRuntime {
             } else {
                 resolved.root_path.join(display_path)
             };
-            let mut read_dir = tokio::fs::read_dir(&directory_path)
-                .await
+            if let Some(control) = control {
+                wait_if_paused_or_canceled(control).await?;
+            }
+            let mut read_dir = await_directory_io(control, tokio::fs::read_dir(&directory_path))
+                .await?
                 .map_err(|error| error.to_string())?;
             let mut entries = Vec::new();
-            while let Some(entry) = read_dir
-                .next_entry()
-                .await
-                .map_err(|error| error.to_string())?
-            {
+            loop {
+                if let Some(control) = control {
+                    wait_if_paused_or_canceled(control).await?;
+                }
+                let Some(entry) = await_directory_io(control, read_dir.next_entry())
+                    .await?
+                    .map_err(|error| error.to_string())?
+                else {
+                    break;
+                };
+                if let Some(control) = control {
+                    wait_if_paused_or_canceled(control).await?;
+                }
                 let name = entry.file_name().to_string_lossy().to_string();
                 entries.push(
-                    local_list_entry(entry.path(), name, &resolved.backend_id, &dir.key.stable_id)
-                        .await,
+                    await_directory_io(
+                        control,
+                        local_list_entry(
+                            entry.path(),
+                            name,
+                            &resolved.backend_id,
+                            &dir.key.stable_id,
+                        ),
+                    )
+                    .await?,
                 );
             }
             entries
@@ -964,11 +999,15 @@ impl AppRuntime {
             let mut entries = Vec::new();
             let mut cursor = None;
             loop {
-                let page = resolved
-                    .adapter
-                    .list_names(&source_dir, cursor.clone())
-                    .await
-                    .map_err(|error| error.to_string())?;
+                if let Some(control) = control {
+                    wait_if_paused_or_canceled(control).await?;
+                }
+                let page = await_directory_io(
+                    control,
+                    resolved.adapter.list_names(&source_dir, cursor.clone()),
+                )
+                .await?
+                .map_err(|error| error.to_string())?;
                 for listed_entry in page.entries {
                     let mut entry = ListEntry::from_listed_entry(listed_entry);
                     self.remember_listed_remote_object(

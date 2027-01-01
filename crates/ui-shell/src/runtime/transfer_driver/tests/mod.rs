@@ -281,6 +281,13 @@ struct SyntheticCopyState {
 }
 
 #[derive(Default)]
+struct SyntheticListState {
+    page_calls: std::sync::atomic::AtomicUsize,
+    second_page_started: tokio::sync::Notify,
+    release_second_page: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+#[derive(Default)]
 struct SyntheticSource {
     deleted: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     stat_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -292,6 +299,7 @@ struct SyntheticSource {
     can_pin_move_source: bool,
     can_server_side_copy: bool,
     copy_state: Option<Arc<SyntheticCopyState>>,
+    delayed_listing: Option<Arc<SyntheticListState>>,
     has_version: std::sync::atomic::AtomicBool,
     pinned_reads: std::sync::atomic::AtomicUsize,
 }
@@ -340,8 +348,45 @@ impl BackendAdapter for SyntheticSource {
     async fn list_names(
         &self,
         dir: &ObjectRef,
-        _: Option<ListCursor>,
+        cursor: Option<ListCursor>,
     ) -> Result<ListPage, BackendError> {
+        if let Some(state) = &self.delayed_listing {
+            let page_call = state
+                .page_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match page_call {
+                0 => {
+                    return Ok(ListPage {
+                        entries: Vec::new(),
+                        next_cursor: Some(ListCursor("page-two".into())),
+                    });
+                }
+                1 => {
+                    assert_eq!(
+                        cursor.as_ref().map(|cursor| cursor.0.as_str()),
+                        Some("page-two")
+                    );
+                    state.second_page_started.notify_one();
+                    let release = state
+                        .release_second_page
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("one delayed listing page");
+                    let _ = release.await;
+                    return Ok(ListPage {
+                        entries: Vec::new(),
+                        next_cursor: Some(ListCursor("page-three".into())),
+                    });
+                }
+                _ => {
+                    return Ok(ListPage {
+                        entries: Vec::new(),
+                        next_cursor: None,
+                    });
+                }
+            }
+        }
         if self.sftp_unknown_directory_link {
             match dir.key.stable_id.0.as_str() {
                 "sftp-root" => {

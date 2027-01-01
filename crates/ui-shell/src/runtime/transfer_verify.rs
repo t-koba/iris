@@ -67,9 +67,14 @@ impl AppRuntime {
         dst: &ObjectRef,
         dst_resolved: &ResolvedBackend,
         high_risk_path: bool,
+        control: &TransferControl,
     ) -> Result<(), String> {
-        let src_children = self.list_directory_children(src, src_resolved).await?;
-        let dst_children = self.list_directory_children(dst, dst_resolved).await?;
+        let src_children = self
+            .list_directory_children(src, src_resolved, Some(control))
+            .await?;
+        let dst_children = self
+            .list_directory_children(dst, dst_resolved, Some(control))
+            .await?;
         if src_children.len() != dst_children.len() {
             return Err(format!(
                 "verify failed: directory child count mismatch src={} dst={}",
@@ -109,6 +114,7 @@ impl AppRuntime {
                     &dst_child.object_ref,
                     dst_resolved,
                     high_risk_path,
+                    control,
                 ))
                 .await?;
             } else {

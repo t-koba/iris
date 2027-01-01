@@ -1,6 +1,82 @@
 use super::*;
 
 #[tokio::test]
+async fn cancel_drops_a_pending_recursive_directory_page() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+    let backend_id = BackendId("sftp:synthetic-cancel-listing".into());
+    let root_stable_id = StableId("sftp-root".into());
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let listing = Arc::new(SyntheticListState {
+        release_second_page: std::sync::Mutex::new(Some(release_rx)),
+        ..SyntheticListState::default()
+    });
+    let adapter = Arc::new(SyntheticSource {
+        sftp_copy_tree: true,
+        delayed_listing: Some(Arc::clone(&listing)),
+        ..SyntheticSource::default()
+    });
+    let location = runtime.register_remote_backend(
+        backend_id.clone(),
+        "Synthetic delayed SFTP listing".into(),
+        root_stable_id.clone(),
+        VolumeKind::OtherNetwork,
+        adapter,
+    );
+    let source = ObjectRef {
+        context: None,
+        local_path_is_lossy: false,
+        key: ObjectKey {
+            backend_id,
+            stable_id: root_stable_id,
+        },
+        parent_stable_id: None,
+        display_path: location.path,
+    };
+    let destination = temp.path().join("copy");
+    let job_id = JobId(9_100_080);
+    runtime
+        .job_manager
+        .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+
+    let mut pending = tokio::spawn(Arc::clone(&runtime).apply_pending_item(
+        job_id.clone(),
+        0,
+        PendingFileItem::new(source, destination.to_string_lossy().into_owned()),
+        false,
+        ConflictResolution::Overwrite,
+        0,
+    ));
+    tokio::time::timeout(
+        StdDuration::from_secs(10),
+        listing.second_page_started.notified(),
+    )
+    .await
+    .expect("recursive listing reached the delayed second page");
+
+    runtime.cancel_job(&job_id);
+    let completion = tokio::time::timeout(StdDuration::from_secs(2), &mut pending).await;
+    let _ = release_tx.send(());
+    let result = match completion {
+        Ok(result) => result.expect("transfer task did not panic"),
+        Err(_) => {
+            let _ = tokio::time::timeout(StdDuration::from_secs(2), &mut pending).await;
+            panic!("canceled transfer waited for the delayed directory page");
+        }
+    };
+    let failure = result.expect_err("canceled folder listing must not start the copy");
+    assert!(matches!(failure, TransferFailure::Canceled(_)));
+    assert!(failure.message().contains("transfer canceled"));
+    assert_eq!(
+        listing.page_calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "cancellation must not request the remaining page"
+    );
+    assert!(!destination.exists());
+    runtime.cancel_job(&job_id);
+}
+
+#[tokio::test]
 async fn ordinary_server_side_copy_cancellation_stops_after_delayed_part() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));

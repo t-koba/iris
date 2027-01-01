@@ -115,7 +115,7 @@ async fn missing_user_root_and_temp_keeps_local_browsing() {
         .object_ref_for_path(local.path(), &resolved)
         .unwrap();
     let entries = runtime
-        .list_directory_children(&dir, &resolved)
+        .list_directory_children(&dir, &resolved, None)
         .await
         .unwrap();
     assert_eq!(entries[0].name, "photo.jpg");

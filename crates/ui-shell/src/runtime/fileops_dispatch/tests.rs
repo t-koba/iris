@@ -275,7 +275,7 @@ async fn local_created_directory_listing_resolves_root_relative_display_path() {
     fs::write(path.join("child.txt"), b"child").unwrap();
 
     let children = runtime
-        .list_directory_children(&object, &resolved)
+        .list_directory_children(&object, &resolved, None)
         .await
         .unwrap();
     assert_eq!(children.len(), 1);

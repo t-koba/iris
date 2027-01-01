@@ -285,7 +285,7 @@ impl AppRuntime {
             let resolved = self.resolve_backend(path);
             self.clear_negative_path(&resolved.backend_id, &directory.display_path);
             let fresh = self
-                .list_directory_children(directory, &resolved)
+                .list_directory_children(directory, &resolved, Some(context.control))
                 .await
                 .map_err(|error| error.to_string())?;
             let fresh_ids: HashSet<(StableId, String)> = fresh
