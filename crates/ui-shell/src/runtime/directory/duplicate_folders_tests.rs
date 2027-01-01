@@ -696,6 +696,8 @@ fn cold_remote_runtime(temp: &tempfile::TempDir) -> (Arc<AppRuntime>, PathBuf, B
     let root = first_adapter.register(&first);
     let (backend_id, _) = first.parse_virtual_path(&root).unwrap();
     let catalog_path = temp.path().join("persisted-catalog.sqlite3");
+    let thumbnail_cache_dir = first.cache_dir("thumbnail-cache").unwrap();
+    std::fs::create_dir_all(&thumbnail_cache_dir).unwrap();
     *first.catalog.lock().unwrap() = CatalogRepository::open(&catalog_path).unwrap();
     {
         let now = std::time::SystemTime::now();
@@ -757,7 +759,7 @@ fn cold_remote_runtime(temp: &tempfile::TempDir) -> (Arc<AppRuntime>, PathBuf, B
         );
         seed_snapshot(&mut catalog, &backend_id.0, "b-child", &[]);
         for stable_id in ["a-child", "b-child"] {
-            let path = temp.path().join(format!("{stable_id}-thumb.jpg"));
+            let path = thumbnail_cache_dir.join(format!("{stable_id}-thumb.jpg"));
             std::fs::write(&path, b"thumbnail").unwrap();
             catalog
                 .upsert_thumbnail(&ThumbnailEntry {
@@ -908,6 +910,7 @@ async fn cold_remote_delete_retires_only_persisted_subtree() {
         .get_thumbnail(&backend_id.0, "b-child", 256)
         .unwrap()
         .is_some());
-    assert!(!temp.path().join("a-child-thumb.jpg").exists());
-    assert!(temp.path().join("b-child-thumb.jpg").exists());
+    let thumbnail_cache_dir = runtime.cache_dir("thumbnail-cache").unwrap();
+    assert!(!thumbnail_cache_dir.join("a-child-thumb.jpg").exists());
+    assert!(thumbnail_cache_dir.join("b-child-thumb.jpg").exists());
 }
