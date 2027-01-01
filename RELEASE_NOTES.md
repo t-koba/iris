@@ -5,6 +5,7 @@ Iris is a cross-platform file manager for local disks, mounted SMB/NFS shares, r
 ## Browse, find, and preview
 
 - View two folders side by side, switch between list and grid layouts, and use tabs to keep locations open.
+- Keyboard focus and selection in grid view stay responsive as folders grow.
 - Search folders by name, file details, GPS area, or PDF text. PDF search does not perform OCR.
 - On Windows, UNC and mapped network-drive listings use larger directory batches to reduce remote round trips; local disks keep the existing listing path.
 - Invalid date-range endpoints now warn instead of silently widening a filter.
@@ -35,6 +36,7 @@ Iris は、ローカルディスク、マウントした SMB/NFS 共有、読み
 ### 閲覧・検索・プレビュー
 
 - 2 つのフォルダーを並べて表示し、リスト／グリッド表示やタブを使って場所を切り替えられます。
+- グリッド表示では、フォルダー内の項目数が増えてもキーボード移動や選択の応答性を保ちます。
 - 名前、ファイル情報、GPS の範囲、PDF 本文でフォルダーを検索できます。PDF の OCR は行いません。
 - Windows では UNC パスとマップ済みネットワークドライブの一覧取得で大きなバッチを使い、ネットワーク往復を減らします。ローカルディスクの一覧取得は従来どおりです。
 - 日付範囲の端点が不正な場合は警告し、検索範囲が意図せず広がることを防ぎます。

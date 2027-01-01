@@ -80,35 +80,10 @@ pub(super) fn refresh_preview_and_reveal(state: &mut AppState, pane_idx: usize) 
             )
         }
         ViewMode::Grid => {
-            if let Some(position) = pane
-                .visible_folder_indices()
-                .iter()
-                .position(|candidate| *candidate == index)
-            {
-                (
-                    (position / items_per_row) as f32 * GRID_FOLDER_ROW_HEIGHT,
-                    GRID_FOLDER_ROW_HEIGHT,
-                )
-            } else if let Some(position) = pane
-                .visible_file_indices()
-                .iter()
-                .position(|candidate| *candidate == index)
-            {
-                let folder_rows = pane.visible_folder_indices().len().div_ceil(items_per_row);
-                let separator = if folder_rows > 0 {
-                    GRID_SECTION_SEPARATOR_HEIGHT
-                } else {
-                    0.0
-                };
-                (
-                    folder_rows as f32 * GRID_FOLDER_ROW_HEIGHT
-                        + separator
-                        + (position / items_per_row) as f32 * GRID_FILE_ROW_HEIGHT,
-                    GRID_FILE_ROW_HEIGHT,
-                )
-            } else {
+            let Some(target) = grid_focus_target(pane, index, items_per_row) else {
                 return preview;
-            }
+            };
+            target
         }
     };
     let viewport_height = pane.viewport_height.max(1.0);
@@ -121,6 +96,37 @@ pub(super) fn refresh_preview_and_reveal(state: &mut AppState, pane_idx: usize) 
         iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },
     );
     Task::batch([preview, reveal])
+}
+
+fn grid_focus_target(
+    pane: &PaneState,
+    index: crate::state::EntryIndex,
+    items_per_row: usize,
+) -> Option<(f32, f32)> {
+    let position = pane.visible_position(index)?;
+    let entry = pane.entry(index)?;
+    let items_per_row = items_per_row.max(1);
+    let folder_count = pane.visible_folder_indices().len();
+    let (position, section_top, row_height) = if entry.is_dir {
+        (position, 0.0, GRID_FOLDER_ROW_HEIGHT)
+    } else {
+        let file_position = position.checked_sub(folder_count)?;
+        let folder_rows = folder_count.div_ceil(items_per_row);
+        let separator = if folder_count > 0 {
+            GRID_SECTION_SEPARATOR_HEIGHT
+        } else {
+            0.0
+        };
+        (
+            file_position,
+            folder_rows as f32 * GRID_FOLDER_ROW_HEIGHT + separator,
+            GRID_FILE_ROW_HEIGHT,
+        )
+    };
+    Some((
+        section_top + (position / items_per_row) as f32 * row_height,
+        row_height,
+    ))
 }
 
 pub fn handle_pane_message(
@@ -453,4 +459,55 @@ pub fn handle_pane_message(
         }
     }
     Task::none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::EntryIndex;
+
+    #[test]
+    fn grid_focus_target_preserves_folder_and_file_sections() {
+        let mut state = AppState::default();
+        state.window_width = 1_000.0;
+        let entries = (0..12)
+            .map(|index| crate::test_support::local_entry(&format!("/tmp/folder-{index:02}"), true))
+            .chain((0..20).map(|index| {
+                crate::test_support::local_entry(&format!("/tmp/image-{index:02}.jpg"), false)
+            }))
+            .collect();
+        state.pane_mut(0).replace_entries(entries);
+
+        let pane = state.pane(0);
+        let index_of = |name: &str| {
+            pane.entries
+                .iter()
+                .position(|entry| entry.name == name)
+                .unwrap() as EntryIndex
+        };
+        let folder_index = index_of("folder-08");
+        let file_index = index_of("image-10.jpg");
+        let items_per_row = grid_items_per_row_for_pane(&state, 0).max(1);
+        let folder_count = pane.visible_folder_indices().len();
+        let folder_rows = folder_count.div_ceil(items_per_row);
+
+        let folder_position = pane.visible_position(folder_index).unwrap();
+        assert_eq!(
+            grid_focus_target(pane, folder_index, items_per_row),
+            Some((
+                (folder_position / items_per_row) as f32 * GRID_FOLDER_ROW_HEIGHT,
+                GRID_FOLDER_ROW_HEIGHT,
+            ))
+        );
+        let file_position = pane.visible_position(file_index).unwrap() - folder_count;
+        assert_eq!(
+            grid_focus_target(pane, file_index, items_per_row),
+            Some((
+                folder_rows as f32 * GRID_FOLDER_ROW_HEIGHT
+                    + GRID_SECTION_SEPARATOR_HEIGHT
+                    + (file_position / items_per_row) as f32 * GRID_FILE_ROW_HEIGHT,
+                GRID_FILE_ROW_HEIGHT,
+            ))
+        );
+    }
 }
