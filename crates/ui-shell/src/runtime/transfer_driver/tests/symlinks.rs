@@ -77,6 +77,56 @@ async fn dangling_destination_symlink_honors_copy_conflict_policies() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn cancel_after_destination_resolution_does_not_mutate_symlink_transfer() {
+    let runtime = app_runtime();
+    for (index, is_move) in [false, true].into_iter().enumerate() {
+        let job_id = JobId(9_000_030 + index as u64);
+        runtime
+            .job_manager
+            .track_job(job_id.clone(), JobState::Running, 1, None, vec![]);
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        std::fs::write(temp.path().join("payload"), b"target bytes").unwrap();
+        std::os::unix::fs::symlink("payload", &source).unwrap();
+        std::fs::write(&destination, b"existing destination").unwrap();
+
+        let hook = install_post_resolution_pause(&job_id);
+        let pending = tokio::spawn(Arc::clone(runtime).apply_pending_item(
+            job_id.clone(),
+            0,
+            PendingFileItem::new(
+                local_ref(&source),
+                destination.to_string_lossy().into_owned(),
+            ),
+            is_move,
+            ConflictResolution::Overwrite,
+            0,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), hook.entered.notified())
+            .await
+            .expect("symlink transfer reached the cancellation checkpoint");
+
+        runtime.cancel_job(&job_id);
+        hook.release.notify_one();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), pending)
+            .await
+            .expect("canceled symlink transfer returned")
+            .expect("transfer task did not panic");
+        assert!(result
+            .expect_err("cancellation must prevent symlink mutation")
+            .message()
+            .contains("transfer canceled"));
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"existing destination"
+        );
+        assert_eq!(std::fs::read_link(&source).unwrap(), Path::new("payload"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn symlink_recreation_rejects_conflicts_appearing_after_preflight() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");

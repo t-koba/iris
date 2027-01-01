@@ -106,6 +106,13 @@ impl AppRuntime {
                         return Err(context.guidance.link_unsupported.clone());
                     }
                     evidence.may_have_written();
+                    #[cfg(test)]
+                    tests::pause_admission(
+                        job_id,
+                        tests::AdmissionStage::AfterDestinationResolution,
+                    )
+                    .await;
+                    wait_if_paused_or_canceled(control).await?;
                     self.transfer_local_symlink(source, &final_dst, is_move, &resolution)
                         .await
                         .map_err(|error| {
