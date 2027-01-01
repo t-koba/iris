@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS thumbnail_entries (
     FOREIGN KEY (backend_id, stable_id) REFERENCES cached_objects (backend_id, stable_id) ON DELETE CASCADE
 );
 
+CREATE INDEX IF NOT EXISTS idx_thumbnail_entries_generated_at_secs
+    ON thumbnail_entries (generated_at_secs);
+
 CREATE TABLE IF NOT EXISTS directory_snapshots (
     backend_id      TEXT NOT NULL,
     dir_stable_id   TEXT NOT NULL,
