@@ -60,10 +60,10 @@ fn canonicalized_drive_paths_keep_their_mapped_remote_target() {
 
 #[cfg(windows)]
 #[test]
-fn canonicalized_unc_paths_keep_their_mapped_remote_target() {
-    let mapping = mk(r"\\server\share", "/data/share", "host");
-    let canonical = Path::new(r"\\?\UNC\server\share\photos\image.raw");
-    let different_server = Path::new(r"\\?\UNC\other\share\photos\image.raw");
+fn canonicalized_unc_paths_match_case_insensitive_mapped_roots() {
+    let mapping = mk(r"\\SERVER\SHÄRE", "/data/share", "host");
+    let canonical = Path::new(r"\\?\UNC\server\shäre\photos\image.raw");
+    let different_server = Path::new(r"\\?\UNC\other\shäre\photos\image.raw");
     let different_share = Path::new(r"\\?\UNC\server\other\photos\image.raw");
 
     assert_eq!(
@@ -83,8 +83,8 @@ fn canonicalized_unc_paths_keep_their_mapped_remote_target() {
         assert!(mapping.remote_path_for(unrelated).is_none());
     }
 
-    let verbatim_root = mk(r"\\?\UNC\server\share", "/data/share", "host");
-    let ordinary_path = Path::new(r"\\server\share\photos\image.raw");
+    let verbatim_root = mk(r"\\?\UNC\server\SHÄRE", "/data/share", "host");
+    let ordinary_path = Path::new(r"\\server\shäre\photos\image.raw");
     assert_eq!(
         verbatim_root.remote_path_for(ordinary_path).as_deref(),
         Some("/data/share/photos/image.raw")

@@ -37,6 +37,27 @@ pub fn strip_path_prefix(path: &Path, root: &Path) -> Result<PathBuf, std::path:
 fn strip_equivalent_windows_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
     use std::path::{Component, Prefix};
 
+    fn same_unc_component(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+
+        let left: Vec<u16> = left.encode_wide().collect();
+        let right: Vec<u16> = right.encode_wide().collect();
+        let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
+        else {
+            return false;
+        };
+        if left_len == 0 || right_len == 0 {
+            return false;
+        }
+
+        // SMB path and share names are case-insensitive; compare with Windows' ordinal rules.
+        unsafe {
+            CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1)
+                == CSTR_EQUAL
+        }
+    }
+
     fn same_windows_prefix(left: Prefix<'_>, right: Prefix<'_>) -> bool {
         match (left, right) {
             (Prefix::Disk(a), Prefix::Disk(b))
@@ -47,7 +68,7 @@ fn strip_equivalent_windows_prefix(path: &Path, root: &Path) -> Option<PathBuf> 
             | (Prefix::UNC(a_server, a_share), Prefix::VerbatimUNC(b_server, b_share))
             | (Prefix::VerbatimUNC(a_server, a_share), Prefix::UNC(b_server, b_share))
             | (Prefix::VerbatimUNC(a_server, a_share), Prefix::VerbatimUNC(b_server, b_share)) => {
-                a_server == b_server && a_share == b_share
+                same_unc_component(a_server, b_server) && same_unc_component(a_share, b_share)
             }
             _ => false,
         }
