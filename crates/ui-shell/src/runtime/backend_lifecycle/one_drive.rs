@@ -268,6 +268,7 @@ impl AppRuntime {
         self.register_remote_backend_entry(
             RegisteredBackend {
                 root_path: virtual_root_path(&backend_id),
+                remote_root: None,
                 backend_id,
                 display_name,
                 root_stable_id,

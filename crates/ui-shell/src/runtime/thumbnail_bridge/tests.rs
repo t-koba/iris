@@ -367,6 +367,7 @@ async fn stale_catalog_pdf_thumbnail_refreshes_size_and_uses_bounded_ranges() {
             oauth_token_revoker: None,
             backend_id: backend_id.clone(),
             root_path: root.clone(),
+            remote_root: None,
             kind: VolumeKind::OtherNetwork,
             display_name: "synthetic PDF backend".into(),
             root_stable_id: StableId("root".into()),
@@ -477,6 +478,7 @@ async fn remote_source_marks_catalog_sizes_as_cached_even_when_missing() {
         adapter: runtime.ensure_local_adapter(&backend_id, temp.path()),
         backend_id,
         root_path: temp.path().to_path_buf(),
+        remote_root: None,
         kind: VolumeKind::OtherNetwork,
         root_stable_id: StableId("root".into()),
     };

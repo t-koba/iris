@@ -17,7 +17,7 @@ use std::path::Path;
 use iris_backends::localfs::adapter::LocalFsAdapter;
 
 #[cfg(windows)]
-use super::path_routing::root_relative_path;
+use super::path_routing::root_relative_path_for_backend;
 #[cfg(windows)]
 use super::{AppRuntime, ResolvedBackend};
 
@@ -200,7 +200,7 @@ async fn prepare_retained_proposal_inner(
             return Err("Move destination backend changed before consent".into());
         }
         if !matches!(src_resolved.kind, VolumeKind::Local | VolumeKind::Smb)
-            || root_relative_path(src_path, &src_resolved.root_path).is_err()
+            || root_relative_path_for_backend(src_path, &src_resolved).is_err()
             || !is_concrete_local_adapter(&src_resolved)
             || !is_concrete_local_adapter(&dst_resolved)
         {
@@ -209,7 +209,7 @@ async fn prepare_retained_proposal_inner(
         if !is_regular_source_file(src_path) || !retained_destination_available(dst_path) {
             return Ok(None);
         }
-        let relative = root_relative_path(dst_path, &dst_resolved.root_path)?;
+        let relative = root_relative_path_for_backend(dst_path, &dst_resolved)?;
         let from_share =
             is_retained_share_endpoint(src_resolved.kind, runtime.has_mapped_parent(src_path));
         let to_share =
@@ -351,7 +351,7 @@ mod tests {
         let request = NetworkMountRequest {
             protocol: NetworkMountProtocol::Smb,
             server: "localhost".into(),
-            share_path: share_name,
+            share_path: share_name.clone(),
             username: None,
         };
         eprintln!("retained SMB test: mounting fixture share");
@@ -359,6 +359,12 @@ mod tests {
             .await
             .expect("SMB mount worker failed")
             .expect("could not mount test SMB share");
+        assert!(
+            mounted.remote.as_ref().is_some_and(|remote| {
+                !remote.server.is_empty() && remote.remote_path.eq_ignore_ascii_case(&share_name)
+            }),
+            "mapped SMB drive must expose its server/share identity"
+        );
         eprintln!("retained SMB test: mounted fixture share");
         // The local retained destination rejects reparse ancestors; the system temp path may use one.
         let workspace = std::env::current_dir().expect("get test working directory");

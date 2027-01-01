@@ -13,8 +13,8 @@ enum DisplayBackendMatch {
 }
 
 /// Returns the path relative to a backend root without rewriting the path used
-/// for I/O. Windows drive/verbatim-prefix equivalence is shared with mapped
-/// transport lookup.
+/// for I/O. Windows drive/verbatim prefixes and registered SMB drive aliases
+/// are resolved here, while I/O continues through the mount's original root.
 pub(super) fn root_relative_path(path: &Path, root: &Path) -> Result<std::path::PathBuf, String> {
     iris_platform_integration::path::strip_path_prefix(path, root)
         .map_err(|error| error.to_string())
@@ -22,6 +22,78 @@ pub(super) fn root_relative_path(path: &Path, root: &Path) -> Result<std::path::
 
 fn root_prefix_matches(path: &Path, root: &Path) -> bool {
     iris_platform_integration::path::path_starts_with_root(path, root)
+}
+
+fn root_prefix_matches_with_alias(path: &Path, root: &Path, remote_root: Option<&Path>) -> bool {
+    root_prefix_matches(path, root)
+        || remote_root.is_some_and(|remote_root| root_prefix_matches(path, remote_root))
+}
+
+fn root_match_length(path: &Path, root: &Path, remote_root: Option<&Path>) -> Option<usize> {
+    if !root_prefix_matches_with_alias(path, root, remote_root) {
+        return None;
+    }
+    [Some(root), remote_root]
+        .into_iter()
+        .flatten()
+        .filter(|candidate| root_prefix_matches(path, candidate))
+        .map(|candidate| candidate.as_os_str().len())
+        .max()
+}
+
+fn root_relative_path_with_alias(
+    path: &Path,
+    root: &Path,
+    remote_root: Option<&Path>,
+) -> Result<std::path::PathBuf, String> {
+    match root_relative_path(path, root) {
+        Ok(relative) => Ok(relative),
+        Err(root_error) => remote_root
+            .and_then(|remote_root| root_relative_path(path, remote_root).ok())
+            .ok_or(root_error),
+    }
+}
+
+pub(super) fn root_relative_path_for_backend(
+    path: &Path,
+    resolved: &ResolvedBackend,
+) -> Result<std::path::PathBuf, String> {
+    root_relative_path_with_alias(path, &resolved.root_path, resolved.remote_root.as_deref())
+}
+
+fn smb_remote_root(volume: &MountedVolume) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if volume.kind != VolumeKind::Smb {
+            return None;
+        }
+        let remote = volume.remote.as_ref()?;
+        let valid_component = |value: &str| {
+            !value.is_empty()
+                && value != "."
+                && value != ".."
+                && !value
+                    .chars()
+                    .any(|character| matches!(character, '\\' | '/' | '\0'))
+        };
+        if !valid_component(&remote.server) {
+            return None;
+        }
+        let path: Vec<_> = remote.remote_path.split('/').collect();
+        if path.is_empty() || path.iter().any(|part| !valid_component(part)) {
+            return None;
+        }
+        Some(PathBuf::from(format!(
+            "\\\\{}\\{}\\",
+            remote.server,
+            path.join("\\")
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = volume;
+        None
+    }
 }
 
 impl AppRuntime {
@@ -39,10 +111,11 @@ impl AppRuntime {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             if let Some(existing) = registered_backends
-                .iter()
+                .iter_mut()
                 .find(|backend| backend.root_path == volume.mount_path)
             {
                 if existing.kind == volume.kind {
+                    existing.remote_root = smb_remote_root(volume);
                     return Some(existing.backend_id.clone());
                 }
                 drop(registered_backends);
@@ -63,6 +136,7 @@ impl AppRuntime {
                 oauth_token_revoker: None,
                 backend_id: backend_id.clone(),
                 root_path: volume.mount_path.clone(),
+                remote_root: smb_remote_root(volume),
                 kind: volume.kind,
                 display_name: volume.name.clone(),
                 // Like local disks, mount routes need no inode at registration.
@@ -80,9 +154,12 @@ impl AppRuntime {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
-            .filter(|backend| root_prefix_matches(path, &backend.root_path))
-            .max_by_key(|backend| backend.root_path.as_os_str().len())
-            .cloned()?;
+            .filter_map(|backend| {
+                root_match_length(path, &backend.root_path, backend.remote_root.as_deref())
+                    .map(|length| (backend, length))
+            })
+            .max_by_key(|(_, length)| *length)
+            .map(|(backend, _)| backend.clone())?;
         // A volume may have been ejected since selecting its root.
         let adapter = self
             .registry
@@ -92,6 +169,7 @@ impl AppRuntime {
         Some(ResolvedBackend {
             backend_id: backend.backend_id,
             root_path: backend.root_path,
+            remote_root: backend.remote_root,
             kind: backend.kind,
             root_stable_id: backend.root_stable_id,
             adapter,
@@ -118,6 +196,7 @@ impl AppRuntime {
         ResolvedBackend {
             backend_id,
             root_path,
+            remote_root: None,
             kind: VolumeKind::Local,
             root_stable_id: StableId("root".to_string()),
             adapter,
@@ -236,7 +315,7 @@ impl AppRuntime {
             });
         }
 
-        let relative = root_relative_path(path, &resolved.root_path)?;
+        let relative = root_relative_path_for_backend(path, resolved)?;
         // Directory-entry key, consistent with LocalFS listings and L0 rows:
         // path-encoded so each name is distinct. No native identity is
         // attached here, so `pin_move_source` on such refs fails closed.
@@ -443,7 +522,7 @@ impl AppRuntime {
             }
             return Ok(relative);
         }
-        root_relative_path(path, &resolved.root_path)
+        root_relative_path_for_backend(path, resolved)
             .map(|relative| relative.to_string_lossy().to_string())
     }
 
@@ -509,6 +588,71 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn canonicalized_unc_paths_match_only_the_registered_smb_root() {
+        let drive_root = Path::new("Z:\\");
+        let share_root = Path::new("\\\\server\\share\\");
+        let mapped_subfolder = MountedVolume {
+            name: "Z:".into(),
+            mount_path: PathBuf::from("Z:\\"),
+            ejectable: true,
+            kind: VolumeKind::Smb,
+            remote: Some(iris_platform_integration::mount::RemoteMountInfo {
+                server: "server".into(),
+                remote_path: "share/folder".into(),
+                username: None,
+            }),
+        };
+        let subfolder_root = smb_remote_root(&mapped_subfolder).unwrap();
+        assert_eq!(subfolder_root, PathBuf::from("\\\\server\\share\\folder\\"));
+        let canonical = Path::new("\\\\?\\UNC\\SERVER\\SHARE\\folder\\child.bin");
+        assert_eq!(
+            root_relative_path_with_alias(canonical, drive_root, Some(share_root)).unwrap(),
+            Path::new("folder\\child.bin")
+        );
+        assert_eq!(
+            root_relative_path_with_alias(canonical, drive_root, Some(subfolder_root.as_path()))
+                .unwrap(),
+            Path::new("child.bin")
+        );
+        assert!(root_match_length(canonical, drive_root, Some(share_root)).is_some());
+        assert!(root_match_length(canonical, drive_root, Some(subfolder_root.as_path())).is_some());
+
+        for unrelated_share in [
+            Path::new("\\\\?\\UNC\\other-server\\share\\folder\\child.bin"),
+            Path::new("\\\\?\\UNC\\server\\other-share\\folder\\child.bin"),
+        ] {
+            assert!(
+                root_relative_path_with_alias(unrelated_share, drive_root, Some(share_root))
+                    .is_err()
+            );
+            assert!(root_match_length(unrelated_share, drive_root, Some(share_root)).is_none());
+            assert!(root_relative_path_with_alias(
+                unrelated_share,
+                drive_root,
+                Some(subfolder_root.as_path())
+            )
+            .is_err());
+            assert!(
+                root_match_length(unrelated_share, drive_root, Some(subfolder_root.as_path()))
+                    .is_none()
+            );
+        }
+
+        let sibling = Path::new("\\\\?\\UNC\\server\\share\\folderish\\file");
+        assert_eq!(
+            root_relative_path_with_alias(sibling, drive_root, Some(share_root)).unwrap(),
+            Path::new("folderish\\file")
+        );
+        assert!(root_match_length(sibling, drive_root, Some(share_root)).is_some());
+        assert!(
+            root_relative_path_with_alias(sibling, drive_root, Some(subfolder_root.as_path()))
+                .is_err()
+        );
+        assert!(root_match_length(sibling, drive_root, Some(subfolder_root.as_path())).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn canonicalized_drive_paths_match_only_the_same_registered_root() {
         let root = Path::new(r"Z:\");
         let canonical = Path::new(r"\\?\Z:\folder\child.bin");
@@ -531,6 +675,7 @@ mod tests {
         let backend_id = BackendId(backend_id.to_owned());
         RegisteredBackend {
             root_path: virtual_root_path(&backend_id),
+            remote_root: None,
             backend_id,
             kind: VolumeKind::OtherNetwork,
             root_stable_id: StableId("root".into()),

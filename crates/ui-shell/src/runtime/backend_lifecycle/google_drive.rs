@@ -409,6 +409,7 @@ impl AppRuntime {
         let location = self.register_remote_backend_entry(
             RegisteredBackend {
                 root_path: virtual_root_path(&backend_id),
+                remote_root: None,
                 backend_id,
                 display_name: account.display_name.clone(),
                 kind: VolumeKind::OtherNetwork,
@@ -422,6 +423,7 @@ impl AppRuntime {
             let shared = self.register_remote_backend_entry(
                 RegisteredBackend {
                     root_path: virtual_root_path(&id),
+                    remote_root: None,
                     backend_id: id,
                     display_name: account.display_name,
                     kind: VolumeKind::OtherNetwork,

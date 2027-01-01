@@ -58,7 +58,7 @@ pub struct NetworkMountRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteMountInfo {
     pub server: String,
-    /// NFS: export path, SMB: share name.
+    /// NFS export path, or an SMB share path that may include subdirectories.
     pub remote_path: String,
     /// Only when it could be determined.
     pub username: Option<String>,
@@ -1159,8 +1159,12 @@ fn list_mounted_volumes_windows() -> Result<Vec<MountedVolume>, PlatformError> {
         // SAFETY: root is a live, nul-terminated UTF-16 drive root with trailing slash.
         let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
         let name = format!("{}:", char::from(letter));
+        let (provider, remote) = if drive_type == 4 {
+            windows_drive_info(&name)
+        } else {
+            (None, None)
+        };
         let kind = if drive_type == 4 {
-            let provider = windows_drive_provider(&name);
             classify_windows_network_provider(
                 provider.as_deref(),
                 smb_provider.as_deref(),
@@ -1172,7 +1176,7 @@ fn list_mounted_volumes_windows() -> Result<Vec<MountedVolume>, PlatformError> {
         volumes.push(MountedVolume {
             mount_path: PathBuf::from(format!("{name}\\")),
             name,
-            remote: None,
+            remote: (kind == VolumeKind::Smb).then_some(remote).flatten(),
             ejectable: matches!(drive_type, 2 | 4), // DRIVE_REMOVABLE or DRIVE_REMOTE
             kind,
         });
@@ -1197,14 +1201,14 @@ fn windows_network_provider_name(network_type: u32) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_drive_provider(local_name: &str) -> Option<String> {
+fn windows_drive_info(local_name: &str) -> (Option<String>, Option<RemoteMountInfo>) {
     use windows_sys::Win32::Foundation::NO_ERROR;
     use windows_sys::Win32::NetworkManagement::WNet::{
         WNetGetConnectionW, WNetGetResourceInformationW, NETRESOURCEW, RESOURCETYPE_DISK,
     };
 
-    // A Windows path is at most 32,767 UTF-16 code units; the mapped drive's
-    // remote name is its share root, but keep the protocol's full path bound.
+    // A Windows path is at most 32,767 UTF-16 code units; a mapped drive's
+    // remote name can include subdirectories, so keep the full path bounded.
     let local_name: Vec<u16> = local_name.encode_utf16().chain([0]).collect();
     let mut remote_name = vec![0u16; 32768];
     let mut remote_name_length = remote_name.len() as u32;
@@ -1217,12 +1221,17 @@ fn windows_drive_provider(local_name: &str) -> Option<String> {
         )
     };
     if result != NO_ERROR {
-        return None;
+        return (None, None);
     }
-    let remote_name_end = remote_name.iter().position(|unit| *unit == 0)?;
+    let Some(remote_name_end) = remote_name.iter().position(|unit| *unit == 0) else {
+        return (None, None);
+    };
     if remote_name_end == 0 {
-        return None;
+        return (None, None);
     }
+    let remote_mount = String::from_utf16(&remote_name[..remote_name_end])
+        .ok()
+        .and_then(|remote| windows_smb_remote_mount_info(&remote));
     remote_name.truncate(remote_name_end + 1);
 
     let resource = NETRESOURCEW {
@@ -1244,11 +1253,44 @@ fn windows_drive_provider(local_name: &str) -> Option<String> {
         )
     };
     if result != NO_ERROR {
-        return None;
+        return (None, remote_mount);
     }
     // SAFETY: WNetGetResourceInformationW writes a NETRESOURCEW at the buffer start.
     let info = unsafe { *buffer.as_ptr().cast::<NETRESOURCEW>() };
-    windows_wide_string_in_buffer(info.lpProvider.cast_const(), &buffer)
+    (
+        windows_wide_string_in_buffer(info.lpProvider.cast_const(), &buffer),
+        remote_mount,
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_smb_remote_mount_info(remote: &str) -> Option<RemoteMountInfo> {
+    let remote = remote
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| remote.strip_prefix(r"\\"))?
+        .trim_end_matches('\\');
+    let mut parts = remote.split('\\');
+    let server = parts.next()?;
+    let path: Vec<_> = parts.collect();
+    let invalid_component = |value: &str| {
+        value.is_empty()
+            || value == "."
+            || value == ".."
+            || value
+                .chars()
+                .any(|character| matches!(character, '\\' | '/' | '\0'))
+    };
+    if invalid_component(server)
+        || path.is_empty()
+        || path.iter().any(|part| invalid_component(part))
+    {
+        return None;
+    }
+    Some(RemoteMountInfo {
+        server: server.to_owned(),
+        remote_path: path.join("/"),
+        username: None,
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -1328,6 +1370,39 @@ fn mount_network_share_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_smb_remote_names_preserve_the_complete_mapped_root() {
+        let root = RemoteMountInfo {
+            server: "Server".into(),
+            remote_path: "Share".into(),
+            username: None,
+        };
+        let subfolder = RemoteMountInfo {
+            server: "Server".into(),
+            remote_path: "Share/Folder".into(),
+            username: None,
+        };
+        assert_eq!(
+            windows_smb_remote_mount_info(r"\\Server\Share"),
+            Some(root.clone())
+        );
+        assert_eq!(
+            windows_smb_remote_mount_info(r"\\?\UNC\Server\Share"),
+            Some(root)
+        );
+        assert_eq!(
+            windows_smb_remote_mount_info(r"\\Server\Share\Folder"),
+            Some(subfolder.clone())
+        );
+        assert_eq!(
+            windows_smb_remote_mount_info(r"\\?\UNC\Server\Share\Folder"),
+            Some(subfolder)
+        );
+        assert!(windows_smb_remote_mount_info(r"\\Server\Share\..\Other").is_none());
+        assert!(windows_smb_remote_mount_info(r"\\Server\Share\\Folder").is_none());
+        assert!(windows_smb_remote_mount_info(r"Server\Share").is_none());
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

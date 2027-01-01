@@ -521,6 +521,7 @@ mod delete_folder_trash_contract {
                 oauth_token_revoker: None,
                 backend_id: backend_id.clone(),
                 root_path: root_path.clone(),
+                remote_root: None,
                 kind: VolumeKind::OtherNetwork,
                 display_name: "OneDrive delete probe".into(),
                 root_stable_id: StableId("root".into()),

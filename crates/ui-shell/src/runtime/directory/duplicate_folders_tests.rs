@@ -55,6 +55,7 @@ impl DuplicateFolders {
                 oauth_token_revoker: None,
                 backend_id,
                 root_path: root.clone(),
+                remote_root: None,
                 kind: VolumeKind::OtherNetwork,
                 display_name: "Duplicate folders test".into(),
                 root_stable_id: StableId("root".into()),

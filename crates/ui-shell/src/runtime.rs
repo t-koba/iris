@@ -250,6 +250,7 @@ struct RegisteredBackend {
     oauth_token_revoker: Option<TokenRevoker>,
     backend_id: BackendId,
     root_path: PathBuf,
+    remote_root: Option<PathBuf>,
     kind: VolumeKind,
     display_name: String,
     root_stable_id: StableId,
@@ -259,6 +260,7 @@ struct RegisteredBackend {
 struct ResolvedBackend {
     backend_id: BackendId,
     root_path: PathBuf,
+    remote_root: Option<PathBuf>,
     kind: VolumeKind,
     root_stable_id: StableId,
     adapter: Arc<dyn BackendAdapter>,
