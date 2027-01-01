@@ -221,9 +221,9 @@ async fn prepare_retained_proposal_inner(
 
         let dst_adapter = LocalFsAdapter::new(dst_resolved.root_path, dst_resolved.backend_id);
         let reservation = if to_share {
-            dst_adapter.reserve_share_destination(relative)
+            dst_adapter.reserve_share_destination(&relative)
         } else {
-            dst_adapter.reserve_move_destination(relative)
+            dst_adapter.reserve_move_destination(&relative)
         }
         .map_err(|error| error.to_string())?;
         let origin = if from_share {
