@@ -571,7 +571,9 @@ async fn cache_failures_preserve_previews_and_encryption_policy() {
             .unwrap();
         assert_eq!(entry.is_some(), persist);
         let file = dir.read_dir().unwrap().next().transpose().unwrap();
-        assert_eq!(file.map(|f| f.path()), entry.map(|e| e.cache_file_path));
+        let file_path = file.map(|file| std::fs::canonicalize(file.path()).unwrap());
+        let entry_path = entry.map(|entry| std::fs::canonicalize(entry.cache_file_path).unwrap());
+        assert_eq!(file_path, entry_path);
     }
 
     let token = CancellationToken::new();
