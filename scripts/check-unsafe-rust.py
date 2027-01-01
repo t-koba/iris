@@ -36,6 +36,9 @@ ALLOWED_FILES = frozenset(
         # Darwin getfsstat count, zeroed integer records, byte-bounded fill and
         # field-local c_char byte view. No borrowed pointer escapes its record.
         "crates/platform-integration/src/mount.rs",
+        # CompareStringOrdinal reads two owned UTF-16 buffers with checked lengths
+        # during one synchronous UNC-prefix comparison; no pointer escapes.
+        "crates/platform-integration/src/path.rs",
         "crates/thumb-preview/src/image_generic.rs",
         "crates/thumb-preview/src/pdf.rs",
         "crates/thumb-preview/src/video.rs",
@@ -52,7 +55,8 @@ ALLOWED_FILES = frozenset(
 # unsafe call to CoInitializeEx and one to CoUninitialize in its guard's Drop.
 # One sync_file_range call on Linux (copy.rs). The five WNet tokens cover three
 # provider FFI calls, the returned NETRESOURCEW, and its bounded UTF-16 string.
-MAX_UNSAFE_TOKENS = 147
+# One CompareStringOrdinal call compares owned UTF-16 UNC prefix components.
+MAX_UNSAFE_TOKENS = 148
 UNSAFE_TOKEN = re.compile(r"(?<!r#)\bunsafe\b")
 UNSAFE_CODE_ALLOW = re.compile(
     r"#\s*!?\s*\[\s*(?:cfg_attr\s*\([^]]*?\b)?"

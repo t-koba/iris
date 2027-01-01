@@ -52,6 +52,8 @@ fn strip_equivalent_windows_prefix(path: &Path, root: &Path) -> Option<PathBuf> 
         }
 
         // SMB path and share names are case-insensitive; compare with Windows' ordinal rules.
+        // SAFETY: the owned UTF-16 buffers stay live for this synchronous call, and the lengths
+        // are checked to fit i32 so the API reads only their initialized code units.
         unsafe {
             CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1)
                 == CSTR_EQUAL
