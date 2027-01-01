@@ -5,6 +5,7 @@ use crate::pipeline_memory::{
 use crate::{encoded::passthrough_encoded_image, image_generic, jpeg, pdf, raw, video};
 use iris_core_domain::backend_adapter::BackendAdapter;
 use iris_core_domain::media::MediaFormat;
+use iris_core_domain::memory_budget::MemoryBudget;
 use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::object::{ObjectKey, ObjectRef};
 use iris_core_domain::types::progress::ByteRange;
@@ -530,12 +531,14 @@ impl ImageInputContext<'_> {
         requested_prefix_len: u64,
         operation: &'static str,
     ) -> Result<CompleteImageInput, BackendError> {
+        let budget = MemoryBudget::global();
         match read_full_with_prefix_with_budget(
             self.backend,
             self.object,
             prefix,
             requested_prefix_len as usize,
             operation,
+            &budget,
         )
         .await
         {

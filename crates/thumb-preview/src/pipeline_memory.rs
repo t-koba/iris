@@ -8,6 +8,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::debug;
 
 pub(crate) const MEMORY_BUDGET_EXCEEDED_OPERATION: &str = "thumbnail input exceeds memory budget";
+pub(crate) const MEMORY_BUDGET_UNAVAILABLE_OPERATION: &str =
+    "thumbnail input memory temporarily unavailable";
 pub(crate) const MEMORY_BUDGET_UNKNOWN_LENGTH_OPERATION: &str =
     "thumbnail input size unknown for in-memory read";
 
@@ -27,6 +29,7 @@ pub(crate) async fn read_full_with_budget(
     backend: &dyn BackendAdapter,
     object: &ObjectRef,
     operation: &'static str,
+    budget: &std::sync::Arc<MemoryBudget>,
 ) -> Result<BufferedInput, BackendError> {
     let handle = backend.read(object, None).await?;
     let Some(content_length) = handle.content_length else {
@@ -37,11 +40,7 @@ pub(crate) async fn read_full_with_budget(
     let expected_len = usize::try_from(content_length).map_err(|_| BackendError::Unsupported {
         operation: MEMORY_BUDGET_EXCEEDED_OPERATION,
     })?;
-    let Some(permit) = MemoryBudget::global().acquire(expected_len).await else {
-        return Err(BackendError::Unsupported {
-            operation: MEMORY_BUDGET_EXCEEDED_OPERATION,
-        });
-    };
+    let permit = try_reserve_input_memory(budget, expected_len)?;
 
     let mut data = Vec::with_capacity(expected_len);
     read_reserved_bytes(handle.stream, &mut data, content_length).await?;
@@ -64,9 +63,10 @@ pub(crate) async fn read_full_with_prefix_with_budget(
     prefix: Vec<u8>,
     requested_prefix_len: usize,
     operation: &'static str,
+    budget: &std::sync::Arc<MemoryBudget>,
 ) -> Result<BufferedInput, BackendError> {
     if prefix.is_empty() || !backend.capabilities().can_range_read {
-        return read_full_with_budget(backend, object, operation).await;
+        return read_full_with_budget(backend, object, operation, budget).await;
     }
 
     // A short range response proves that the probe reached EOF, so no second request is needed.
@@ -106,11 +106,7 @@ pub(crate) async fn read_full_with_prefix_with_budget(
     let expected_len = usize::try_from(total_length).map_err(|_| BackendError::Unsupported {
         operation: MEMORY_BUDGET_EXCEEDED_OPERATION,
     })?;
-    let Some(permit) = MemoryBudget::global().acquire(expected_len).await else {
-        return Err(BackendError::Unsupported {
-            operation: MEMORY_BUDGET_EXCEEDED_OPERATION,
-        });
-    };
+    let permit = try_reserve_input_memory(budget, expected_len)?;
 
     let mut data = Vec::with_capacity(expected_len);
     data.extend_from_slice(&prefix);
@@ -160,11 +156,26 @@ async fn read_reserved_bytes(
     Ok(())
 }
 
+fn try_reserve_input_memory(
+    budget: &std::sync::Arc<MemoryBudget>,
+    bytes: usize,
+) -> Result<MemoryBudgetPermit, BackendError> {
+    if bytes > budget.cap_bytes() {
+        return Err(BackendError::Unsupported {
+            operation: MEMORY_BUDGET_EXCEEDED_OPERATION,
+        });
+    }
+    budget.try_acquire(bytes).ok_or(BackendError::Unsupported {
+        operation: MEMORY_BUDGET_UNAVAILABLE_OPERATION,
+    })
+}
+
 pub(crate) fn should_fallback_to_temp_file(error: &BackendError) -> bool {
     matches!(
         error,
         BackendError::Unsupported { operation }
             if *operation == MEMORY_BUDGET_EXCEEDED_OPERATION
+                || *operation == MEMORY_BUDGET_UNAVAILABLE_OPERATION
                 || *operation == MEMORY_BUDGET_UNKNOWN_LENGTH_OPERATION
     )
 }
@@ -173,15 +184,16 @@ pub(crate) fn should_fallback_to_temp_file(error: &BackendError) -> bool {
 mod tests {
     use super::*;
     use crate::test_fixtures::{object, MemoryBackend};
-    use std::sync::atomic::Ordering;
+    use std::sync::{atomic::Ordering, Arc};
 
     async fn read(
         backend: &MemoryBackend,
         prefix_len: usize,
     ) -> Result<BufferedInput, BackendError> {
         let object = object("input");
+        let budget = MemoryBudget::global();
         if prefix_len == 0 {
-            read_full_with_budget(backend, &object, "test").await
+            read_full_with_budget(backend, &object, "test", &budget).await
         } else {
             read_full_with_prefix_with_budget(
                 backend,
@@ -189,6 +201,7 @@ mod tests {
                 backend.bytes[..prefix_len].to_vec(),
                 prefix_len,
                 "test",
+                &budget,
             )
             .await
         }
@@ -240,6 +253,67 @@ mod tests {
             assert!(!should_fallback_to_temp_file(&error));
             assert_eq!(backend.bytes_read.load(Ordering::Relaxed), 6 - prefix_len);
         }
+    }
+
+    #[tokio::test]
+    async fn unavailable_memory_falls_back_without_consuming_the_stream() {
+        let budget = Arc::new(MemoryBudget::new(16));
+        let occupied = budget.try_acquire(12).expect("occupy most of the budget");
+        let object = object("input");
+
+        let full = MemoryBackend {
+            bytes: b"abcdef".to_vec(),
+            ..MemoryBackend::default()
+        };
+        let error = read_full_with_budget(&full, &object, "test", &budget)
+            .await
+            .expect_err("insufficient headroom");
+        assert!(matches!(
+            &error,
+            BackendError::Unsupported { operation }
+                if *operation == MEMORY_BUDGET_UNAVAILABLE_OPERATION
+        ));
+        assert!(should_fallback_to_temp_file(&error));
+        assert_eq!(full.bytes_read.load(Ordering::Relaxed), 0);
+
+        let prefixed = MemoryBackend {
+            bytes: b"abcdef".to_vec(),
+            ..MemoryBackend::default()
+        };
+        let error = read_full_with_prefix_with_budget(
+            &prefixed,
+            &object,
+            b"ab".to_vec(),
+            2,
+            "test",
+            &budget,
+        )
+        .await
+        .expect_err("insufficient headroom for prefix completion");
+        assert!(matches!(
+            &error,
+            BackendError::Unsupported { operation }
+                if *operation == MEMORY_BUDGET_UNAVAILABLE_OPERATION
+        ));
+        assert!(should_fallback_to_temp_file(&error));
+        assert_eq!(prefixed.bytes_read.load(Ordering::Relaxed), 0);
+
+        drop(occupied);
+        let input = read_full_with_budget(&full, &object, "test", &budget)
+            .await
+            .expect("available memory uses the in-memory path");
+        assert_eq!(input.data, b"abcdef");
+        assert_eq!(budget.allocated_bytes(), 6);
+        drop(input);
+        assert_eq!(budget.allocated_bytes(), 0);
+
+        let oversized = try_reserve_input_memory(&budget, 17).expect_err("over budget");
+        assert!(matches!(
+            &oversized,
+            BackendError::Unsupported { operation }
+                if *operation == MEMORY_BUDGET_EXCEEDED_OPERATION
+        ));
+        assert!(should_fallback_to_temp_file(&oversized));
     }
 
     #[tokio::test]
