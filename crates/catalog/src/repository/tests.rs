@@ -571,7 +571,10 @@ fn cached_subtree_follows_exact_snapshot_parent_ids() {
 
 #[test]
 fn test_delete_objects_by_display_path_prefix_removes_thumbnail_files() {
-    let repo = CatalogRepository::open_in_memory().unwrap();
+    let dir = tempdir().unwrap();
+    let cache_dir = dir.path().join("thumbnail-cache");
+    std::fs::create_dir(&cache_dir).unwrap();
+    let repo = CatalogRepository::open_in_memory_with_thumbnail_cache_dir(&cache_dir).unwrap();
     let now = SystemTime::now();
     let obj = CachedObject {
         backend_id: "local-1".to_string(),
@@ -586,8 +589,7 @@ fn test_delete_objects_by_display_path_prefix_removes_thumbnail_files() {
     };
     repo.upsert_object(&obj).unwrap();
 
-    let dir = tempdir().unwrap();
-    let thumb_path = dir.path().join("gone-thumb.jpg");
+    let thumb_path = cache_dir.join("gone-thumb.jpg");
     std::fs::write(&thumb_path, b"thumb").unwrap();
     repo.upsert_thumbnail(&ThumbnailEntry {
         backend_id: "local-1".to_string(),
