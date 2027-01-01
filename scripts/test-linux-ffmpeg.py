@@ -576,7 +576,7 @@ exit "${PDFIUM_TEST_GH_EXIT:-0}"
         linux_release = ci.split("  linux-release:\n", 1)[1].split("\n  linux-containers-fuzz:", 1)[0]
         step = linux_release.split("      - name: Cache validated Linux FFmpeg runtime\n", 1)[1]
         step = step.split("      - name: Install system dependencies (Ubuntu)", 1)[0]
-        self.assertIn("        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4\n", step)
+        self.assertIn("        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n", step)
         self.assertNotIn("actions/cache/restore@", step)
         self.assertNotIn("Cache validated Linux FFmpeg runtime", ci.split("  linux-release:\n", 1)[0])
         self.assertIn("          path: build/linux-ffmpeg\n", step)
