@@ -221,4 +221,53 @@ mod tests {
         assert!(is_network_path(Path::new(r"\\?\UNC\server\share\folder")));
         assert!(!is_network_path(Path::new(r"relative\folder")));
     }
+
+    #[test]
+    fn large_fetch_batches_keep_unicode_entries_and_metadata() {
+        use std::collections::HashSet;
+        use std::fs;
+
+        let root = tempfile::tempdir().expect("temporary directory");
+        let mut expected = HashSet::new();
+        for index in 0..205 {
+            let name = format!("entry-{index:03}.txt");
+            fs::write(root.path().join(&name), name.as_bytes()).expect("create entry");
+            expected.insert(name);
+        }
+        let unicode_name = "café-🖼.txt";
+        fs::write(root.path().join(unicode_name), b"unicode").expect("create Unicode entry");
+        expected.insert(unicode_name.to_owned());
+
+        let pattern =
+            windows_path_to_wide(&root.path().join("*")).expect("encode directory search pattern");
+        let mut reader = LargeFetchReader::open(root.path().to_path_buf(), &pattern)
+            .expect("open large-fetch reader");
+        let mut observed = HashSet::new();
+        let mut raw = Vec::new();
+        loop {
+            assert!(reader.read_batch(17, &mut raw).is_none());
+            if raw.is_empty() {
+                break;
+            }
+            for entry in raw.drain(..) {
+                assert!(matches!(
+                    entry.entry_type,
+                    RawEntryType::Known {
+                        is_dir: false,
+                        is_symlink: false
+                    }
+                ));
+                if entry.name == "entry-000.txt" {
+                    let expected_meta = fs::metadata(root.path().join(&entry.name))
+                        .expect("read standard metadata");
+                    let bulk = entry.bulk_attrs.expect("large-fetch metadata");
+                    assert_eq!(bulk.size, Some(expected_meta.len()));
+                    assert_eq!(Some(bulk.mtime), expected_meta.modified().ok());
+                    assert_eq!(bulk.ctime, expected_meta.created().ok());
+                }
+                observed.insert(entry.name);
+            }
+        }
+        assert_eq!(observed, expected);
+    }
 }

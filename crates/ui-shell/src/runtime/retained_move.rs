@@ -390,7 +390,7 @@ mod tests {
         let local_source_path = local_dir.join("from-local.bin");
         let local_destination = local_dir.join("to-local.bin");
         let share_destination = share_dir.path().join("to-share.bin");
-        let unicode_share_path = share_dir.path().join("共有ファイル.txt");
+        let unicode_share_path = share_dir.path().join("café-🖼.txt");
         let folder_share_path = share_dir.path().join("folder");
         std::fs::write(&share_source_path, b"share source").unwrap();
         std::fs::write(&local_source_path, b"local source").unwrap();
@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(share_meta.size, Some(expected_meta.len()));
         assert_eq!(share_meta.mtime, expected_meta.modified().ok());
         assert_eq!(share_meta.ctime, expected_meta.created().ok());
-        assert!(rows.iter().any(|row| row.name().name == "共有ファイル.txt"));
+        assert!(rows.iter().any(|row| row.name().name == "café-🖼.txt"));
         let folder_row = rows
             .iter()
             .find(|row| row.name().name == "folder")
