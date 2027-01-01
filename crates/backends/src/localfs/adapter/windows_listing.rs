@@ -11,9 +11,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    GetDriveTypeW, DRIVE_REMOTE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    GetDriveTypeW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
 };
+use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 
 pub(super) enum DirectoryReader {
     Standard(std::fs::ReadDir),
