@@ -270,4 +270,114 @@ mod tests {
         }
         assert_eq!(observed, expected);
     }
+
+    #[test]
+    #[ignore = "requires the hosted Windows SMB share fixture"]
+    fn unc_large_fetch_batches_match_standard_listing() {
+        use std::collections::{HashMap, HashSet};
+        use std::fs;
+
+        type EntryFacts = (
+            bool,
+            bool,
+            Option<u64>,
+            std::time::SystemTime,
+            Option<std::time::SystemTime>,
+        );
+
+        fn collect(
+            reader: &mut DirectoryReader,
+            batch_size: usize,
+        ) -> (HashMap<String, EntryFacts>, Vec<usize>) {
+            let mut entries = HashMap::new();
+            let mut batch_sizes = Vec::new();
+            let mut raw = Vec::new();
+            loop {
+                if let Some(error) = reader.read_batch(batch_size, &mut raw) {
+                    panic!("read directory batch: {error}");
+                }
+                if raw.is_empty() {
+                    break;
+                }
+                assert!(raw.len() <= batch_size);
+                batch_sizes.push(raw.len());
+                for entry in raw.drain(..) {
+                    let (is_dir, is_symlink) = match entry.entry_type {
+                        RawEntryType::Known { is_dir, is_symlink } => (is_dir, is_symlink),
+                        RawEntryType::Unknown => panic!("SMB listing did not resolve entry type"),
+                    };
+                    let attrs = entry.bulk_attrs.expect("SMB listing metadata");
+                    assert!(
+                        entries
+                            .insert(
+                                entry.name,
+                                (is_dir, is_symlink, attrs.size, attrs.mtime, attrs.ctime),
+                            )
+                            .is_none(),
+                        "duplicate SMB entry"
+                    );
+                }
+            }
+            (entries, batch_sizes)
+        }
+
+        let share_name = std::env::var("IRIS_TEST_SHARE_NAME")
+            .expect("Windows SMB test must provide IRIS_TEST_SHARE_NAME");
+        let share_root = PathBuf::from(format!(r"\\localhost\{share_name}"));
+        let root = tempfile::Builder::new()
+            .prefix("iris-large-fetch-")
+            .tempdir_in(&share_root)
+            .expect("create directory on hosted SMB share");
+        let path = root.path().to_path_buf();
+        assert!(
+            is_network_path(&path),
+            "SMB test path must be recognized as UNC"
+        );
+
+        let mut expected = HashSet::new();
+        for index in 0..205 {
+            let name = format!("entry-{index:03}.txt");
+            fs::write(path.join(&name), format!("payload-{index}")).expect("create SMB entry");
+            expected.insert(name);
+        }
+        let unicode_name = "café-🖼.txt";
+        fs::write(path.join(unicode_name), b"unicode").expect("create Unicode SMB entry");
+        expected.insert(unicode_name.to_owned());
+        fs::create_dir(path.join("child-directory")).expect("create SMB directory entry");
+        expected.insert("child-directory".to_owned());
+
+        let mut large_fetch =
+            open(path.clone()).expect("open SMB directory through production route");
+        assert!(
+            matches!(&large_fetch, DirectoryReader::LargeFetch(_)),
+            "UNC SMB share did not select large-fetch enumeration"
+        );
+        let mut standard =
+            DirectoryReader::Standard(fs::read_dir(&path).expect("open standard SMB listing"));
+
+        let (large_entries, large_batches) = collect(&mut large_fetch, 17);
+        let (standard_entries, standard_batches) = collect(&mut standard, 17);
+        assert_eq!(large_entries, standard_entries);
+        assert_eq!(
+            large_entries.keys().cloned().collect::<HashSet<_>>(),
+            expected
+        );
+        assert_eq!(large_batches, standard_batches);
+        assert!(
+            large_batches.len() > 1,
+            "fixture must span multiple batches"
+        );
+
+        let file = large_entries
+            .get("entry-000.txt")
+            .expect("large-fetch file entry");
+        let metadata = fs::metadata(path.join("entry-000.txt")).expect("SMB file metadata");
+        assert_eq!(file.2, Some(metadata.len()));
+        assert_eq!(Some(file.3), metadata.modified().ok());
+        assert_eq!(file.4, metadata.created().ok());
+        let directory = large_entries
+            .get("child-directory")
+            .expect("large-fetch directory entry");
+        assert_eq!((directory.0, directory.1, directory.2), (true, false, None));
+    }
 }

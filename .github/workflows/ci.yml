@@ -818,6 +818,8 @@ jobs:
             try {
               New-Item -ItemType File -Path (Join-Path $dir.FullName 'fixture') | Out-Null
               $env:IRIS_TEST_SHARE_NAME = $name
+              $listingResults = cargo test -p iris-backends --lib --locked -- --ignored --exact --show-output localfs::adapter::windows_listing::tests::unc_large_fetch_batches_match_standard_listing | Tee-Object -Variable listingResults
+              if ($LASTEXITCODE -or !($listingResults -match '^test .*::unc_large_fetch_batches_match_standard_listing \.\.\. ok')) { throw 'SMB large-fetch listing failed' }
               cargo test -p iris-transfer --lib --locked retained_proposal_success_restores_after_restart -- --show-output | Tee-Object -Variable results
               if ($LASTEXITCODE -or !($results -match '^test .*::retained_proposal_success_restores_after_restart \.\.\. ok')) { throw 'Mapped upload and restore failed' }
               $uiResults = cargo test -p iris-ui-shell --lib --locked --no-default-features --features minimal unmapped_smb_share_prepares_moves_in_both_local_directions -- --nocapture | Tee-Object -Variable uiResults
