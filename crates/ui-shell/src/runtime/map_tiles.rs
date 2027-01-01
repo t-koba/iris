@@ -156,9 +156,11 @@ fn is_png(bytes: &[u8]) -> bool {
 
 fn canonical_map_tile_root(dir: &Path) -> Result<Option<PathBuf>, String> {
     match std::fs::symlink_metadata(dir) {
-        Ok(metadata) if metadata.is_dir() => std::fs::canonicalize(dir)
-            .map(Some)
-            .map_err(|error| error.to_string()),
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            std::fs::canonicalize(dir)
+                .map(Some)
+                .map_err(|error| error.to_string())
+        }
         Ok(_) => Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.to_string()),
@@ -194,12 +196,26 @@ fn existing_map_tile_path(dir: &Path, relative: &Path, directory: bool) -> Optio
     canonical.starts_with(&root).then_some(canonical)
 }
 
+fn create_map_tile_directory(path: &Path) -> Result<(), String> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
+                Ok(_) => Err("map tile path component is not a real directory".to_string()),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn prepare_map_tile_path(dir: &Path, relative: &Path) -> Result<PathBuf, String> {
     match std::fs::symlink_metadata(dir) {
-        Ok(metadata) if metadata.is_dir() => {}
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
         Ok(_) => return Err("map tile cache root is not a real directory".to_string()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(dir).map_err(|error| error.to_string())?;
+            create_map_tile_directory(dir)?;
         }
         Err(error) => return Err(error.to_string()),
     }
@@ -228,7 +244,7 @@ fn prepare_map_tile_path(dir: &Path, relative: &Path) -> Result<PathBuf, String>
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
             Ok(_) => return Err("map tile path contains a non-directory component".to_string()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&path).map_err(|error| error.to_string())?;
+                create_map_tile_directory(&path)?;
             }
             Err(error) => return Err(error.to_string()),
         }
@@ -384,6 +400,24 @@ mod tests {
     }
 
     #[test]
+    fn map_tile_directory_creation_revalidates_existing_directories() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let existing = temp.path().join("shared");
+        std::fs::create_dir(&existing).expect("create shared directory");
+
+        create_map_tile_directory(&existing).expect("accept concurrent directory creator");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let linked = temp.path().join("linked");
+            symlink(&existing, &linked).expect("create directory symlink");
+            assert!(create_map_tile_directory(&linked).is_err());
+        }
+    }
+
+    #[test]
     fn writes_and_reads_owned_map_tiles() {
         let temp = tempfile::tempdir().expect("temp dir");
         let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
@@ -445,6 +479,41 @@ mod tests {
         evict_map_tile_cache_dir(&cache_dir, 0).expect("evict cache");
         assert!(linked_root.exists());
         assert_eq!(std::fs::read(&outside_tile).unwrap(), outside_bytes);
+    }
+
+    #[test]
+    fn concurrent_sibling_tiles_create_shared_cache_directories() {
+        use std::sync::{Arc, Barrier};
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let runtime = Arc::new(AppRuntime::initialize_in(&temp.path().join("runtime")));
+        let barrier = Arc::new(Barrier::new(8));
+        let bytes = b"\x89PNG\r\n\x1a\nfixture";
+        let writers = (0..8)
+            .map(|y| {
+                let runtime = Arc::clone(&runtime);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    runtime.write_map_tile(TileCoord { z: 8, x: 227, y }, bytes)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for writer in writers {
+            writer
+                .join()
+                .expect("join tile writer")
+                .expect("write tile");
+        }
+        for y in 0..8 {
+            assert_eq!(
+                runtime
+                    .cached_map_tile(TileCoord { z: 8, x: 227, y })
+                    .as_deref(),
+                Some(bytes.as_slice())
+            );
+        }
     }
 
     #[test]
