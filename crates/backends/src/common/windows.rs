@@ -36,7 +36,7 @@ fn windows_has_dot_segments(units: &[u16]) -> bool {
         })
 }
 
-pub(super) fn windows_path_to_wide(path: &Path) -> std::io::Result<Vec<u16>> {
+pub(crate) fn windows_path_to_wide(path: &Path) -> std::io::Result<Vec<u16>> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
     const MAX_PATH: usize = 260;

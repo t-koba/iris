@@ -21,6 +21,10 @@ ALLOWED_FILES = frozenset(
         "crates/backends/src/common.rs",
         "crates/backends/src/common/windows.rs",
         "crates/backends/src/localfs/adapter/macos_listing.rs",
+        # Windows directory enumeration uses a terminated drive-root probe, a
+        # uniquely owned search handle, and zeroed ABI records of integer fields
+        # and UTF-16 arrays. The handle moves only to the blocking reader.
+        "crates/backends/src/localfs/adapter/windows_listing.rs",
         # macOS fcopyfile: one allocation, one synchronous XATTR call and
         # unconditional free of that state, all on the same thread.
         "crates/backends/src/localfs/verified_move.rs",
@@ -56,7 +60,9 @@ ALLOWED_FILES = frozenset(
 # One sync_file_range call on Linux (copy.rs). The five WNet tokens cover three
 # provider FFI calls, the returned NETRESOURCEW, and its bounded UTF-16 string.
 # One CompareStringOrdinal call compares owned UTF-16 UNC prefix components.
-MAX_UNSAFE_TOKENS = 148
+# Seven Windows listing tokens cover drive-type detection, the owned search-handle
+# lifecycle and Send boundary, and initialization of the Win32 output records.
+MAX_UNSAFE_TOKENS = 155
 UNSAFE_TOKEN = re.compile(r"(?<!r#)\bunsafe\b")
 UNSAFE_CODE_ALLOW = re.compile(
     r"#\s*!?\s*\[\s*(?:cfg_attr\s*\([^]]*?\b)?"

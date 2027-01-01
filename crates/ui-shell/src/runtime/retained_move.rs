@@ -390,8 +390,50 @@ mod tests {
         let local_source_path = local_dir.join("from-local.bin");
         let local_destination = local_dir.join("to-local.bin");
         let share_destination = share_dir.path().join("to-share.bin");
+        let unicode_share_path = share_dir.path().join("共有ファイル.txt");
+        let folder_share_path = share_dir.path().join("folder");
         std::fs::write(&share_source_path, b"share source").unwrap();
         std::fs::write(&local_source_path, b"local source").unwrap();
+        std::fs::write(&unicode_share_path, b"unicode").unwrap();
+        std::fs::create_dir(&folder_share_path).unwrap();
+
+        let share_directory = runtime
+            .object_ref_for_drop_path(share_dir.path())
+            .expect("resolve SMB directory for listing");
+        let rows = iris_backends::localfs::adapter::local_directory_entries(
+            share_dir.path().to_path_buf(),
+            share_directory.key.backend_id,
+            share_directory.key.stable_id,
+        )
+        .await
+        .expect("open SMB directory listing");
+        use futures_util::TryStreamExt;
+        let rows = rows
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("read SMB directory listing");
+        let share_row = rows
+            .iter()
+            .find(|row| row.name().name == "from-share.bin")
+            .expect("SMB listing omitted its regular file");
+        assert!(
+            share_row.name().is_type_known
+                && !share_row.name().is_dir
+                && !share_row.name().is_symlink
+        );
+        let iris_core_domain::types::list::ListedEntry::WithMeta(share_meta) = share_row else {
+            panic!("SMB listing omitted regular-file metadata")
+        };
+        let expected_meta = std::fs::metadata(&share_source_path).expect("read SMB file metadata");
+        assert_eq!(share_meta.size, Some(expected_meta.len()));
+        assert_eq!(share_meta.mtime, expected_meta.modified().ok());
+        assert_eq!(share_meta.ctime, expected_meta.created().ok());
+        assert!(rows.iter().any(|row| row.name().name == "共有ファイル.txt"));
+        let folder_row = rows
+            .iter()
+            .find(|row| row.name().name == "folder")
+            .expect("SMB listing omitted its directory");
+        assert!(folder_row.name().is_type_known && folder_row.name().is_dir);
 
         let share_source = runtime
             .object_ref_for_drop_path(&share_source_path)

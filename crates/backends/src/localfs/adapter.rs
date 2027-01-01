@@ -119,6 +119,8 @@ pub struct LocalFsAdapter {
 
 mod backend;
 mod range_write;
+#[cfg(windows)]
+mod windows_listing;
 
 use range_write::*;
 
@@ -165,7 +167,9 @@ impl From<std::io::Result<std::fs::FileType>> for RawEntryType {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+type DirectoryReader = windows_listing::DirectoryReader;
+#[cfg(all(not(windows), not(target_os = "macos")))]
 type DirectoryReader = std::fs::ReadDir;
 #[cfg(target_os = "macos")]
 type DirectoryReader = macos_listing::BulkDir;
@@ -703,7 +707,11 @@ fn local_name_entry(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
+    windows_listing::open(path)
+}
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
     std::fs::read_dir(path)
 }
@@ -711,31 +719,49 @@ fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
 fn open_directory(path: PathBuf) -> std::io::Result<DirectoryReader> {
     macos_listing::BulkDir::open(path)
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn read_directory_batch(
     read_dir: &mut DirectoryReader,
     want: usize,
     raw: &mut Vec<RawListEntry>,
 ) -> Option<std::io::Error> {
+    read_dir.read_batch(want, raw)
+}
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn read_directory_batch(
+    read_dir: &mut DirectoryReader,
+    want: usize,
+    raw: &mut Vec<RawListEntry>,
+) -> Option<std::io::Error> {
+    read_standard_batch(read_dir, want, raw)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_standard_batch(
+    read_dir: &mut std::fs::ReadDir,
+    want: usize,
+    raw: &mut Vec<RawListEntry>,
+) -> Option<std::io::Error> {
     for _ in 0..want {
         match read_dir.next() {
-            Some(Ok(entry)) => raw.push(RawListEntry {
-                path: entry.path(),
-                name: entry.file_name().to_string_lossy().into_owned(),
-                entry_type: entry.file_type().into(),
-                // On Windows DirEntry already holds the directory search record.
-                // Reading it does not open the file or hydrate a cloud placeholder.
+            Some(Ok(entry)) => {
                 #[cfg(windows)]
-                bulk_attrs: entry.metadata().ok().and_then(|meta| {
+                let bulk_attrs = entry.metadata().ok().and_then(|meta| {
                     Some(BulkAttrs {
                         size: meta.is_file().then_some(meta.len()),
                         mtime: meta.modified().ok()?,
                         ctime: meta.created().ok(),
                     })
-                }),
+                });
                 #[cfg(not(windows))]
-                bulk_attrs: None,
-            }),
+                let bulk_attrs = None;
+                raw.push(RawListEntry {
+                    path: entry.path(),
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    entry_type: entry.file_type().into(),
+                    bulk_attrs,
+                });
+            }
             Some(Err(error)) => return Some(error),
             None => break,
         }

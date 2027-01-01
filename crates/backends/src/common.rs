@@ -172,6 +172,8 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
 mod windows;
 #[cfg(windows)]
 pub use windows::rename_no_replace;
+#[cfg(windows)]
+pub(crate) use windows::windows_path_to_wide;
 #[cfg(all(windows, test))]
 pub(crate) use windows::windows_staging_audit;
 #[cfg(windows)]
