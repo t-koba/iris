@@ -50,6 +50,9 @@ CREATE TABLE IF NOT EXISTS directory_snapshots (
     PRIMARY KEY (backend_id, dir_stable_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_directory_snapshots_snapshot_at_secs
+    ON directory_snapshots (snapshot_at_secs);
+
 CREATE TABLE IF NOT EXISTS directory_snapshot_entries (
     backend_id       TEXT NOT NULL,
     dir_stable_id    TEXT NOT NULL,
