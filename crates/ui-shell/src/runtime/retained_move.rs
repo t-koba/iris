@@ -426,6 +426,10 @@ mod tests {
             canonical_share_source.key.backend_id, share_source.key.backend_id,
             "canonicalized listing path must keep the SMB backend identity"
         );
+        assert_eq!(
+            canonical_share_source.key.stable_id, share_source.key.stable_id,
+            "canonicalized and mapped-drive paths must use the same LocalFS entry key"
+        );
         assert!(!runtime.has_mapped_parent(&share_source_path));
         assert!(!runtime.has_mapped_parent(&share_destination));
         assert!(runtime

@@ -316,10 +316,13 @@ impl AppRuntime {
         }
 
         let relative = root_relative_path_for_backend(path, resolved)?;
-        // Directory-entry key, consistent with LocalFS listings and L0 rows:
-        // path-encoded so each name is distinct. No native identity is
-        // attached here, so `pin_move_source` on such refs fails closed.
-        let stable_id = StableId(iris_platform_integration::staging::encode_path(path));
+        // Match LocalFS keys against the path the adapter resolves beneath its
+        // registered root; display aliases (for example mapped UNC paths) are
+        // not the physical path used for directory-entry identity.
+        let backend_path = resolved.root_path.join(&relative);
+        let stable_id = StableId(iris_platform_integration::staging::encode_path(
+            &backend_path,
+        ));
         Ok(ObjectRef {
             context: None,
             local_path_is_lossy: path.to_str().is_none(),
