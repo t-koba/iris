@@ -2,13 +2,13 @@ use crate::error::PlatformError;
 use std::path::{Component, Path, PathBuf};
 
 /// Path-root matching used for local mounts. On Windows, `canonicalize` may
-/// turn a drive prefix into `VerbatimDisk`; treat that spelling as the same
-/// drive root without rewriting the path used for I/O.
+/// turn drive or UNC prefixes into verbatim forms; treat those spellings as
+/// the same root without rewriting the path used for I/O.
 pub fn path_starts_with_root(path: &Path, root: &Path) -> bool {
     path.starts_with(root) || {
         #[cfg(windows)]
         {
-            strip_verbatim_drive_prefix(path, root).is_some()
+            strip_equivalent_windows_prefix(path, root).is_some()
         }
         #[cfg(not(windows))]
         {
@@ -18,7 +18,7 @@ pub fn path_starts_with_root(path: &Path, root: &Path) -> bool {
 }
 
 /// Returns the path under `root`, accepting Windows ordinary/verbatim spellings
-/// of the same drive while leaving the remaining components untouched.
+/// of the same drive or UNC root while leaving the remaining components untouched.
 pub fn strip_path_prefix(path: &Path, root: &Path) -> Result<PathBuf, std::path::StripPrefixError> {
     let error = match path.strip_prefix(root) {
         Ok(relative) => return Ok(relative.to_path_buf()),
@@ -26,7 +26,7 @@ pub fn strip_path_prefix(path: &Path, root: &Path) -> Result<PathBuf, std::path:
     };
 
     #[cfg(windows)]
-    if let Some(relative) = strip_verbatim_drive_prefix(path, root) {
+    if let Some(relative) = strip_equivalent_windows_prefix(path, root) {
         return Ok(relative);
     }
 
@@ -34,18 +34,23 @@ pub fn strip_path_prefix(path: &Path, root: &Path) -> Result<PathBuf, std::path:
 }
 
 #[cfg(windows)]
-fn strip_verbatim_drive_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
+fn strip_equivalent_windows_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
     use std::path::{Component, Prefix};
 
-    fn same_drive_prefix(left: Prefix<'_>, right: Prefix<'_>) -> bool {
-        matches!(
-            (left, right),
+    fn same_windows_prefix(left: Prefix<'_>, right: Prefix<'_>) -> bool {
+        match (left, right) {
             (Prefix::Disk(a), Prefix::Disk(b))
-                | (Prefix::Disk(a), Prefix::VerbatimDisk(b))
-                | (Prefix::VerbatimDisk(a), Prefix::Disk(b))
-                | (Prefix::VerbatimDisk(a), Prefix::VerbatimDisk(b))
-                if a.eq_ignore_ascii_case(&b)
-        )
+            | (Prefix::Disk(a), Prefix::VerbatimDisk(b))
+            | (Prefix::VerbatimDisk(a), Prefix::Disk(b))
+            | (Prefix::VerbatimDisk(a), Prefix::VerbatimDisk(b)) => a.eq_ignore_ascii_case(&b),
+            (Prefix::UNC(a_server, a_share), Prefix::UNC(b_server, b_share))
+            | (Prefix::UNC(a_server, a_share), Prefix::VerbatimUNC(b_server, b_share))
+            | (Prefix::VerbatimUNC(a_server, a_share), Prefix::UNC(b_server, b_share))
+            | (Prefix::VerbatimUNC(a_server, a_share), Prefix::VerbatimUNC(b_server, b_share)) => {
+                a_server == b_server && a_share == b_share
+            }
+            _ => false,
+        }
     }
 
     let mut path_components = path.components();
@@ -55,7 +60,7 @@ fn strip_verbatim_drive_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
     else {
         return None;
     };
-    if !same_drive_prefix(path_prefix.kind(), root_prefix.kind()) {
+    if !same_windows_prefix(path_prefix.kind(), root_prefix.kind()) {
         return None;
     }
 

@@ -58,6 +58,39 @@ fn canonicalized_drive_paths_keep_their_mapped_remote_target() {
     assert!(mapping.remote_path_for(different_drive).is_none());
 }
 
+#[cfg(windows)]
+#[test]
+fn canonicalized_unc_paths_keep_their_mapped_remote_target() {
+    let mapping = mk(r"\\server\share", "/data/share", "host");
+    let canonical = Path::new(r"\\?\UNC\server\share\photos\image.raw");
+    let different_server = Path::new(r"\\?\UNC\other\share\photos\image.raw");
+    let different_share = Path::new(r"\\?\UNC\server\other\photos\image.raw");
+
+    assert_eq!(
+        MappingTable::lookup_for_local_path(std::slice::from_ref(&mapping), canonical)
+            .map(|found| found.host.as_str()),
+        Some("host")
+    );
+    assert_eq!(
+        mapping.remote_path_for(canonical).as_deref(),
+        Some("/data/share/photos/image.raw")
+    );
+    for unrelated in [different_server, different_share] {
+        assert!(
+            MappingTable::lookup_for_local_path(std::slice::from_ref(&mapping), unrelated)
+                .is_none()
+        );
+        assert!(mapping.remote_path_for(unrelated).is_none());
+    }
+
+    let verbatim_root = mk(r"\\?\UNC\server\share", "/data/share", "host");
+    let ordinary_path = Path::new(r"\\server\share\photos\image.raw");
+    assert_eq!(
+        verbatim_root.remote_path_for(ordinary_path).as_deref(),
+        Some("/data/share/photos/image.raw")
+    );
+}
+
 #[test]
 fn only_a_unique_deepest_enabled_mount_selects_a_server() {
     let mut mappings = vec![
