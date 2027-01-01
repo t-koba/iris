@@ -287,7 +287,10 @@ fn reconcile_object_path_updates_only_the_exact_stable_id() {
 
 #[test]
 fn reconcile_object_path_deletes_only_the_exact_stable_id() {
-    let repo = CatalogRepository::open_in_memory().unwrap();
+    let dir = tempdir().unwrap();
+    let cache_dir = dir.path().join("thumbnail-cache");
+    std::fs::create_dir(&cache_dir).unwrap();
+    let repo = CatalogRepository::open_in_memory_with_thumbnail_cache_dir(&cache_dir).unwrap();
     let now = SystemTime::now();
     let object = |stable_id: &str, display_path: &str| CachedObject {
         backend_id: "remote-1".to_string(),
@@ -302,9 +305,8 @@ fn reconcile_object_path_deletes_only_the_exact_stable_id() {
     };
     repo.upsert_object(&object("a", "/virtual/same")).unwrap();
     repo.upsert_object(&object("b", "/virtual/same")).unwrap();
-    let dir = tempdir().unwrap();
     for stable_id in ["a", "b"] {
-        let thumb_path = dir.path().join(format!("{stable_id}-thumb.jpg"));
+        let thumb_path = cache_dir.join(format!("{stable_id}-thumb.jpg"));
         std::fs::write(&thumb_path, b"thumb").unwrap();
         repo.upsert_thumbnail(&ThumbnailEntry {
             backend_id: "remote-1".to_string(),
@@ -331,9 +333,33 @@ fn reconcile_object_path_deletes_only_the_exact_stable_id() {
         .unwrap()
         .is_some_and(|object| object.display_path == "/virtual/same"));
     assert!(repo.get_thumbnail("remote-1", "a", 256).unwrap().is_none());
-    assert!(!dir.path().join("a-thumb.jpg").exists());
+    assert!(!cache_dir.join("a-thumb.jpg").exists());
     assert!(repo.get_thumbnail("remote-1", "b", 256).unwrap().is_some());
-    assert!(dir.path().join("b-thumb.jpg").exists());
+    assert!(cache_dir.join("b-thumb.jpg").exists());
+
+    // A database path outside the cache is never unlinked.
+    repo.upsert_object(&object("c", "/virtual/outside"))
+        .unwrap();
+    let outside_path = dir.path().join("outside-thumb.jpg");
+    std::fs::write(&outside_path, b"thumb").unwrap();
+    repo.upsert_thumbnail(&ThumbnailEntry {
+        backend_id: "remote-1".to_string(),
+        stable_id: "c".to_string(),
+        dimension: 256,
+        format: ImageFormat::Jpeg,
+        cache_file_path: outside_path.clone(),
+        byte_size: 5,
+        generated_at: now,
+        source_size: None,
+        source_mtime: None,
+        source_etag: None,
+    })
+    .unwrap();
+    assert!(repo
+        .reconcile_object_path("remote-1", "c", "/virtual/outside", None)
+        .unwrap());
+    assert!(repo.get_thumbnail("remote-1", "c", 256).unwrap().is_none());
+    assert!(outside_path.exists());
 
     // A mismatched old path never deletes.
     assert!(!repo

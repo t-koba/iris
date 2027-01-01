@@ -11,6 +11,7 @@ Iris is a cross-platform file manager for local disks, mounted SMB/NFS shares, r
 - Linux shares mounted through GVFS can use batched file details for native filename bytes, including names that are not UTF-8, reducing per-file metadata requests for size/date sorting and filtering. If enumeration stalls, Iris falls back before showing entries or reports an incomplete listing after showing some, rather than waiting indefinitely.
 - Preview photos and embedded RAW images, video, PDFs, and text. Online-only files are not downloaded for automatic previews.
 - As the catalog grows, periodic preview-cache cleanup checks expired folder snapshots by their expiry time instead of rescanning every saved folder.
+- Saved thumbnails are read and removed only inside Iris’s owned thumbnail cache, so stale catalog paths cannot affect unrelated files.
 
 ## Copy, move, and recover
 
@@ -40,6 +41,7 @@ Iris は、ローカルディスク、マウントした SMB/NFS 共有、読み
 - Linux では、GVFS 経由でマウントした共有が対応する場合、UTF-8 以外のファイル名も含めて一覧情報を一括取得し、サイズ／日付の並べ替えや絞り込みでの個別メタデータ要求を減らします。一覧取得が停止した場合、項目を表示する前は通常のファイルシステム経由に切り替え、表示開始後は未完了として報告するため、無期限に待ち続けません。
 - 写真、RAW の埋め込み画像、動画、PDF、テキストをプレビューできます。オンライン専用ファイルは自動プレビューのためにダウンロードしません。
 - カタログが大きくなっても、プレビューキャッシュの定期整理は保存済みフォルダー全体を走査せず、期限切れの一覧だけを確認します。
+- 保存済みサムネイルの読み込みと削除は Iris が所有するキャッシュ内に限定し、古いカタログのパスから無関係なファイルを読み取ったり削除したりしません。
 
 ### コピー・移動・復旧
 

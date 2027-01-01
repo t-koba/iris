@@ -85,23 +85,58 @@ const CATALOG_MMAP_BYTES: u64 = 32 * 1024 * 1024;
 /// SQLite cache index for listings and thumbnails.
 pub struct CatalogRepository {
     conn: Connection,
+    thumbnail_cache_dir: Option<PathBuf>,
 }
 
 impl CatalogRepository {
     pub fn open(db_path: &Path) -> Result<Self, CatalogError> {
         let conn = schema::open(Some(db_path), CATALOG_MMAP_BYTES)?;
-        discard_legacy_staging(&conn)?;
-        Ok(Self { conn })
+        Self::from_connection(
+            conn,
+            Some(
+                db_path
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join("thumbnail-cache"),
+            ),
+        )
     }
 
     pub fn open_in_memory() -> Result<Self, CatalogError> {
+        Self::open_in_memory_with_cache_dir(None)
+    }
+
+    pub fn open_in_memory_with_thumbnail_cache_dir(cache_dir: &Path) -> Result<Self, CatalogError> {
+        Self::open_in_memory_with_cache_dir(Some(cache_dir))
+    }
+
+    fn open_in_memory_with_cache_dir(cache_dir: Option<&Path>) -> Result<Self, CatalogError> {
         let conn = schema::open(None, CATALOG_MMAP_BYTES)?;
+        Self::from_connection(conn, cache_dir.map(Path::to_owned))
+    }
+
+    fn from_connection(
+        conn: Connection,
+        thumbnail_cache_dir: Option<PathBuf>,
+    ) -> Result<Self, CatalogError> {
         discard_legacy_staging(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            thumbnail_cache_dir,
+        })
+    }
+
+    /// Resolves a persisted thumbnail only when it is a regular file inside the owned cache.
+    pub fn owned_thumbnail_file_path(&self, path: &Path) -> Option<PathBuf> {
+        let cache_dir = self.thumbnail_cache_dir.as_deref()?;
+        schema::owned_thumbnail_file_path(path, cache_dir)
+            .ok()
+            .flatten()
     }
 
     pub fn evict(&self) -> Result<u64, CatalogError> {
-        Ok(crate::cache_policy::CachePolicy::default().run_eviction(&self.conn)?)
+        Ok(crate::cache_policy::CachePolicy::default()
+            .run_eviction(&self.conn, self.thumbnail_cache_dir.as_deref())?)
     }
 
     /// Recreates the database so browsing continues after cache corruption.

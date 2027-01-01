@@ -117,10 +117,23 @@ impl AppRuntime {
             Arc::clone(&event_bus),
             ConcurrencyLimits::default(),
         ));
+        let thumbnail_cache_dir = persistent_dir
+            .map(|dir| dir.join("thumbnail-cache"))
+            .or_else(|| {
+                temporary_dir
+                    .as_ref()
+                    .map(|dir| dir.path().join("thumbnail-cache"))
+            });
         let catalog_repository = persistent_dir
             .filter(|_| !cfg!(test))
             .and_then(|dir| CatalogRepository::open(&dir.join("catalog.sqlite3")).ok())
-            .map_or_else(CatalogRepository::open_in_memory, Ok)
+            .map_or_else(
+                || match thumbnail_cache_dir.as_deref() {
+                    Some(dir) => CatalogRepository::open_in_memory_with_thumbnail_cache_dir(dir),
+                    None => CatalogRepository::open_in_memory(),
+                },
+                Ok,
+            )
             .unwrap_or_else(|error| panic!("failed to open catalog repository: {error}"));
         let catalog = Arc::new(Mutex::new(catalog_repository));
 

@@ -1,5 +1,5 @@
 use rusqlite::Connection;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// LRU, size-limit and TTL eviction for the catalog.
@@ -20,12 +20,17 @@ impl Default for CachePolicy {
 }
 
 impl CachePolicy {
-    pub fn evict_expired(&self, conn: &Connection) -> Result<u64, rusqlite::Error> {
+    pub fn evict_expired(
+        &self,
+        conn: &Connection,
+        owned_thumbnail_dir: Option<&Path>,
+    ) -> Result<u64, rusqlite::Error> {
         let cutoff_secs = now_secs() - self.ttl.as_secs() as i64;
         delete_thumbnails_for_object_query(
             conn,
             "SELECT backend_id, stable_id FROM cached_objects WHERE last_accessed_secs < ?1",
             [cutoff_secs],
+            owned_thumbnail_dir,
         )?;
         let deleted = conn.execute(
             "DELETE FROM cached_objects WHERE last_accessed_secs < ?1",
@@ -34,7 +39,11 @@ impl CachePolicy {
         Ok(deleted as u64)
     }
 
-    pub fn evict_lru(&self, conn: &Connection) -> Result<u64, rusqlite::Error> {
+    pub fn evict_lru(
+        &self,
+        conn: &Connection,
+        owned_thumbnail_dir: Option<&Path>,
+    ) -> Result<u64, rusqlite::Error> {
         let count: i64 =
             conn.query_row("SELECT COUNT(*) FROM cached_objects", [], |row| row.get(0))?;
         if count <= self.max_entries as i64 {
@@ -45,6 +54,7 @@ impl CachePolicy {
             conn,
             "SELECT backend_id, stable_id FROM cached_objects ORDER BY last_accessed_secs ASC LIMIT ?1",
             [excess],
+            owned_thumbnail_dir,
         )?;
         let deleted = conn.execute(
             "DELETE FROM cached_objects WHERE rowid IN (
@@ -55,7 +65,11 @@ impl CachePolicy {
         Ok(deleted as u64)
     }
 
-    pub fn evict_thumbnail_bytes(&self, conn: &Connection) -> Result<u64, rusqlite::Error> {
+    pub fn evict_thumbnail_bytes(
+        &self,
+        conn: &Connection,
+        owned_thumbnail_dir: Option<&Path>,
+    ) -> Result<u64, rusqlite::Error> {
         let total_bytes: i64 = conn.query_row(
             "SELECT COALESCE(SUM(byte_size), 0) FROM thumbnail_entries",
             [],
@@ -97,8 +111,14 @@ impl CachePolicy {
             }
         }
 
-        for (_, _, _, cache_file_path) in &to_delete {
-            let _ = std::fs::remove_file(cache_file_path);
+        if let Some(owned_thumbnail_dir) = owned_thumbnail_dir {
+            for (_, _, _, cache_file_path) in &to_delete {
+                if let Ok(Some(path)) =
+                    crate::schema::owned_thumbnail_file_path(cache_file_path, owned_thumbnail_dir)
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
         }
 
         let mut deleted = 0u64;
@@ -171,11 +191,15 @@ impl CachePolicy {
         Ok(expired.len() as u64)
     }
 
-    pub fn run_eviction(&self, conn: &Connection) -> Result<u64, rusqlite::Error> {
+    pub fn run_eviction(
+        &self,
+        conn: &Connection,
+        owned_thumbnail_dir: Option<&Path>,
+    ) -> Result<u64, rusqlite::Error> {
         let snapshots = self.evict_expired_snapshots(conn)?;
-        let expired = self.evict_expired(conn)?;
-        let lru = self.evict_lru(conn)?;
-        let thumbnails = self.evict_thumbnail_bytes(conn)?;
+        let expired = self.evict_expired(conn, owned_thumbnail_dir)?;
+        let lru = self.evict_lru(conn, owned_thumbnail_dir)?;
+        let thumbnails = self.evict_thumbnail_bytes(conn, owned_thumbnail_dir)?;
         Ok(snapshots + expired + lru + thumbnails)
     }
 }
@@ -191,6 +215,7 @@ fn delete_thumbnails_for_object_query<P>(
     conn: &Connection,
     object_query: &str,
     params: P,
+    owned_thumbnail_dir: Option<&Path>,
 ) -> Result<(), rusqlite::Error>
 where
     P: rusqlite::Params,
@@ -204,9 +229,15 @@ where
 
     let mut stmt = conn.prepare(&query)?;
     let rows = stmt.query_map(params, |row| row.get::<_, String>(0))?;
-    for row in rows {
-        let path = PathBuf::from(row?);
-        let _ = std::fs::remove_file(path);
+    if let Some(owned_thumbnail_dir) = owned_thumbnail_dir {
+        for row in rows {
+            let path = PathBuf::from(row?);
+            if let Ok(Some(path)) =
+                crate::schema::owned_thumbnail_file_path(&path, owned_thumbnail_dir)
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 
     Ok(())
@@ -263,23 +294,80 @@ mod tests {
     }
 
     #[test]
-    fn evict_thumbnail_bytes_removes_files_and_rows() {
+    fn evict_thumbnail_bytes_removes_only_files_in_the_owned_cache() {
         let conn = schema::open(None, 0).expect("open in-memory sqlite");
 
         let dir = tempdir().expect("create tempdir");
-        let file_path = dir.path().join("thumb.jpg");
-        std::fs::write(&file_path, vec![7u8; 16]).expect("write thumbnail");
+        let cache_dir = dir.path().join("thumbnail-cache");
+        std::fs::create_dir(&cache_dir).expect("create cache directory");
+        let owned_path = cache_dir.join("owned.jpg");
+        let outside_path = dir.path().join("outside.jpg");
+        std::fs::write(&owned_path, vec![7u8; 16]).expect("write owned thumbnail");
+        std::fs::write(&outside_path, vec![8u8; 16]).expect("write outside thumbnail");
 
+        for stable_id in ["owned", "outside"] {
+            conn.execute(
+                "INSERT INTO cached_objects (backend_id, stable_id, display_path, cached_level, last_accessed_secs)
+                 VALUES ('local', ?1, '/tmp/photo', 1, 1)",
+                [stable_id],
+            )
+            .expect("insert cached object");
+            let path = if stable_id == "owned" {
+                &owned_path
+            } else {
+                &outside_path
+            };
+            conn.execute(
+                "INSERT INTO thumbnail_entries (backend_id, stable_id, dimension, format, cache_file_path, byte_size, generated_at_secs, source_etag)
+                 VALUES ('local', ?1, 256, 'jpeg', ?2, 16, 1, NULL)",
+                rusqlite::params![stable_id, path.to_string_lossy().to_string()],
+            )
+            .expect("insert thumbnail entry");
+        }
+
+        let policy = CachePolicy {
+            max_entries: 100,
+            max_thumbnail_bytes: 0,
+            ttl: Duration::from_secs(60),
+        };
+        let deleted = policy
+            .evict_thumbnail_bytes(&conn, Some(&cache_dir))
+            .expect("evict thumbnail bytes");
+
+        assert_eq!(deleted, 2);
+        assert!(!owned_path.exists());
+        assert!(outside_path.exists());
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM thumbnail_entries", [], |row| {
+                row.get(0)
+            })
+            .expect("query remaining rows");
+        assert_eq!(remaining, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evict_thumbnail_bytes_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let conn = schema::open(None, 0).expect("open in-memory sqlite");
+        let dir = tempdir().expect("create tempdir");
+        let cache_dir = dir.path().join("thumbnail-cache");
+        std::fs::create_dir(&cache_dir).expect("create cache directory");
+        let target = dir.path().join("outside.jpg");
+        let link = cache_dir.join("linked.jpg");
+        std::fs::write(&target, vec![8u8; 16]).expect("write outside thumbnail");
+        symlink(&target, &link).expect("create thumbnail symlink");
         conn.execute(
             "INSERT INTO cached_objects (backend_id, stable_id, display_path, cached_level, last_accessed_secs)
-             VALUES ('local', 'id-1', '/tmp/id-1', 1, 1)",
+             VALUES ('local', 'linked', '/tmp/photo', 1, 1)",
             [],
         )
         .expect("insert cached object");
         conn.execute(
             "INSERT INTO thumbnail_entries (backend_id, stable_id, dimension, format, cache_file_path, byte_size, generated_at_secs, source_etag)
-             VALUES ('local', 'id-1', 256, 'jpeg', ?1, 16, 1, NULL)",
-            [file_path.to_string_lossy().to_string()],
+             VALUES ('local', 'linked', 256, 'jpeg', ?1, 16, 1, NULL)",
+            [link.to_string_lossy().to_string()],
         )
         .expect("insert thumbnail entry");
 
@@ -288,17 +376,13 @@ mod tests {
             max_thumbnail_bytes: 0,
             ttl: Duration::from_secs(60),
         };
-        let deleted = policy
-            .evict_thumbnail_bytes(&conn)
-            .expect("evict thumbnail bytes");
-
-        assert_eq!(deleted, 1);
-        assert!(!file_path.exists());
-        let remaining: i64 = conn
-            .query_row("SELECT COUNT(*) FROM thumbnail_entries", [], |row| {
-                row.get(0)
-            })
-            .expect("query remaining rows");
-        assert_eq!(remaining, 0);
+        assert_eq!(
+            policy
+                .evict_thumbnail_bytes(&conn, Some(&cache_dir))
+                .unwrap(),
+            1
+        );
+        assert!(link.exists());
+        assert!(target.exists());
     }
 }

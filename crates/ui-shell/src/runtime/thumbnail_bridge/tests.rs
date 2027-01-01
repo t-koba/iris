@@ -631,3 +631,46 @@ fn encrypted_session_key_tracks_source_changes() {
     assert_ne!(key(10, 100), key(11, 100));
     assert_ne!(key(10, 100), key(10, 101));
 }
+
+#[test]
+fn persistent_thumbnail_outside_owned_cache_is_not_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = AppRuntime::initialize_in(&temp.path().join("runtime"));
+    let cache_dir = runtime.cache_dir("thumbnail-cache").unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let outside_path = temp.path().join("outside.png");
+    image::RgbImage::new(3, 5).save(&outside_path).unwrap();
+    let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let source = CachedObject {
+        backend_id: "local".to_string(),
+        stable_id: "outside-cache-probe".to_string(),
+        display_path: "/virtual/source.png".to_string(),
+        size: Some(128),
+        mtime: Some(mtime),
+        content_type: Some("image/png".to_string()),
+        etag: Some("source-v1".to_string()),
+        cached_level: MetadataLevel::L1,
+        last_accessed: SystemTime::now(),
+    };
+    let thumbnail = ThumbnailEntry {
+        backend_id: source.backend_id.clone(),
+        stable_id: source.stable_id.clone(),
+        dimension: 256,
+        format: ImageFormat::Png,
+        cache_file_path: outside_path.clone(),
+        byte_size: std::fs::metadata(&outside_path).unwrap().len(),
+        generated_at: SystemTime::now(),
+        source_size: source.size,
+        source_mtime: source.mtime,
+        source_etag: source.etag.clone(),
+    };
+    {
+        let catalog = runtime.catalog.lock().unwrap();
+        catalog.upsert_object(&source).unwrap();
+        catalog.upsert_thumbnail(&thumbnail).unwrap();
+    }
+
+    assert!(runtime.load_persistent_thumbnail(256, &source).is_none());
+    assert!(outside_path.exists());
+}

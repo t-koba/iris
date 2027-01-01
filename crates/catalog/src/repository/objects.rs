@@ -132,7 +132,9 @@ impl CatalogRepository {
         stable_id: &str,
     ) -> Result<(), CatalogError> {
         for entry in self.list_thumbnails(backend_id, stable_id)? {
-            let _ = std::fs::remove_file(entry.cache_file_path);
+            if let Some(path) = self.owned_thumbnail_file_path(&entry.cache_file_path) {
+                let _ = std::fs::remove_file(path);
+            }
         }
         Ok(())
     }

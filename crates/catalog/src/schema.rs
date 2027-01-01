@@ -163,6 +163,31 @@ fn real_directory(path: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
+fn canonical_owned_thumbnail_file(
+    path: &Path,
+    owned: &Path,
+) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    let Some(owned) = real_directory(owned)? else {
+        return Ok(None);
+    };
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let path = fs::canonicalize(path)?;
+    if !path.starts_with(&owned) || path.starts_with(owned.join(".retired")) {
+        return Ok(None);
+    }
+    Ok(Some((owned, path)))
+}
+
+/// Returns a canonical regular file only when both it and its directory are owned by the cache.
+pub(crate) fn owned_thumbnail_file_path(path: &Path, owned: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(canonical_owned_thumbnail_file(path, owned)?.map(|(_, path)| path))
+}
+
 fn retire_before_rebuild(db_path: &Path, owned: &Path) -> rusqlite::Result<()> {
     if !db_path.try_exists().map_err(io_error)? {
         return Ok(());
@@ -186,17 +211,10 @@ fn retire_before_rebuild(db_path: &Path, owned: &Path) -> rusqlite::Result<()> {
 }
 
 fn retire_file(path: &Path, owned: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Ok(()), // Never move symlinks or directories from SQL rows.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    }
-    let path = fs::canonicalize(path)?;
-    let retired = owned.join(".retired");
-    if !path.starts_with(owned) || path.starts_with(&retired) {
+    let Some((owned, path)) = canonical_owned_thumbnail_file(path, owned)? else {
         return Ok(());
-    }
+    };
+    let retired = owned.join(".retired");
     match fs::create_dir(&retired) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -406,7 +424,10 @@ mod tests {
             max_thumbnail_bytes: 0,
             ..Default::default()
         };
-        assert_eq!(policy.evict_thumbnail_bytes(&conn).unwrap(), 1);
+        assert_eq!(
+            policy.evict_thumbnail_bytes(&conn, Some(&cache)).unwrap(),
+            1
+        );
         assert!(!fresh.exists());
     }
 

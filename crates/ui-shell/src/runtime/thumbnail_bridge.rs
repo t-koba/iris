@@ -692,11 +692,14 @@ impl AppRuntime {
         if !persistent_thumbnail_is_current(&entry, metadata) {
             return None;
         }
-        let bytes = iris_thumb_preview::io::read_media(&entry.cache_file_path).ok()?;
+        let path = self
+            .catalog()
+            .owned_thumbnail_file_path(&entry.cache_file_path)?;
+        let bytes = iris_thumb_preview::io::read_media(&path).ok()?;
         if bytes.len() as u64 != entry.byte_size {
             return None;
         }
-        thumbnail_result_from_cached_bytes(&entry.cache_file_path, bytes, Some(entry.format))
+        thumbnail_result_from_cached_bytes(&path, bytes, Some(entry.format))
     }
 
     #[cfg(target_os = "linux")]
@@ -725,7 +728,7 @@ impl AppRuntime {
         file.write_all(&generated.data).ok()?;
         let path = file.into_temp_path();
         path.to_str()?;
-        let thumbnail_entry = ThumbnailEntry {
+        let mut thumbnail_entry = ThumbnailEntry {
             backend_id: source_metadata.backend_id.clone(),
             stable_id: source_metadata.stable_id.clone(),
             dimension,
@@ -749,6 +752,11 @@ impl AppRuntime {
                 .ok()?;
             catalog.upsert_object(source_metadata).ok()?;
             let published = path.keep().ok()?;
+            let Some(published) = catalog.owned_thumbnail_file_path(&published) else {
+                let _ = std::fs::remove_file(published);
+                return None;
+            };
+            thumbnail_entry.cache_file_path = published.clone();
             if catalog.upsert_thumbnail(&thumbnail_entry).is_err() {
                 let _ = std::fs::remove_file(published);
                 return None;
@@ -758,8 +766,8 @@ impl AppRuntime {
                 let _ = catalog.evict();
             }
             previous
-                .map(|entry| entry.cache_file_path)
-                .filter(|path| path.parent() == Some(dir.as_path()) && path != &published)
+                .and_then(|entry| catalog.owned_thumbnail_file_path(&entry.cache_file_path))
+                .filter(|previous| previous != &published)
         };
 
         if let Some(previous_thumbnail_path) = previous_thumbnail_path {
