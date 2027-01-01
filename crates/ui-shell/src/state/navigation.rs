@@ -28,6 +28,29 @@ fn entry_index(offset: usize) -> EntryIndex {
     EntryIndex::try_from(offset).expect("pane entry count exceeds u32 index space")
 }
 
+fn list_row_height(entry: &ListEntry, recursive: bool, rename: Option<&InlineRenameState>) -> f32 {
+    const BASE_HEIGHT: f32 = crate::widgets::metrics::LIST_ROW_HEIGHT;
+    const DETAIL_HEIGHT: f32 = 14.0;
+
+    let mut height = BASE_HEIGHT;
+    if recursive {
+        height += DETAIL_HEIGHT;
+    }
+    if entry
+        .annotation
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+    {
+        height += DETAIL_HEIGHT;
+    }
+    if rename.is_some_and(|rename| {
+        rename.target.key == entry.object_ref.key && rename.error_message.is_some()
+    }) {
+        height += DETAIL_HEIGHT;
+    }
+    height
+}
+
 #[derive(Clone, Debug)]
 pub struct InlineRenameState {
     pub target: ObjectRef,
@@ -563,11 +586,10 @@ impl PaneState {
         if first_new_index == 0 {
             self.entries_indexed = true;
         }
-        self.visible_entry_positions
-            .resize(self.entries.len(), ENTRY_NOT_VISIBLE);
-
         let mut new_visible_indices = self.matching_indices_from(first_new_index);
         if new_visible_indices.is_empty() {
+            self.visible_entry_positions
+                .resize(self.entries.len(), ENTRY_NOT_VISIBLE);
             return;
         }
 
@@ -584,9 +606,7 @@ impl PaneState {
             self.sort_key,
             self.sort_order,
         );
-        self.rebuild_visible_entry_positions();
-        self.rebuild_visible_grid_sections();
-        self.rebuild_list_row_offsets();
+        self.rebuild_visible_projection();
     }
 
     pub fn is_filter_active(&self) -> bool {
@@ -886,9 +906,7 @@ impl PaneState {
     }
 
     fn finish_visible_projection(&mut self) {
-        self.rebuild_visible_entry_positions();
-        self.rebuild_visible_grid_sections();
-        self.rebuild_list_row_offsets();
+        self.rebuild_visible_projection();
 
         let visible_entry_positions = &self.visible_entry_positions;
         self.selected_indices.retain(|index| {
@@ -916,25 +934,42 @@ impl PaneState {
         }
     }
 
-    fn rebuild_visible_grid_sections(&mut self) {
+    fn rebuild_visible_projection(&mut self) {
+        self.visible_entry_positions.clear();
+        self.visible_entry_positions
+            .resize(self.entries.len(), ENTRY_NOT_VISIBLE);
         self.visible_folder_indices.clear();
         self.visible_file_indices.clear();
         self.visible_folder_indices
             .reserve(self.visible_entry_indices.len());
         self.visible_file_indices
             .reserve(self.visible_entry_indices.len());
-        for index in &self.visible_entry_indices {
-            match self.entries.get(entry_offset(*index)) {
-                Some(entry) if entry.is_dir => self.visible_folder_indices.push(*index),
-                Some(_) => self.visible_file_indices.push(*index),
-                None => {}
+        self.visible_list_row_offsets.clear();
+        self.visible_list_row_offsets
+            .reserve(self.visible_entry_indices.len() + 1);
+        self.visible_list_row_offsets.push(0.0);
+
+        let recursive = self.filter_model.scope == iris_search::filter::Scope::Recursive;
+        let rename = self.inline_rename.as_ref();
+        for (position, index) in self.visible_entry_indices.iter().copied().enumerate() {
+            let Some(entry) = self.entries.get(entry_offset(index)) else {
+                continue;
+            };
+            if let Some(slot) = self.visible_entry_positions.get_mut(entry_offset(index)) {
+                *slot = position;
             }
+            if entry.is_dir {
+                self.visible_folder_indices.push(index);
+            } else {
+                self.visible_file_indices.push(index);
+            }
+            let height = list_row_height(entry, recursive, rename);
+            let next = self.visible_list_row_offsets.last().copied().unwrap_or(0.0) + height;
+            self.visible_list_row_offsets.push(next);
         }
     }
 
     pub(crate) fn rebuild_list_row_offsets(&mut self) {
-        const BASE_HEIGHT: f32 = crate::widgets::metrics::LIST_ROW_HEIGHT;
-        const DETAIL_HEIGHT: f32 = 14.0;
         self.visible_list_row_offsets.clear();
         self.visible_list_row_offsets
             .reserve(self.visible_entry_indices.len() + 1);
@@ -945,22 +980,7 @@ impl PaneState {
             let Some(entry) = self.entries.get(entry_offset(*index)) else {
                 continue;
             };
-            let mut height = BASE_HEIGHT;
-            if recursive {
-                height += DETAIL_HEIGHT;
-            }
-            if entry
-                .annotation
-                .as_deref()
-                .is_some_and(|value| !value.is_empty())
-            {
-                height += DETAIL_HEIGHT;
-            }
-            if rename.is_some_and(|rename| {
-                rename.target.key == entry.object_ref.key && rename.error_message.is_some()
-            }) {
-                height += DETAIL_HEIGHT;
-            }
+            let height = list_row_height(entry, recursive, rename);
             let next = self.visible_list_row_offsets.last().copied().unwrap_or(0.0) + height;
             self.visible_list_row_offsets.push(next);
         }
@@ -975,17 +995,6 @@ impl PaneState {
 
     pub(crate) fn list_rows_height(&self) -> f32 {
         self.visible_list_row_offsets.last().copied().unwrap_or(0.0)
-    }
-
-    fn rebuild_visible_entry_positions(&mut self) {
-        self.visible_entry_positions.clear();
-        self.visible_entry_positions
-            .resize(self.entries.len(), ENTRY_NOT_VISIBLE);
-        for (position, index) in self.visible_entry_indices.iter().copied().enumerate() {
-            if let Some(slot) = self.visible_entry_positions.get_mut(entry_offset(index)) {
-                *slot = position;
-            }
-        }
     }
 
     fn rebuild_entry_indices_by_object_key(&mut self) {
