@@ -12,6 +12,76 @@ enum DisplayBackendMatch {
     Ambiguous,
 }
 
+/// Returns the path relative to a backend root without rewriting the path used
+/// for I/O. Windows `canonicalize` changes a drive prefix to `VerbatimDisk`;
+/// mounted-volume roots are registered as `Disk`, so only that drive-prefix
+/// spelling difference is treated as the same root.
+pub(super) fn root_relative_path(path: &Path, root: &Path) -> Result<std::path::PathBuf, String> {
+    let error = match path.strip_prefix(root) {
+        Ok(relative) => return Ok(relative.to_path_buf()),
+        Err(error) => error,
+    };
+
+    #[cfg(windows)]
+    if let Some(relative) = strip_verbatim_drive_prefix(path, root) {
+        return Ok(relative);
+    }
+
+    Err(error.to_string())
+}
+
+fn root_prefix_matches(path: &Path, root: &Path) -> bool {
+    path.strip_prefix(root).is_ok() || {
+        #[cfg(windows)]
+        {
+            strip_verbatim_drive_prefix(path, root).is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+fn strip_verbatim_drive_prefix(path: &Path, root: &Path) -> Option<std::path::PathBuf> {
+    use std::path::{Component, Prefix};
+
+    fn same_drive_prefix(left: Prefix<'_>, right: Prefix<'_>) -> bool {
+        matches!(
+            (left, right),
+            (Prefix::Disk(a), Prefix::Disk(b))
+                | (Prefix::Disk(a), Prefix::VerbatimDisk(b))
+                | (Prefix::VerbatimDisk(a), Prefix::Disk(b))
+                | (Prefix::VerbatimDisk(a), Prefix::VerbatimDisk(b))
+                if a.eq_ignore_ascii_case(&b)
+        )
+    }
+
+    let mut path_components = path.components();
+    let mut root_components = root.components();
+    let (Some(Component::Prefix(path_prefix)), Some(Component::Prefix(root_prefix))) =
+        (path_components.next(), root_components.next())
+    else {
+        return None;
+    };
+    if !same_drive_prefix(path_prefix.kind(), root_prefix.kind()) {
+        return None;
+    }
+
+    for root_component in root_components {
+        if path_components.next()? != root_component {
+            return None;
+        }
+    }
+
+    let mut relative = std::path::PathBuf::new();
+    for component in path_components {
+        relative.push(component.as_os_str());
+    }
+    Some(relative)
+}
+
 impl AppRuntime {
     pub(super) fn register_volume_backend(&self, volume: &MountedVolume) -> Option<BackendId> {
         let protocol = match volume.kind {
@@ -68,7 +138,7 @@ impl AppRuntime {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
-            .filter(|backend| path.starts_with(&backend.root_path))
+            .filter(|backend| root_prefix_matches(path, &backend.root_path))
             .max_by_key(|backend| backend.root_path.as_os_str().len())
             .cloned()?;
         // A volume may have been ejected since selecting its root.
@@ -224,9 +294,7 @@ impl AppRuntime {
             });
         }
 
-        let relative = path
-            .strip_prefix(&resolved.root_path)
-            .map_err(|error| error.to_string())?;
+        let relative = root_relative_path(path, &resolved.root_path)?;
         // Directory-entry key, consistent with LocalFS listings and L0 rows:
         // path-encoded so each name is distinct. No native identity is
         // attached here, so `pin_move_source` on such refs fails closed.
@@ -433,8 +501,7 @@ impl AppRuntime {
             }
             return Ok(relative);
         }
-        path.strip_prefix(&resolved.root_path)
-            .map_err(|error| error.to_string())
+        root_relative_path(path, &resolved.root_path)
             .map(|relative| relative.to_string_lossy().to_string())
     }
 
@@ -497,6 +564,26 @@ fn matching_display_backend(backends: &[RegisteredBackend], input: &str) -> Disp
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(windows)]
+    #[test]
+    fn canonicalized_drive_paths_match_only_the_same_registered_root() {
+        let root = Path::new(r"Z:\");
+        let canonical = Path::new(r"\\?\Z:\folder\child.bin");
+        assert!(root_prefix_matches(canonical, root));
+        assert_eq!(
+            root_relative_path(canonical, root).unwrap(),
+            Path::new(r"folder\child.bin")
+        );
+        let other_drive = Path::new(r"\\?\Y:\folder");
+        assert!(!root_prefix_matches(other_drive, root));
+        assert!(root_relative_path(other_drive, root).is_err());
+
+        let nested_root = Path::new(r"Z:\share");
+        let sibling = Path::new(r"\\?\Z:\shared\file");
+        assert!(!root_prefix_matches(sibling, nested_root));
+        assert!(root_relative_path(sibling, nested_root).is_err());
+    }
 
     fn named_backend(backend_id: &str, display_name: &str) -> RegisteredBackend {
         let backend_id = BackendId(backend_id.to_owned());

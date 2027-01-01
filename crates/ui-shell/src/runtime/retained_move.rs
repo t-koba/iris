@@ -17,6 +17,8 @@ use std::path::Path;
 use iris_backends::localfs::adapter::LocalFsAdapter;
 
 #[cfg(windows)]
+use super::path_routing::root_relative_path;
+#[cfg(windows)]
 use super::{AppRuntime, ResolvedBackend};
 
 /// Blocking regular-file probe: only a non-directory non-symlink entry passes.
@@ -198,7 +200,7 @@ async fn prepare_retained_proposal_inner(
             return Err("Move destination backend changed before consent".into());
         }
         if !matches!(src_resolved.kind, VolumeKind::Local | VolumeKind::Smb)
-            || !src_path.starts_with(&src_resolved.root_path)
+            || root_relative_path(src_path, &src_resolved.root_path).is_err()
             || !is_concrete_local_adapter(&src_resolved)
             || !is_concrete_local_adapter(&dst_resolved)
         {
@@ -207,9 +209,7 @@ async fn prepare_retained_proposal_inner(
         if !is_regular_source_file(src_path) || !retained_destination_available(dst_path) {
             return Ok(None);
         }
-        let relative = dst_path
-            .strip_prefix(&dst_resolved.root_path)
-            .map_err(|error| error.to_string())?;
+        let relative = root_relative_path(dst_path, &dst_resolved.root_path)?;
         let from_share =
             is_retained_share_endpoint(src_resolved.kind, runtime.has_mapped_parent(src_path));
         let to_share =
@@ -303,9 +303,31 @@ mod tests {
 
         let from_share = runtime.object_ref_for_drop_path(&share_source).unwrap();
         let from_local = runtime.object_ref_for_drop_path(&local_source).unwrap();
+        let canonical_share_source_path = std::fs::canonicalize(&share_source).unwrap();
+        let canonical_share_source = runtime
+            .object_ref_for_drop_path(&canonical_share_source_path)
+            .unwrap();
+        let canonical_share_directory = std::fs::canonicalize(&share).unwrap();
+        let canonical_share_destination = canonical_share_directory.join("to-share.bin");
         let local_destination = local.join("to-local.bin");
         let share_destination = share.join("to-share.bin");
         let other_share_destination = other_share.join("to-other-share.bin");
+        assert_eq!(
+            runtime.resolve_backend(&canonical_share_source_path).kind,
+            VolumeKind::Smb
+        );
+        assert_eq!(
+            canonical_share_source.key.backend_id,
+            from_share.key.backend_id
+        );
+        assert!(runtime.retained_move_candidate(
+            &canonical_share_source,
+            local_destination.to_string_lossy().as_ref(),
+        ));
+        assert!(runtime.retained_move_candidate(
+            &from_local,
+            canonical_share_destination.to_string_lossy().as_ref(),
+        ));
         assert!(runtime
             .retained_move_candidate(&from_share, local_destination.to_string_lossy().as_ref(),));
         assert!(runtime
@@ -371,18 +393,53 @@ mod tests {
         let local_source = runtime
             .object_ref_for_drop_path(&local_source_path)
             .expect("resolve local source file");
+        let canonical_share_directory =
+            std::fs::canonicalize(share_dir.path()).expect("canonicalize SMB folder");
+        let canonical_local_directory =
+            std::fs::canonicalize(&local_dir).expect("canonicalize local folder");
+        let canonical_share_source_path =
+            std::fs::canonicalize(&share_source_path).expect("canonicalize SMB source");
+        let canonical_local_source_path =
+            std::fs::canonicalize(&local_source_path).expect("canonicalize local source");
+        let canonical_local_destination = canonical_local_directory.join("to-local-verbatim.bin");
+        let canonical_share_destination = canonical_share_directory.join("to-share-verbatim.bin");
+        let canonical_share_source = runtime
+            .object_ref_for_drop_path(&canonical_share_source_path)
+            .expect("resolve canonicalized SMB source file");
+        let canonical_local_source = runtime
+            .object_ref_for_drop_path(&canonical_local_source_path)
+            .expect("resolve canonicalized local source file");
+        assert_eq!(
+            runtime
+                .resolve_backend(&canonical_share_directory)
+                .backend_id,
+            runtime.resolve_backend(share_dir.path()).backend_id,
+            "canonicalized folder must use the same registered share route"
+        );
+        assert_eq!(
+            canonical_share_source.key.backend_id, share_source.key.backend_id,
+            "canonicalized listing path must keep the SMB backend identity"
+        );
         assert!(!runtime.has_mapped_parent(&share_source_path));
         assert!(!runtime.has_mapped_parent(&share_destination));
         assert!(runtime
             .retained_move_candidate(&share_source, local_destination.to_string_lossy().as_ref(),));
         assert!(runtime
             .retained_move_candidate(&local_source, share_destination.to_string_lossy().as_ref(),));
-        eprintln!("retained SMB test: both move directions are candidates");
+        assert!(runtime.retained_move_candidate(
+            &canonical_share_source,
+            canonical_local_destination.to_string_lossy().as_ref(),
+        ));
+        assert!(runtime.retained_move_candidate(
+            &canonical_local_source,
+            canonical_share_destination.to_string_lossy().as_ref(),
+        ));
+        eprintln!("retained SMB test: ordinary and canonicalized move routes are candidates");
 
         let (share_proposal, share_review) = prepare_retained_proposal_inner(
             runtime.clone(),
-            &share_source,
-            local_destination.to_string_lossy().as_ref(),
+            &canonical_share_source,
+            canonical_local_destination.to_string_lossy().as_ref(),
         )
         .await
         .expect("share-to-local preparation failed")
@@ -393,8 +450,8 @@ mod tests {
 
         let (local_proposal, _) = prepare_retained_proposal_inner(
             runtime.clone(),
-            &local_source,
-            share_destination.to_string_lossy().as_ref(),
+            &canonical_local_source,
+            canonical_share_destination.to_string_lossy().as_ref(),
         )
         .await
         .expect("local-to-share preparation failed")
