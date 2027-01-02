@@ -52,6 +52,12 @@ impl Default for DirectThumbnailLimits {
     }
 }
 
+struct FileMemoryReservations {
+    decoded_pixels: Option<image_generic::GenericDecodeReservation>,
+    input: Option<MemoryBudgetPermit>,
+    budget: Arc<MemoryBudget>,
+}
+
 /// Fetches thumbnails in order of preference:
 ///
 /// 1. the backend's direct thumbnail API, when the capability exists
@@ -412,10 +418,13 @@ impl ThumbnailPipeline {
         content_type: Option<&str>,
         cancel_token: &CancellationToken,
         input: MediaInput<'_>,
-        reservation: Option<image_generic::GenericDecodeReservation>,
-        input_permit: Option<MemoryBudgetPermit>,
-        budget: &Arc<MemoryBudget>,
+        reservations: FileMemoryReservations,
     ) -> Result<ThumbnailResult, BackendError> {
+        let FileMemoryReservations {
+            decoded_pixels,
+            input: input_permit,
+            budget,
+        } = reservations;
         ensure_not_cancelled(cancel_token)?;
         let file_type = classify_for_local_path(file_path, content_type);
         match file_type {
@@ -424,7 +433,7 @@ impl ThumbnailPipeline {
                     file_path,
                     hint.max_dimension,
                     input_permit,
-                    budget,
+                    &budget,
                 ),
                 "jpeg thumbnail generation failed",
                 cancel_token,
@@ -435,9 +444,9 @@ impl ThumbnailPipeline {
                     hint,
                     cancel_token,
                     input,
-                    reservation,
+                    decoded_pixels,
                     input_permit,
-                    budget,
+                    &budget,
                 ),
                 "image thumbnail generation failed",
                 cancel_token,
@@ -477,9 +486,9 @@ impl ThumbnailPipeline {
                         hint,
                         cancel_token,
                         input,
-                        reservation,
+                        decoded_pixels,
                         input_permit,
-                        budget,
+                        &budget,
                     ),
                     "image thumbnail generation failed",
                     cancel_token,
@@ -1092,6 +1101,11 @@ async fn generate_file_with_budget(
         FileMemoryPlan::Streaming => (None, None),
     };
     ensure_not_cancelled(&cancel_token)?;
+    let reservations = FileMemoryReservations {
+        decoded_pixels: reservation,
+        input: input_permit,
+        budget: Arc::clone(&budget),
+    };
 
     tokio::task::spawn_blocking(move || {
         // Keep temporary input alive until the synchronous decoder has finished.
@@ -1102,9 +1116,7 @@ async fn generate_file_with_budget(
             content_type.as_deref(),
             &cancel_token,
             input,
-            reservation,
-            input_permit,
-            &budget,
+            reservations,
         )
     })
     .await
