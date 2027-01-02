@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(all(feature = "pdf", not(target_os = "macos")))]
 use crate::io::binary_reader::RemoteWindowSource;
+use crate::pipeline_memory::read_full_with_budget;
 #[cfg(any(feature = "raw-core", feature = "raw-full"))]
 use crate::test_fixtures::{cr3_with_jpeg, raf_with_jpeg, rw2_with_jpeg, x3f_with_jpeg};
 use crate::test_fixtures::{jpeg, object, temp_path, tiff_with_jpeg, MemoryBackend};
@@ -70,8 +71,8 @@ fn expected_raw_support_error() -> &'static str {
     }
 }
 
-#[test]
-fn local_unsupported_raw_inputs_report_feature_or_extension_error() {
+#[tokio::test]
+async fn local_unsupported_raw_inputs_report_feature_or_extension_error() {
     let hint = ThumbnailHint {
         max_dimension: 128,
         preferred_formats: vec![iris_core_domain::types::thumbnail::ImageFormat::Jpeg],
@@ -85,7 +86,8 @@ fn local_unsupported_raw_inputs_report_feature_or_extension_error() {
             &hint,
             content_type,
             &CancellationToken::new(),
-        );
+        )
+        .await;
         assert!(matches!(
             result,
             Err(BackendError::Unsupported { operation })
@@ -602,7 +604,8 @@ async fn extensionless_raw_mime_previews_obey_feature_gates() {
             &hint,
             Some(mime),
             &CancellationToken::new(),
-        );
+        )
+        .await;
         let reads = Arc::new(Mutex::new(Vec::new()));
         let backend = MemoryBackend {
             bytes,
@@ -651,8 +654,8 @@ async fn extensionless_raw_mime_previews_obey_feature_gates() {
 }
 
 #[cfg(any(feature = "raw-core", feature = "raw-full"))]
-#[test]
-fn generate_extensionless_dng_preview_from_mime() {
+#[tokio::test]
+async fn generate_extensionless_dng_preview_from_mime() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("extensionless-dng");
     std::fs::write(&path, tiff_with_jpeg(64, &jpeg(96, 64))).expect("write synthetic DNG");
@@ -667,6 +670,7 @@ fn generate_extensionless_dng_preview_from_mime() {
         Some("image/x-adobe-dng"),
         &CancellationToken::new(),
     )
+    .await
     .expect("generate DNG preview from MIME subtype");
     assert_eq!((result.width, result.height), (96, 64));
 }
@@ -770,8 +774,8 @@ async fn generate_raw_without_embedded_preview_returns_unsupported() {
     assert!(reads.iter().all(Option::is_some), "full read fallback used");
 }
 
-#[test]
-fn generate_local_raw_thumbnail_does_not_modify_source_mtime() {
+#[tokio::test]
+async fn generate_local_raw_thumbnail_does_not_modify_source_mtime() {
     let path = temp_path("dng");
     std::fs::write(&path, tiff_with_jpeg(64, &jpeg(96, 64))).expect("write raw");
 
@@ -792,7 +796,8 @@ fn generate_local_raw_thumbnail_does_not_modify_source_mtime() {
         &hint,
         Some("image/x-adobe-dng"),
         &CancellationToken::new(),
-    );
+    )
+    .await;
 
     assert!(result.is_ok(), "thumbnail should be generated");
     let metadata = std::fs::metadata(&path).expect("stat raw");
@@ -1049,4 +1054,134 @@ async fn direct_tile_skips_request_when_either_limit_is_zero() {
         assert!(!token.is_cancelled());
         assert_eq!(result.unwrap().source, ThumbnailSource::OriginalEncoded);
     }
+}
+
+fn generic_png_for_budget_tests() -> (Vec<u8>, ThumbnailHint, usize) {
+    let mut bytes = Vec::new();
+    image::DynamicImage::new_rgba8(24, 16)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("encode PNG");
+    let hint = ThumbnailHint {
+        max_dimension: 8,
+        preferred_formats: vec![ImageFormat::Jpeg],
+    };
+    let required = image_generic::generic_decode_reservation_bytes_from_data(&bytes, &hint)
+        .expect("preflight decoder")
+        .expect("generic PNG decoder");
+    (bytes, hint, required)
+}
+
+#[tokio::test]
+async fn generic_remote_decode_waits_for_budget_capacity_and_then_succeeds() {
+    let (bytes, hint, required) = generic_png_for_budget_tests();
+    let budget = Arc::new(MemoryBudget::new(bytes.len() + required + 7));
+    let unrelated = budget.try_acquire(8).expect("temporary contention");
+    let backend = MemoryBackend {
+        content_length: Some(Some(bytes.len() as u64)),
+        bytes,
+        ..Default::default()
+    };
+    let input = read_full_with_budget(&backend, &object("input.png"), "test", &budget)
+        .await
+        .expect("buffered input");
+    let token = CancellationToken::new();
+    let task_token = token.clone();
+    let task_budget = Arc::clone(&budget);
+    let task = tokio::spawn(async move {
+        decode_in_memory_with_budget(input, hint, &task_token, task_budget).await
+    });
+
+    let requested = tokio::time::timeout(Duration::from_secs(1), budget.wait_for_reclaim_request())
+        .await
+        .expect("decode should request capacity");
+    assert_eq!(requested, required);
+    drop(unrelated);
+
+    let result = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("decode should resume after capacity is released")
+        .expect("decode task")
+        .expect("decoded thumbnail");
+    assert_eq!(result.format, ImageFormat::Jpeg);
+    assert_eq!(budget.allocated_bytes(), 0);
+}
+
+#[tokio::test]
+async fn generic_decode_wait_is_canceled_without_leaking_input_reservation() {
+    let (bytes, hint, required) = generic_png_for_budget_tests();
+    let budget = Arc::new(MemoryBudget::new(bytes.len() + required + 7));
+    let unrelated = budget.try_acquire(8).expect("temporary contention");
+    let backend = MemoryBackend {
+        content_length: Some(Some(bytes.len() as u64)),
+        bytes,
+        ..Default::default()
+    };
+    let input = read_full_with_budget(&backend, &object("input.png"), "test", &budget)
+        .await
+        .expect("buffered input");
+    let token = CancellationToken::new();
+    let task_token = token.clone();
+    let task_budget = Arc::clone(&budget);
+    let task = tokio::spawn(async move {
+        decode_in_memory_with_budget(input, hint, &task_token, task_budget).await
+    });
+
+    let _requested =
+        tokio::time::timeout(Duration::from_secs(1), budget.wait_for_reclaim_request())
+            .await
+            .expect("decode should request capacity");
+    token.cancel();
+    assert!(tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("canceled decode should stop waiting")
+        .expect("decode task")
+        .is_err());
+    assert_eq!(budget.allocated_bytes(), 8);
+    drop(unrelated);
+    assert_eq!(budget.allocated_bytes(), 0);
+}
+
+#[tokio::test]
+async fn generic_local_decode_waits_for_budget_capacity_and_then_succeeds() {
+    let (bytes, hint, required) = generic_png_for_budget_tests();
+    let file = tempfile::Builder::new()
+        .suffix(".png")
+        .tempfile()
+        .expect("temporary PNG");
+    std::fs::write(file.path(), bytes).expect("write PNG");
+    let budget = Arc::new(MemoryBudget::new(required + 7));
+    let unrelated = budget.try_acquire(8).expect("temporary contention");
+    let task_budget = Arc::clone(&budget);
+    let token = CancellationToken::new();
+    let task_token = token.clone();
+    let path = file.path().to_path_buf();
+    let task = tokio::spawn(async move {
+        generate_file_with_budget(
+            path,
+            None,
+            hint,
+            None,
+            task_token,
+            MediaInput::Local,
+            task_budget,
+        )
+        .await
+    });
+
+    let requested = tokio::time::timeout(Duration::from_secs(1), budget.wait_for_reclaim_request())
+        .await
+        .expect("decode should request capacity");
+    assert_eq!(requested, required);
+    drop(unrelated);
+
+    let result = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("decode should resume after capacity is released")
+        .expect("decode task")
+        .expect("decoded thumbnail");
+    assert_eq!(result.format, ImageFormat::Jpeg);
+    assert_eq!(budget.allocated_bytes(), 0);
 }

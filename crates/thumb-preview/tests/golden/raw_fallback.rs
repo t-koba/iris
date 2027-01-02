@@ -9,8 +9,8 @@ use iris_thumb_preview::test_fixtures::{
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 
-#[test]
-fn raw_formats_extract_expected_embedded_preview_bytes() {
+#[tokio::test]
+async fn raw_formats_extract_expected_embedded_preview_bytes() {
     let temp = tempdir().expect("tempdir");
     let hint = thumbnail_hint();
     type RawBuilder = fn(&[u8]) -> Vec<u8>;
@@ -63,6 +63,7 @@ fn raw_formats_extract_expected_embedded_preview_bytes() {
             Some("image/jpeg"),
             &CancellationToken::new(),
         )
+        .await
         .unwrap_or_else(|error| panic!("expected embedded preview for .{extension}: {error}"));
         // Byte hashes are platform specific: jpeg-decoder's SIMD IDCT differs between x86_64 and
         // aarch64. Compare pixels instead, against the embedded preview itself and against the
@@ -120,8 +121,8 @@ fn mean_abs_error(left: &RgbImage, right: &RgbImage) -> f64 {
     total as f64 / left.as_raw().len() as f64
 }
 
-#[test]
-fn raw_formats_without_structured_preview_return_unsupported() {
+#[tokio::test]
+async fn raw_formats_without_structured_preview_return_unsupported() {
     let temp = tempdir().expect("tempdir");
     let hint = thumbnail_hint();
     let disguised_jpeg = jpeg(32, 24);
@@ -134,7 +135,8 @@ fn raw_formats_without_structured_preview_return_unsupported() {
         std::fs::write(&path, &disguised_jpeg).expect("write disguised raw");
 
         let result =
-            ThumbnailPipeline::generate_from_path(&path, &hint, Some("image/jpeg"), &cancel_token);
+            ThumbnailPipeline::generate_from_path(&path, &hint, Some("image/jpeg"), &cancel_token)
+                .await;
 
         assert!(
             matches!(

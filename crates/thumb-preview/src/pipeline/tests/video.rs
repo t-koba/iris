@@ -48,8 +48,8 @@ fn video_with_tail_metadata() -> Arc<MemoryBackend> {
 }
 
 #[cfg(feature = "video")]
-#[test]
-fn local_video_thumbnail_includes_duration() {
+#[tokio::test]
+async fn local_video_thumbnail_includes_duration() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/red-blue-32x16.mp4");
     let result = ThumbnailPipeline::generate_from_path(
         &path,
@@ -60,6 +60,7 @@ fn local_video_thumbnail_includes_duration() {
         None,
         &CancellationToken::new(),
     )
+    .await
     .unwrap();
     assert_eq!(result.duration_secs, Some(2));
 }

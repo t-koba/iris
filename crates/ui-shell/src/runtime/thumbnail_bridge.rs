@@ -303,12 +303,10 @@ impl AppRuntime {
         });
         let local_generated = if resolved.kind == VolumeKind::Local {
             let path = path.to_path_buf();
-            let hint = hint.clone();
-            let content_type = content_type.map(str::to_owned);
-            let cancel_token = cancel_token.clone();
+            let shared_hint = hint.clone();
             #[cfg(target_os = "linux")]
             let shared_base = shared_base.cloned();
-            tokio::task::spawn_blocking(move || {
+            let (shared_hit, local_path) = tokio::task::spawn_blocking(move || {
                 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 if !local_source_may_be_opened(&path, local_source_may_hydrate) {
                     return Err(ThumbnailGenerationError::Unsupported(
@@ -316,27 +314,33 @@ impl AppRuntime {
                     ));
                 }
                 // Even a shared hit opens the source to verify read access.
-                // Keep that lookup behind the same guard as generation.
                 #[cfg(target_os = "linux")]
                 if let Some(base) = shared_base {
-                    if let Some(hit) = Self::load_shared_thumbnail(&base, &path, &hint) {
-                        return Ok(Some(hit));
+                    if let Some(hit) = Self::load_shared_thumbnail(&base, &path, &shared_hint) {
+                        return Ok((Some(hit), None));
                     }
                 }
-                if !path.exists() {
-                    return Ok(None);
-                }
-                ThumbnailPipeline::generate_from_path(
-                    &path,
-                    &hint,
-                    content_type.as_deref(),
-                    &cancel_token,
-                )
-                .map(Some)
-                .map_err(ThumbnailGenerationError::from_backend_error)
+                Ok((None, path.exists().then_some(path)))
             })
             .await
-            .map_err(|error| ThumbnailGenerationError::Failed(error.to_string()))??
+            .map_err(|error| ThumbnailGenerationError::Failed(error.to_string()))??;
+            if let Some(hit) = shared_hit {
+                return Ok(hit);
+            }
+            if let Some(local_path) = local_path {
+                Some(
+                    ThumbnailPipeline::generate_from_path(
+                        &local_path,
+                        hint,
+                        content_type,
+                        cancel_token,
+                    )
+                    .await
+                    .map_err(ThumbnailGenerationError::from_backend_error)?,
+                )
+            } else {
+                None
+            }
         } else {
             None
         };

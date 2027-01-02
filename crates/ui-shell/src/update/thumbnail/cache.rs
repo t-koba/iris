@@ -322,6 +322,52 @@ mod tests {
         assert_eq!(budget.allocated_bytes(), 0);
     }
 
+    #[tokio::test]
+    async fn blocked_decode_budget_request_reclaims_lru_cache_and_resumes() {
+        let budget = std::sync::Arc::new(iris_core_domain::memory_budget::MemoryBudget::new(64));
+        let mut state = AppState::default();
+        state.thumbnail_cache_limit_bytes = usize::MAX;
+        let old = key("/tmp/old.jpg", 1);
+        let recent = key("/tmp/recent.jpg", 1);
+        insert_thumbnail_cache_with_budget(
+            &mut state,
+            old.clone(),
+            thumbnail(16),
+            std::sync::Arc::clone(&budget),
+        );
+        insert_thumbnail_cache_with_budget(
+            &mut state,
+            recent.clone(),
+            thumbnail(16),
+            std::sync::Arc::clone(&budget),
+        );
+
+        let waiter = tokio::spawn({
+            let budget = std::sync::Arc::clone(&budget);
+            async move { budget.acquire(40).await }
+        });
+        let requested = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            budget.wait_for_reclaim_request(),
+        )
+        .await
+        .expect("blocked decode should request cache reclamation");
+        assert_eq!(requested, 40);
+        trim_thumbnail_cache_for_memory_request_with_budget(&mut state, requested, &budget);
+
+        assert!(!state.thumbnail_cache.contains_key(&old));
+        assert!(state.thumbnail_cache.contains_key(&recent));
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("decode should resume after cache eviction")
+            .expect("decode waiter")
+            .expect("memory permit");
+        assert_eq!(budget.allocated_bytes(), 56);
+        drop(permit);
+        clear_thumbnail_cache(&mut state);
+        assert_eq!(budget.allocated_bytes(), 0);
+    }
+
     #[test]
     fn clear_thumbnail_cache_resets_lru() {
         let mut state = AppState::default();
