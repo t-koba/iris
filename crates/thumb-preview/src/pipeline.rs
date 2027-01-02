@@ -621,11 +621,22 @@ async fn decode_in_memory(
     ensure_not_cancelled(cancel_token)?;
     let token = cancel_token.clone();
     tokio::task::spawn_blocking(move || {
-        let image = image_generic::image_bytes(&data.data, &hint, &token);
+        let image = image_generic::image_bytes_with_budget(
+            &data.data,
+            &hint,
+            &token,
+            &MemoryBudget::global(),
+        );
         ensure_not_cancelled(&token)?;
-        image.ok_or(BackendError::Unsupported {
-            operation: "thumbnail generation from in-memory data",
-        })
+        match image {
+            Ok(Some(image)) => Ok(image),
+            Ok(None) => Err(BackendError::Unsupported {
+                operation: "thumbnail generation from in-memory data",
+            }),
+            Err(_) => Err(BackendError::Unsupported {
+                operation: "thumbnail decode memory budget unavailable",
+            }),
+        }
     })
     .await
     .map_err(|e| BackendError::Internal(Box::new(io::Error::other(e.to_string()))))?

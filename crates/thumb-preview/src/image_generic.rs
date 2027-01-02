@@ -3,16 +3,27 @@ use crate::encoded::{
     probe_encoded_image_path, EncodedImageInfo,
 };
 use crate::pipeline::{MediaInput, MEDIA_DECODER};
+use iris_core_domain::memory_budget::{MemoryBudget, MemoryBudgetPermit};
 use iris_core_domain::types::thumbnail::{
     ImageFormat, ThumbnailHint, ThumbnailResult, ThumbnailSource,
 };
 use std::path::Path;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 /// A decoder panic rejects only this preview; it cannot unwind into the file browser.
 fn contain_decoder_panic<T>(decode: impl FnOnce() -> Option<T>) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or(None)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecodeBudgetRefusal;
+
+struct DecodedGenericImage {
+    image: image::DynamicImage,
+    icc_profile: Option<Vec<u8>>,
+    _permit: Option<MemoryBudgetPermit>,
 }
 
 /// Standard formats go through `image`; AVIF, JPEG 2000/XR/XL and HEIC use the shared decoders.
@@ -53,13 +64,22 @@ fn extract_image_thumbnail_inner(
         }
     }
 
-    if let Some((img, icc_profile)) = decode_generic_image_path(file_path) {
-        return encode_resized_image(
-            img,
-            icc_profile.as_deref(),
-            hint.max_dimension,
-            Some(file_path),
-        );
+    match decode_generic_image_path(file_path, &MemoryBudget::global()) {
+        Ok(Some(decoded)) => {
+            let DecodedGenericImage {
+                image,
+                icc_profile,
+                _permit,
+            } = decoded;
+            return encode_resized_image(
+                image,
+                icc_profile.as_deref(),
+                hint.max_dimension,
+                Some(file_path),
+            );
+        }
+        Err(_) => return None,
+        Ok(None) => {}
     }
     debug!(
         "generic image decode failed for {:?}, trying modern image decoders",
@@ -132,30 +152,64 @@ pub(crate) fn image_bytes(
     hint: &ThumbnailHint,
     cancel: &CancellationToken,
 ) -> Option<ThumbnailResult> {
-    contain_decoder_panic(|| extract_image_thumbnail_from_bytes_inner(data, hint, cancel))
+    image_bytes_with_budget(data, hint, cancel, &MemoryBudget::global())
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn image_bytes_with_budget(
+    data: &[u8],
+    hint: &ThumbnailHint,
+    cancel: &CancellationToken,
+    budget: &Arc<MemoryBudget>,
+) -> Result<Option<ThumbnailResult>, DecodeBudgetRefusal> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        extract_image_thumbnail_from_bytes_inner(data, hint, cancel, budget)
+    }))
+    .unwrap_or(Ok(None))
 }
 
 fn extract_image_thumbnail_from_bytes_inner(
     data: &[u8],
     hint: &ThumbnailHint,
     cancel: &CancellationToken,
-) -> Option<ThumbnailResult> {
+    budget: &Arc<MemoryBudget>,
+) -> Result<Option<ThumbnailResult>, DecodeBudgetRefusal> {
     if let Some(info) = probe_passthrough_candidate(data, hint) {
-        return Some(passthrough_encoded_image(
+        return Ok(Some(passthrough_encoded_image(
             data.to_vec(),
             info,
             ThumbnailSource::OriginalEncoded,
+        )));
+    }
+
+    if let Some(decoded) = decode_generic_image_bytes(data, budget)? {
+        let DecodedGenericImage {
+            image,
+            icc_profile,
+            _permit,
+        } = decoded;
+        return Ok(encode_resized_image(
+            image,
+            icc_profile.as_deref(),
+            hint.max_dimension,
+            None,
         ));
     }
 
-    if let Some((img, icc_profile)) = decode_generic_image_bytes(data).or_else(|| {
-        crate::modern_image::decode_bytes(data, hint.max_dimension).map(|img| (img, None))
-    }) {
-        return encode_resized_image(img, icc_profile.as_deref(), hint.max_dimension, None);
+    if let Some(image) = crate::modern_image::decode_bytes(data, hint.max_dimension) {
+        return Ok(encode_resized_image(image, None, hint.max_dimension, None));
     }
 
-    let extension = crate::modern_image::ffmpeg_extension(data)?;
-    still_from_bytes(data, extension, hint.max_dimension, cancel)
+    let Some(extension) = crate::modern_image::ffmpeg_extension(data) else {
+        return Ok(None);
+    };
+    Ok(still_from_bytes(
+        data,
+        extension,
+        hint.max_dimension,
+        cancel,
+    ))
 }
 
 /// Share a single parent-owned file between FFmpeg and the OS fallback.
@@ -201,19 +255,52 @@ fn generic_image_limits() -> image::Limits {
 fn decode_applied_orientation<R: std::io::BufRead + std::io::Seek>(
     reader: image::ImageReader<R>,
     limits: &mut image::Limits,
-) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
+    budget: Option<&Arc<MemoryBudget>>,
+) -> Result<Option<DecodedGenericImage>, DecodeBudgetRefusal> {
     use image::ImageDecoder as _;
-    let mut decoder = reader.into_decoder().ok()?;
-    // `ImageReader::decode` refuses buffers past the allocation budget
-    // before decoding; `into_decoder` alone does not, so keep that check.
-    limits.reserve(decoder.total_bytes()).ok()?;
+    let Ok(mut decoder) = reader.into_decoder() else {
+        return Ok(None);
+    };
+    let decoded_bytes = decoder.total_bytes();
+    // `ImageReader::decode` refuses buffers past its allocation budget before
+    // decoding; `into_decoder` alone does not, so keep that format-specific check.
+    if limits.reserve(decoded_bytes).is_err() {
+        return if budget.is_some() {
+            Err(DecodeBudgetRefusal)
+        } else {
+            Ok(None)
+        };
+    }
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let copies_for_orientation = matches!(
+        orientation,
+        image::metadata::Orientation::Rotate90
+            | image::metadata::Orientation::Rotate270
+            | image::metadata::Orientation::Rotate90FlipH
+            | image::metadata::Orientation::Rotate270FlipH
+    );
+    let reservation_bytes = decoded_bytes
+        .checked_mul(if copies_for_orientation { 2 } else { 1 })
+        .ok_or(DecodeBudgetRefusal)?;
+    let permit = match budget {
+        Some(budget) => {
+            let bytes = usize::try_from(reservation_bytes).map_err(|_| DecodeBudgetRefusal)?;
+            Some(budget.try_acquire(bytes).ok_or(DecodeBudgetRefusal)?)
+        }
+        None => None,
+    };
     let icc_profile = decoder.icc_profile().ok().flatten();
-    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    let Ok(mut image) = image::DynamicImage::from_decoder(decoder) else {
+        return Ok(None);
+    };
     image.apply_orientation(orientation);
-    Some((image, icc_profile))
+    Ok(Some(DecodedGenericImage {
+        image,
+        icc_profile,
+        _permit: permit,
+    }))
 }
 
 /// Upper bound on embedded ICC profiles parsed for preview rendering.
@@ -259,32 +346,49 @@ fn transform_rgb_profile_to_srgb(rgb: &mut image::RgbImage, source: &moxcms::Col
 /// the shared preview ceiling (`modern_image::preview_dimensions_supported`).
 /// The header probe runs first because some decoders size their output buffer
 /// from the declaration without consulting `Limits`.
-fn decode_generic_image_path(file_path: &Path) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
-    let (width, height) = crate::io::image_reader(file_path)?.into_dimensions().ok()?;
+fn decode_generic_image_path(
+    file_path: &Path,
+    budget: &Arc<MemoryBudget>,
+) -> Result<Option<DecodedGenericImage>, DecodeBudgetRefusal> {
+    let Some(header_reader) = crate::io::image_reader(file_path) else {
+        return Ok(None);
+    };
+    let Ok((width, height)) = header_reader.into_dimensions() else {
+        return Ok(None);
+    };
     if !crate::modern_image::preview_dimensions_supported(width, height) {
-        return None;
+        return Ok(None);
     }
-    let mut reader = crate::io::image_reader(file_path)?;
+    let Some(mut reader) = crate::io::image_reader(file_path) else {
+        return Ok(None);
+    };
     let mut limits = generic_image_limits();
     reader.limits(limits.clone());
-    decode_applied_orientation(reader, &mut limits)
+    decode_applied_orientation(reader, &mut limits, Some(budget))
 }
 
-fn decode_generic_image_bytes(data: &[u8]) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
-    let (width, height) = image::ImageReader::new(std::io::Cursor::new(data))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()?;
+fn decode_generic_image_bytes(
+    data: &[u8],
+    budget: &Arc<MemoryBudget>,
+) -> Result<Option<DecodedGenericImage>, DecodeBudgetRefusal> {
+    let Ok(header_reader) =
+        image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()
+    else {
+        return Ok(None);
+    };
+    let Ok((width, height)) = header_reader.into_dimensions() else {
+        return Ok(None);
+    };
     if !crate::modern_image::preview_dimensions_supported(width, height) {
-        return None;
+        return Ok(None);
     }
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
-        .with_guessed_format()
-        .ok()?;
+    let Ok(mut reader) = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()
+    else {
+        return Ok(None);
+    };
     let mut limits = generic_image_limits();
     reader.limits(limits.clone());
-    decode_applied_orientation(reader, &mut limits)
+    decode_applied_orientation(reader, &mut limits, Some(budget))
 }
 
 /// Service renditions are untrusted: never pass encoded bytes straight to the cache.
@@ -307,7 +411,12 @@ pub(crate) fn decode_direct(
     limits.max_image_height = Some(policy.max_edge_px);
     limits.max_alloc = Some(policy.max_alloc_bytes);
     reader.limits(limits.clone());
-    let (decoded, icc_profile) = decode_applied_orientation(reader, &mut limits)?;
+    let decoded = decode_applied_orientation(reader, &mut limits, None).ok()??;
+    let DecodedGenericImage {
+        image: decoded,
+        icc_profile,
+        _permit,
+    } = decoded;
     let mut result = encode_resized_image(decoded, icc_profile.as_deref(), max_dimension, None)?;
     result.source = ThumbnailSource::DirectApi;
     Some(result)
@@ -954,6 +1063,69 @@ mod windows_wic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_decode_reserves_pixel_memory_until_encoding_finishes() {
+        use image::ImageDecoder as _;
+        use std::io::Cursor;
+        use std::sync::Arc;
+
+        let source = image::DynamicImage::new_rgba8(24, 16);
+        let mut bytes = Vec::new();
+        source
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("encode png");
+        let required = image::ImageReader::new(Cursor::new(&bytes))
+            .with_guessed_format()
+            .expect("guess png")
+            .into_decoder()
+            .expect("png decoder")
+            .total_bytes() as usize;
+        assert!(required > 1);
+
+        let too_small = Arc::new(MemoryBudget::new(required - 1));
+        assert!(matches!(
+            decode_generic_image_bytes(&bytes, &too_small),
+            Err(DecodeBudgetRefusal)
+        ));
+        assert_eq!(too_small.allocated_bytes(), 0);
+
+        let hint = ThumbnailHint {
+            max_dimension: 8,
+            preferred_formats: vec![ImageFormat::Jpeg],
+        };
+        let budget = Arc::new(MemoryBudget::new(required));
+        let held = decode_generic_image_bytes(&bytes, &budget)
+            .expect("reserve generic decode")
+            .expect("decode png");
+        assert_eq!(budget.allocated_bytes(), required);
+        assert!(matches!(
+            image_bytes_with_budget(&bytes, &hint, &CancellationToken::new(), &budget),
+            Err(DecodeBudgetRefusal)
+        ));
+        drop(held);
+        assert_eq!(budget.allocated_bytes(), 0);
+
+        let encoded = image_bytes_with_budget(&bytes, &hint, &CancellationToken::new(), &budget)
+            .expect("remote-byte decode budget")
+            .expect("encode thumbnail");
+        assert_eq!(encoded.format, ImageFormat::Jpeg);
+        assert!(encoded.width <= 8 && encoded.height <= 8);
+        assert_eq!(budget.allocated_bytes(), 0);
+
+        let file = tempfile::Builder::new()
+            .suffix(".png")
+            .tempfile()
+            .expect("temporary png");
+        std::fs::write(file.path(), &bytes).expect("write png");
+        let local_budget = Arc::new(MemoryBudget::new(required));
+        let local = decode_generic_image_path(file.path(), &local_budget)
+            .expect("local decode budget")
+            .expect("decode local png");
+        assert_eq!(local_budget.allocated_bytes(), required);
+        drop(local);
+        assert_eq!(local_budget.allocated_bytes(), 0);
+    }
 
     #[test]
     fn small_png_is_returned_without_reencoding() {
