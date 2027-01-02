@@ -12,6 +12,8 @@ pub struct MemoryBudget {
     allocated: AtomicUsize,
     cap: AtomicUsize,
     available: Notify,
+    reclaim_requested: AtomicUsize,
+    reclaim_available: Notify,
 }
 
 impl MemoryBudget {
@@ -27,6 +29,8 @@ impl MemoryBudget {
             allocated: AtomicUsize::new(0),
             cap: AtomicUsize::new(cap.max(1)),
             available: Notify::new(),
+            reclaim_requested: AtomicUsize::new(0),
+            reclaim_available: Notify::new(),
         }
     }
 
@@ -58,7 +62,29 @@ impl MemoryBudget {
                     bytes,
                 });
             }
+            self.request_reclaim(bytes);
             notified.await;
+        }
+    }
+
+    /// Waits for the largest pending allocation request that could not reserve capacity.
+    /// A resource owner can release reclaimable memory until this request fits.
+    pub async fn wait_for_reclaim_request(&self) -> usize {
+        loop {
+            let notified = self.reclaim_available.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let bytes = self.reclaim_requested.swap(0, Ordering::AcqRel);
+            if bytes != 0 {
+                return bytes;
+            }
+            notified.await;
+        }
+    }
+
+    fn request_reclaim(&self, bytes: usize) {
+        if self.reclaim_requested.fetch_max(bytes, Ordering::AcqRel) == 0 {
+            self.reclaim_available.notify_waiters();
         }
     }
 
@@ -186,6 +212,31 @@ mod tests {
             .expect("oversized waiter joins")
             .expect("oversized permit");
         drop(oversized_permit);
+        assert_eq!(budget.allocated_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn blocked_acquire_reports_the_memory_needed_for_reclamation() {
+        let budget = Arc::new(MemoryBudget::new(100));
+        let occupied = budget.acquire(80).await.expect("occupied permit");
+        let waiter = tokio::spawn({
+            let budget = Arc::clone(&budget);
+            async move { budget.acquire(50).await }
+        });
+
+        let requested =
+            tokio::time::timeout(Duration::from_secs(1), budget.wait_for_reclaim_request())
+                .await
+                .expect("blocked allocation should request reclamation");
+        assert_eq!(requested, 50);
+
+        drop(occupied);
+        let permit = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter should resume after capacity is released")
+            .expect("waiter task")
+            .expect("reclaimed memory permit");
+        drop(permit);
         assert_eq!(budget.allocated_bytes(), 0);
     }
 

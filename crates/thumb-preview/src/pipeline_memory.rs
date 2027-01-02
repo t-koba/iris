@@ -71,12 +71,7 @@ pub(crate) async fn read_full_with_prefix_with_budget(
 
     // A short range response proves that the probe reached EOF, so no second request is needed.
     if prefix.len() < requested_prefix_len {
-        let expected_len = prefix.len();
-        let Some(permit) = MemoryBudget::global().acquire(expected_len).await else {
-            return Err(BackendError::Unsupported {
-                operation: MEMORY_BUDGET_EXCEEDED_OPERATION,
-            });
-        };
+        let permit = try_reserve_input_memory(budget, prefix.len())?;
         return Ok(BufferedInput {
             data: prefix,
             _permit: permit,
@@ -258,7 +253,7 @@ mod tests {
     #[tokio::test]
     async fn unavailable_memory_falls_back_without_consuming_the_stream() {
         let budget = Arc::new(MemoryBudget::new(16));
-        let occupied = budget.try_acquire(12).expect("occupy most of the budget");
+        let occupied = budget.try_acquire(15).expect("occupy most of the budget");
         let object = object("input");
 
         let full = MemoryBackend {
@@ -297,6 +292,28 @@ mod tests {
         ));
         assert!(should_fallback_to_temp_file(&error));
         assert_eq!(prefixed.bytes_read.load(Ordering::Relaxed), 0);
+
+        let short_probe = MemoryBackend {
+            bytes: b"abcdef".to_vec(),
+            ..MemoryBackend::default()
+        };
+        let error = read_full_with_prefix_with_budget(
+            &short_probe,
+            &object,
+            b"ab".to_vec(),
+            4,
+            "test",
+            &budget,
+        )
+        .await
+        .expect_err("short complete probe should use the disk fallback under pressure");
+        assert!(matches!(
+            &error,
+            BackendError::Unsupported { operation }
+                if *operation == MEMORY_BUDGET_UNAVAILABLE_OPERATION
+        ));
+        assert!(should_fallback_to_temp_file(&error));
+        assert_eq!(short_probe.bytes_read.load(Ordering::Relaxed), 0);
 
         drop(occupied);
         let input = read_full_with_budget(&full, &object, "test", &budget)

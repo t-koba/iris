@@ -364,6 +364,9 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         Message::PruneExpiredNotifications => {
             state.remove_expired_notifications();
         }
+        Message::MemoryBudgetPressure(bytes) => {
+            thumbnail::trim_thumbnail_cache_for_memory_request(state, bytes);
+        }
         Message::NotificationChoice(id, action) => {
             use crate::state::NotificationAction;
             if !state
@@ -534,6 +537,7 @@ pub fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             state.refresh_notification_expirations();
             app_runtime().set_ui_locale(state.locale.as_deref());
             trim_thumbnail_cache_to_limits(state);
+            thumbnail::trim_thumbnail_cache_to_memory_budget(state);
             app_runtime().set_cache_encryption_policy(config.cache_encryption_policy);
             let restored_tabs =
                 first_load && !state.launched_with_path && state.restore_pane_tabs(&config.tabs);

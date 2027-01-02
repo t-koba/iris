@@ -56,6 +56,7 @@ pub fn subscription(state: &AppState) -> Subscription<Message> {
     }
 
     subscriptions.push(runtime_event_subscription());
+    subscriptions.push(memory_budget_pressure_subscription());
     subscriptions.push(config_file_watch_subscription());
     subscriptions.push(mounted_volumes_subscription());
     subscriptions.push(cloud_backends_subscription());
@@ -120,6 +121,30 @@ fn notification_expiry_subscription(
             move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
                 tokio::time::sleep(delay).await;
                 let _ = output.send(Message::PruneExpiredNotifications).await;
+            },
+        ),
+    )
+}
+
+fn memory_budget_pressure_subscription() -> Subscription<Message> {
+    use iced::futures::SinkExt;
+
+    run_with_id(
+        "memory-budget-pressure",
+        stream::channel::<Message>(
+            1,
+            move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+                let budget = iris_core_domain::memory_budget::MemoryBudget::global();
+                loop {
+                    let bytes = budget.wait_for_reclaim_request().await;
+                    if output
+                        .send(Message::MemoryBudgetPressure(bytes))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
             },
         ),
     )

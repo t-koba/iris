@@ -914,6 +914,83 @@ async fn client_relay_copy_uses_chunked_range_reads_for_large_sources() {
 }
 
 #[tokio::test]
+async fn chunked_ranged_copy_waits_for_and_uses_reclaimed_memory() {
+    let budget = iris_core_domain::memory_budget::MemoryBudget::global();
+    let chunk_bytes = crate::chunked::CHUNKED_RANGE_CHUNK_BYTES as usize;
+    let blocker = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let available = budget.cap_bytes().saturating_sub(budget.allocated_bytes());
+            if available >= chunk_bytes {
+                if let Some(permit) = budget.try_acquire(available - chunk_bytes + 1) {
+                    break permit;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reserve all but less than one range buffer");
+
+    let src_backend = Arc::new(MockBackend::new("s3", false));
+    let dst_backend = Arc::new(MockBackend::new("local", false));
+    let total_len = crate::chunked::CHUNKED_RANGE_MIN_BYTES + 1;
+    let payload = vec![7; total_len as usize];
+    src_backend.put("pressured.bin", &payload);
+    let src = make_ref("s3", "pressured.bin");
+    let dst = make_ref("local", "pressured-copy.bin");
+    let (tx, _rx) = watch::channel(ProgressInfo::single_file(0, Some(total_len), false));
+
+    let source = Arc::clone(&src_backend);
+    let destination = Arc::clone(&dst_backend);
+    let transfer = tokio::spawn(async move {
+        client_relay_copy(
+            &*source,
+            &src,
+            &*destination,
+            &dst,
+            &tx,
+            CopyRelayOptions::default(),
+        )
+        .await
+    });
+    let request = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let bytes = budget.wait_for_reclaim_request().await;
+            if bytes >= chunk_bytes {
+                break bytes;
+            }
+        }
+    })
+    .await
+    .expect("ranged copy should request room for its first full chunk");
+    assert!(request >= chunk_bytes);
+
+    drop(blocker);
+    let result = tokio::time::timeout(Duration::from_secs(10), transfer)
+        .await
+        .expect("ranged copy should finish after memory is released")
+        .expect("transfer task")
+        .expect("ranged copy should preserve its staged completion path");
+    assert_eq!(result.bytes_transferred, total_len);
+    assert_eq!(dst_backend.get("pressured-copy.bin"), Some(payload));
+    let mut offsets = src_backend
+        .read_ranges()
+        .into_iter()
+        .flatten()
+        .map(|range| range.offset)
+        .collect::<Vec<_>>();
+    offsets.sort_unstable();
+    assert_eq!(
+        offsets,
+        vec![
+            0,
+            crate::chunked::CHUNKED_RANGE_CHUNK_BYTES,
+            crate::chunked::CHUNKED_RANGE_CHUNK_BYTES * 2
+        ]
+    );
+}
+
+#[tokio::test]
 async fn upload_only_relay_backpressures_range_capable_source() {
     let total_len = crate::chunked::CHUNKED_RANGE_MIN_BYTES + 1;
     let mut source = MockBackend::new("range-source", false);

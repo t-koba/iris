@@ -17,8 +17,8 @@ mod viewport;
 pub use cache::{
     clear_thumbnail_cache, insert_thumbnail_cache, invalidate_changed_thumbnail_entries,
     prune_thumbnail_cache, stop_thumbnail_work, thumbnail_cache_key_is_current,
-    touch_thumbnail_cache_entry, trim_thumbnail_cache_to_limits,
-    trim_thumbnail_cache_to_memory_budget,
+    touch_thumbnail_cache_entry, trim_thumbnail_cache_for_memory_request,
+    trim_thumbnail_cache_to_limits, trim_thumbnail_cache_to_memory_budget,
 };
 pub use candidates::is_thumbnail_candidate;
 pub use queue::{

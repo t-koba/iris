@@ -8,18 +8,19 @@ fn remove_thumbnail_cache_entry(state: &mut AppState, key: &ThumbnailCacheKey) {
     }
 }
 
+fn remove_oldest_thumbnail_cache_entry(state: &mut AppState) -> bool {
+    let Some(oldest) = state.thumbnail_cache_lru.pop_front() else {
+        return false;
+    };
+    remove_thumbnail_cache_entry(state, &oldest);
+    true
+}
+
 fn enforce_thumbnail_cache_limits(state: &mut AppState) {
-    while state.thumbnail_cache.len() > MAX_THUMBNAIL_CACHE_ITEMS
-        || state.thumbnail_cache_bytes > state.thumbnail_cache_limit_bytes
-    {
-        let Some(oldest) = state.thumbnail_cache_lru.pop_front() else {
-            break;
-        };
-        if let Some(entry) = state.thumbnail_cache.remove(&oldest) {
-            state.thumbnail_cache_bytes =
-                state.thumbnail_cache_bytes.saturating_sub(entry.memory_len);
-        }
-    }
+    while (state.thumbnail_cache.len() > MAX_THUMBNAIL_CACHE_ITEMS
+        || state.thumbnail_cache_bytes > state.thumbnail_cache_limit_bytes)
+        && remove_oldest_thumbnail_cache_entry(state)
+    {}
 }
 
 pub fn trim_thumbnail_cache_to_limits(state: &mut AppState) {
@@ -27,16 +28,22 @@ pub fn trim_thumbnail_cache_to_limits(state: &mut AppState) {
 }
 
 pub fn trim_thumbnail_cache_to_memory_budget(state: &mut AppState) {
+    trim_thumbnail_cache_for_memory_request(state, 0);
+}
+
+pub fn trim_thumbnail_cache_for_memory_request(state: &mut AppState, bytes: usize) {
     let budget = iris_core_domain::memory_budget::MemoryBudget::global();
-    while budget.allocated_bytes() > budget.cap_bytes() {
-        let Some(oldest) = state.thumbnail_cache_lru.pop_front() else {
-            break;
-        };
-        if let Some(entry) = state.thumbnail_cache.remove(&oldest) {
-            state.thumbnail_cache_bytes =
-                state.thumbnail_cache_bytes.saturating_sub(entry.memory_len);
-        }
-    }
+    trim_thumbnail_cache_for_memory_request_with_budget(state, bytes, &budget);
+}
+
+fn trim_thumbnail_cache_for_memory_request_with_budget(
+    state: &mut AppState,
+    bytes: usize,
+    budget: &iris_core_domain::memory_budget::MemoryBudget,
+) {
+    while budget.allocated_bytes().saturating_add(bytes) > budget.cap_bytes()
+        && remove_oldest_thumbnail_cache_entry(state)
+    {}
 }
 
 pub fn clear_thumbnail_cache(state: &mut AppState) {
@@ -275,6 +282,42 @@ mod tests {
         assert!(!state.thumbnail_cache.contains_key(&first));
         assert!(state.thumbnail_cache.contains_key(&second));
         assert_eq!(budget.allocated_bytes(), 96 * 1024);
+        clear_thumbnail_cache(&mut state);
+        assert_eq!(budget.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn memory_pressure_evicts_only_the_lru_bytes_needed_for_a_request() {
+        let budget = std::sync::Arc::new(iris_core_domain::memory_budget::MemoryBudget::new(64));
+        let mut state = AppState::default();
+        state.thumbnail_cache_limit_bytes = usize::MAX;
+        let old = key("/tmp/old.jpg", 1);
+        let recent = key("/tmp/recent.jpg", 1);
+        insert_thumbnail_cache_with_budget(
+            &mut state,
+            old.clone(),
+            thumbnail(16),
+            std::sync::Arc::clone(&budget),
+        );
+        insert_thumbnail_cache_with_budget(
+            &mut state,
+            recent.clone(),
+            thumbnail(16),
+            std::sync::Arc::clone(&budget),
+        );
+        let unrelated = budget.try_acquire(8).expect("other active allocation");
+
+        trim_thumbnail_cache_for_memory_request_with_budget(&mut state, 32, &budget);
+
+        assert!(!state.thumbnail_cache.contains_key(&old));
+        assert!(state.thumbnail_cache.contains_key(&recent));
+        assert_eq!(state.thumbnail_cache_bytes, 16);
+        assert_eq!(budget.allocated_bytes(), 24);
+        let requested = budget
+            .try_acquire(32)
+            .expect("requested allocation now fits");
+        drop(requested);
+        drop(unrelated);
         clear_thumbnail_cache(&mut state);
         assert_eq!(budget.allocated_bytes(), 0);
     }

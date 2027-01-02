@@ -618,6 +618,7 @@ pub enum Message {
 
     ToggleHiddenFiles,
     PruneExpiredNotifications,
+    MemoryBudgetPressure(usize),
     SystemThemeChanged(iced::theme::Mode),
     FocusFilter,
     ClearFilter,

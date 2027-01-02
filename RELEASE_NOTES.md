@@ -10,7 +10,7 @@ Iris is a cross-platform file manager for local disks, mounted SMB/NFS shares, r
 - On Windows, UNC and mapped network-drive listings use larger directory batches to reduce remote round trips; local disks keep the existing listing path.
 - Invalid date-range endpoints now warn instead of silently widening a filter.
 - Linux shares mounted through GVFS can use batched file details for native filename bytes, including names that are not UTF-8, reducing per-file metadata requests for size/date sorting and filtering. If enumeration stalls, Iris falls back before showing entries or reports an incomplete listing after showing some, rather than waiting indefinitely.
-- Preview photos and embedded RAW images, video, PDFs, and text. Online-only files are not downloaded for automatic previews. If memory for a full image is unavailable, Iris uses a temporary file rather than waiting for memory to free.
+- Preview photos and embedded RAW images, video, PDFs, and text. Online-only files are not downloaded for automatic previews. If memory for an image is unavailable, Iris uses a temporary file; foreground transfers release only the least-recently-used thumbnails needed to proceed.
 - Periodic preview-cache cleanup handles large catalogs more efficiently: it checks folder snapshots by expiry and removes oldest thumbnails without sorting the entire cache when the size limit is reached.
 - Saved thumbnails are read and removed only inside Iris’s owned thumbnail cache, so stale catalog paths cannot affect unrelated files.
 
@@ -41,7 +41,7 @@ Iris は、ローカルディスク、マウントした SMB/NFS 共有、読み
 - Windows では UNC パスとマップ済みネットワークドライブの一覧取得で大きなバッチを使い、ネットワーク往復を減らします。ローカルディスクの一覧取得は従来どおりです。
 - 日付範囲の端点が不正な場合は警告し、検索範囲が意図せず広がることを防ぎます。
 - Linux では、GVFS 経由でマウントした共有が対応する場合、UTF-8 以外のファイル名も含めて一覧情報を一括取得し、サイズ／日付の並べ替えや絞り込みでの個別メタデータ要求を減らします。一覧取得が停止した場合、項目を表示する前は通常のファイルシステム経由に切り替え、表示開始後は未完了として報告するため、無期限に待ち続けません。
-- 写真、RAW の埋め込み画像、動画、PDF、テキストをプレビューできます。オンライン専用ファイルは自動プレビューのためにダウンロードしません。画像プレビューに必要なメモリを確保できない場合は、メモリが空くのを待ち続けず、一時ファイルを使って処理を続けます。
+- 写真、RAW の埋め込み画像、動画、PDF、テキストをプレビューできます。オンライン専用ファイルは自動プレビューのためにダウンロードしません。画像プレビュー用メモリを確保できない場合は一時ファイルに切り替え、転送では必要な分だけ、しばらく使われていないサムネイルを解放します。
 - 大きなカタログのプレビューキャッシュ整理では、フォルダー一覧を有効期限で確認し、容量超過時も全サムネイルを並べ替えず古いものから削除します。
 - 保存済みサムネイルの読み込みと削除は Iris が所有するキャッシュ内に限定し、古いカタログのパスから無関係なファイルを読み取ったり削除したりしません。
 

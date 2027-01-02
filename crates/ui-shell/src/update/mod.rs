@@ -349,6 +349,7 @@ fn dispatch(state: &mut AppState, message: Message) -> Task<Message> {
         | Message::PreviewPdfLoaded(..)
         | Message::DismissNotification(..)
         | Message::PruneExpiredNotifications
+        | Message::MemoryBudgetPressure(..)
         | Message::NotificationChoice(..)
         | Message::SetPreviewPosition(..)
         | Message::SetPropertiesPosition(..)
