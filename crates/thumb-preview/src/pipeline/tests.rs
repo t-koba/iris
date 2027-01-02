@@ -1266,3 +1266,153 @@ async fn generic_local_decode_waits_for_budget_capacity_and_then_succeeds() {
     assert_eq!(result.format, ImageFormat::Jpeg);
     assert_eq!(budget.allocated_bytes(), 0);
 }
+
+fn passthrough_png_for_budget_tests() -> (Vec<u8>, ThumbnailHint) {
+    let mut bytes = Vec::new();
+    image::DynamicImage::new_rgba8(24, 16)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("encode PNG");
+    let hint = ThumbnailHint {
+        max_dimension: 32,
+        preferred_formats: vec![ImageFormat::Png],
+    };
+    (bytes, hint)
+}
+
+#[tokio::test]
+async fn local_passthrough_input_waits_for_shared_capacity_and_then_succeeds() {
+    let (bytes, hint) = passthrough_png_for_budget_tests();
+    let input_size = bytes.len();
+    let file = tempfile::Builder::new()
+        .suffix(".png")
+        .tempfile()
+        .expect("temporary PNG");
+    std::fs::write(file.path(), &bytes).expect("write PNG");
+    let budget = Arc::new(MemoryBudget::new(input_size + 8));
+    let unrelated = budget.try_acquire(9).expect("temporary contention");
+    let task_budget = Arc::clone(&budget);
+    let token = CancellationToken::new();
+    let task_token = token.clone();
+    let path = file.path().to_path_buf();
+    let task = tokio::spawn(async move {
+        generate_file_with_budget(
+            path,
+            None,
+            hint,
+            None,
+            task_token,
+            MediaInput::Local,
+            task_budget,
+        )
+        .await
+    });
+
+    let requested = tokio::time::timeout(Duration::from_secs(1), budget.wait_for_reclaim_request())
+        .await
+        .expect("whole-file input should request capacity");
+    assert_eq!(requested, input_size);
+    drop(unrelated);
+
+    let thumbnail = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("input wait should resume after release")
+        .expect("thumbnail task")
+        .expect("passthrough thumbnail");
+    assert_eq!(thumbnail.data, bytes);
+    assert_eq!(thumbnail.source, ThumbnailSource::OriginalEncoded);
+    assert_eq!(budget.allocated_bytes(), 0);
+}
+
+#[tokio::test]
+async fn local_passthrough_input_wait_is_canceled_without_a_permit_leak() {
+    let (bytes, hint) = passthrough_png_for_budget_tests();
+    let input_size = bytes.len();
+    let file = tempfile::Builder::new()
+        .suffix(".png")
+        .tempfile()
+        .expect("temporary PNG");
+    std::fs::write(file.path(), bytes).expect("write PNG");
+    let budget = Arc::new(MemoryBudget::new(input_size + 8));
+    let unrelated = budget.try_acquire(9).expect("temporary contention");
+    let task_budget = Arc::clone(&budget);
+    let token = CancellationToken::new();
+    let task_token = token.clone();
+    let path = file.path().to_path_buf();
+    let task = tokio::spawn(async move {
+        generate_file_with_budget(
+            path,
+            None,
+            hint,
+            None,
+            task_token,
+            MediaInput::Local,
+            task_budget,
+        )
+        .await
+    });
+
+    let requested = tokio::time::timeout(Duration::from_secs(1), budget.wait_for_reclaim_request())
+        .await
+        .expect("whole-file input should request capacity");
+    assert_eq!(requested, input_size);
+    token.cancel();
+    assert!(tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("canceled input wait should stop")
+        .expect("thumbnail task")
+        .is_err());
+    assert_eq!(budget.allocated_bytes(), 9);
+    drop(unrelated);
+    assert_eq!(budget.allocated_bytes(), 0);
+}
+
+#[tokio::test]
+async fn modern_local_input_waits_for_shared_capacity_and_then_decodes() {
+    let bytes = include_bytes!("../../tests/fixtures/flat_red_64.heic");
+    let file = tempfile::Builder::new()
+        .suffix(".bin")
+        .tempfile()
+        .expect("temporary modern image");
+    std::fs::write(file.path(), bytes).expect("write modern image");
+    let input_size = bytes.len();
+    let budget = Arc::new(MemoryBudget::new(input_size + 8));
+    let unrelated = budget.try_acquire(9).expect("temporary contention");
+    let task_budget = Arc::clone(&budget);
+    let token = CancellationToken::new();
+    let task_token = token.clone();
+    let path = file.path().to_path_buf();
+    let hint = ThumbnailHint {
+        max_dimension: 64,
+        preferred_formats: vec![ImageFormat::Jpeg],
+    };
+    let task = tokio::spawn(async move {
+        generate_file_with_budget(
+            path,
+            None,
+            hint,
+            None,
+            task_token,
+            MediaInput::Local,
+            task_budget,
+        )
+        .await
+    });
+
+    let requested = tokio::time::timeout(Duration::from_secs(1), budget.wait_for_reclaim_request())
+        .await
+        .expect("modern whole-file input should request capacity");
+    assert_eq!(requested, input_size);
+    drop(unrelated);
+
+    let thumbnail = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("modern input wait should resume")
+        .expect("thumbnail task")
+        .expect("modern image thumbnail");
+    assert_eq!(thumbnail.format, ImageFormat::Jpeg);
+    assert_eq!((thumbnail.width, thumbnail.height), (64, 64));
+    assert_eq!(budget.allocated_bytes(), 0);
+}

@@ -1,10 +1,12 @@
 use crate::encoded::probe_encoded_image_path;
+use iris_core_domain::memory_budget::{MemoryBudget, MemoryBudgetPermit};
 use iris_core_domain::types::thumbnail::{ImageFormat, ThumbnailResult, ThumbnailSource};
 use jpeg_decoder::{Decoder as JpegFastDecoder, PixelFormat};
 use std::io::BufReader;
 use std::io::Cursor;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 use tracing::debug;
 
 const JPEG_EXIF_SCAN_BYTES: usize = 96 * 1024;
@@ -13,6 +15,45 @@ const JPEG_EXIF_SCAN_BYTES: usize = 96 * 1024;
 pub fn extract_jpeg_thumbnail_from_path(
     file_path: &Path,
     max_dimension: u32,
+) -> Option<ThumbnailResult> {
+    extract_jpeg_thumbnail_from_path_with_budget(
+        file_path,
+        max_dimension,
+        None,
+        &MemoryBudget::global(),
+    )
+}
+
+#[derive(Debug)]
+pub(crate) enum JpegPathMemoryPlan {
+    Embedded(ThumbnailResult),
+    BufferedInput(usize),
+    Streaming,
+}
+
+pub(crate) fn path_memory_plan(file_path: &Path, max_dimension: u32) -> JpegPathMemoryPlan {
+    if let Some(head) = read_head(file_path, JPEG_EXIF_SCAN_BYTES) {
+        if let Some(thumbnail) = extract_embedded_jpeg_thumbnail(&head, max_dimension) {
+            return JpegPathMemoryPlan::Embedded(thumbnail);
+        }
+    }
+    if probe_encoded_image_path(file_path).is_some_and(|info| {
+        info.format == ImageFormat::Jpeg
+            && info.width <= max_dimension
+            && info.height <= max_dimension
+    }) {
+        if let Ok(bytes) = crate::io::media_size(file_path) {
+            return JpegPathMemoryPlan::BufferedInput(bytes);
+        }
+    }
+    JpegPathMemoryPlan::Streaming
+}
+
+pub(crate) fn extract_jpeg_thumbnail_from_path_with_budget(
+    file_path: &Path,
+    max_dimension: u32,
+    input_permit: Option<MemoryBudgetPermit>,
+    budget: &Arc<MemoryBudget>,
 ) -> Option<ThumbnailResult> {
     if let Some(head) = read_head(file_path, JPEG_EXIF_SCAN_BYTES) {
         if let Some(result) = extract_embedded_jpeg_thumbnail(&head, max_dimension) {
@@ -26,13 +67,26 @@ pub fn extract_jpeg_thumbnail_from_path(
             && info.width <= max_dimension
             && info.height <= max_dimension
         {
-            if let Ok(bytes) = crate::io::read_media(file_path) {
-                return Some(existing_jpeg_thumbnail(
+            let bytes = match input_permit {
+                Some(permit) => crate::io::read_media_with_permit(file_path, &permit)
+                    .ok()
+                    .map(|bytes| (bytes, Some(permit))),
+                None => crate::io::read_media_with_budget(file_path, budget)
+                    .ok()
+                    .map(|input| {
+                        let (bytes, permit) = input.into_parts();
+                        (bytes, Some(permit))
+                    }),
+            };
+            if let Some((bytes, permit)) = bytes {
+                let result = existing_jpeg_thumbnail(
                     bytes,
                     info.width,
                     info.height,
                     ThumbnailSource::OriginalEncoded,
-                ));
+                );
+                drop(permit);
+                return Some(result);
             }
         }
     }
@@ -607,5 +661,31 @@ mod tests {
         let (result, exceeded) = decode_header_only(64, 64);
         assert!(result.is_none());
         assert!(exceeded, "decoder did not reach scan decoding");
+    }
+
+    #[test]
+    fn embedded_preview_preflight_avoids_whole_file_admission() {
+        let thumbnail = encoded_jpeg(16, 16);
+        let mut source = jpeg_with_exif_thumbnail(&thumbnail, 1);
+        source.resize(JPEG_EXIF_SCAN_BYTES * 2 + 1, 0);
+        let file = tempfile::Builder::new()
+            .suffix(".jpg")
+            .tempfile()
+            .expect("temporary JPEG");
+        std::fs::write(file.path(), source).expect("write JPEG");
+        let budget = Arc::new(MemoryBudget::new(JPEG_EXIF_SCAN_BYTES * 2));
+
+        let plan = path_memory_plan(file.path(), 256);
+        let JpegPathMemoryPlan::Embedded(thumbnail) = plan else {
+            panic!("embedded thumbnail should avoid whole-file admission");
+        };
+        assert_eq!(thumbnail.source, ThumbnailSource::EmbeddedPreview);
+        assert_eq!((thumbnail.width, thumbnail.height), (16, 16));
+        assert_eq!(budget.allocated_bytes(), 0);
+
+        let result = extract_jpeg_thumbnail_from_path_with_budget(file.path(), 256, None, &budget)
+            .expect("embedded preview remains available above the whole-file cap");
+        assert_eq!(result.source, ThumbnailSource::EmbeddedPreview);
+        assert_eq!(budget.allocated_bytes(), 0);
     }
 }

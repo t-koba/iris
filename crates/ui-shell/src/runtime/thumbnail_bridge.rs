@@ -699,7 +699,8 @@ impl AppRuntime {
         let path = self
             .catalog()
             .owned_thumbnail_file_path(&entry.cache_file_path)?;
-        let bytes = iris_thumb_preview::io::read_media(&path).ok()?;
+        let input = iris_thumb_preview::io::read_media(&path).ok()?;
+        let (bytes, _permit) = input.into_parts();
         if bytes.len() as u64 != entry.byte_size {
             return None;
         }

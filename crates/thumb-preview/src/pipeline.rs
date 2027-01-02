@@ -5,7 +5,7 @@ use crate::pipeline_memory::{
 use crate::{encoded::passthrough_encoded_image, image_generic, jpeg, pdf, raw, video};
 use iris_core_domain::backend_adapter::BackendAdapter;
 use iris_core_domain::media::MediaFormat;
-use iris_core_domain::memory_budget::MemoryBudget;
+use iris_core_domain::memory_budget::{MemoryBudget, MemoryBudgetPermit};
 use iris_core_domain::types::error::BackendError;
 use iris_core_domain::types::object::{ObjectKey, ObjectRef};
 use iris_core_domain::types::progress::ByteRange;
@@ -413,22 +413,31 @@ impl ThumbnailPipeline {
         cancel_token: &CancellationToken,
         input: MediaInput<'_>,
         reservation: Option<image_generic::GenericDecodeReservation>,
+        input_permit: Option<MemoryBudgetPermit>,
+        budget: &Arc<MemoryBudget>,
     ) -> Result<ThumbnailResult, BackendError> {
         ensure_not_cancelled(cancel_token)?;
         let file_type = classify_for_local_path(file_path, content_type);
         match file_type {
             Some(MediaFormat::Jpeg) => local_thumbnail_result(
-                jpeg::extract_jpeg_thumbnail_from_path(file_path, hint.max_dimension),
+                jpeg::extract_jpeg_thumbnail_from_path_with_budget(
+                    file_path,
+                    hint.max_dimension,
+                    input_permit,
+                    budget,
+                ),
                 "jpeg thumbnail generation failed",
                 cancel_token,
             ),
             Some(MediaFormat::Image | MediaFormat::ModernImage) => local_thumbnail_result(
-                image_generic::image_path_with_reservation(
+                image_generic::image_path_with_memory_reservations(
                     file_path,
                     hint,
                     cancel_token,
                     input,
                     reservation,
+                    input_permit,
+                    budget,
                 ),
                 "image thumbnail generation failed",
                 cancel_token,
@@ -463,12 +472,14 @@ impl ThumbnailPipeline {
             None => {
                 // Unknown formats are still tried with the `image` crate for local files.
                 local_thumbnail_result(
-                    image_generic::image_path_with_reservation(
+                    image_generic::image_path_with_memory_reservations(
                         file_path,
                         hint,
                         cancel_token,
                         input,
                         reservation,
+                        input_permit,
+                        budget,
                     ),
                     "image thumbnail generation failed",
                     cancel_token,
@@ -731,16 +742,19 @@ async fn decode_buffered_input_from_temp_file(
     drop(data);
     ensure_not_cancelled(cancel_token)?;
     let reservation =
-        acquire_generic_decode_reservation(reservation_bytes, budget, cancel_token).await?;
+        acquire_generic_decode_reservation(reservation_bytes, Arc::clone(&budget), cancel_token)
+            .await?;
     let token = cancel_token.clone();
     tokio::task::spawn_blocking(move || {
         let _owner = owner;
-        let result = image_generic::image_path_with_reservation(
+        let result = image_generic::image_path_with_memory_reservations(
             &path,
             &hint,
             &token,
             MediaInput::Temporary,
             Some(reservation),
+            None,
+            &budget,
         );
         ensure_not_cancelled(&token)?;
         result.ok_or(BackendError::Unsupported {
@@ -979,6 +993,48 @@ async fn generate_from_downloaded_temp_path(
     generate_from_temp_file(temp_file, hint, content_type, cancel_token).await
 }
 
+#[derive(Debug)]
+enum FileMemoryPlan {
+    EmbeddedJpeg(ThumbnailResult),
+    BufferedInput(usize),
+    DecodedPixels(usize),
+    Streaming,
+}
+
+fn plan_file_memory(
+    file_path: &Path,
+    hint: &ThumbnailHint,
+    content_type: Option<&str>,
+    budget_cap: usize,
+) -> Result<FileMemoryPlan, image_generic::DecodeBudgetRefusal> {
+    match classify_for_local_path(file_path, content_type) {
+        Some(MediaFormat::Jpeg) => Ok(
+            match jpeg::path_memory_plan(file_path, hint.max_dimension) {
+                jpeg::JpegPathMemoryPlan::Embedded(thumbnail) => {
+                    FileMemoryPlan::EmbeddedJpeg(thumbnail)
+                }
+                jpeg::JpegPathMemoryPlan::BufferedInput(bytes) if bytes <= budget_cap => {
+                    FileMemoryPlan::BufferedInput(bytes)
+                }
+                jpeg::JpegPathMemoryPlan::BufferedInput(_)
+                | jpeg::JpegPathMemoryPlan::Streaming => FileMemoryPlan::Streaming,
+            },
+        ),
+        Some(MediaFormat::Image | MediaFormat::ModernImage) | None => Ok(
+            match image_generic::path_memory_plan(file_path, hint, budget_cap)? {
+                image_generic::ImagePathMemoryPlan::BufferedInput(bytes) => {
+                    FileMemoryPlan::BufferedInput(bytes)
+                }
+                image_generic::ImagePathMemoryPlan::DecodedPixels(bytes) => {
+                    FileMemoryPlan::DecodedPixels(bytes)
+                }
+                image_generic::ImagePathMemoryPlan::Streaming => FileMemoryPlan::Streaming,
+            },
+        ),
+        Some(_) => Ok(FileMemoryPlan::Streaming),
+    }
+}
+
 async fn generate_file_with_budget(
     file_path: std::path::PathBuf,
     owner: Option<NamedTempFile>,
@@ -992,25 +1048,48 @@ async fn generate_file_with_budget(
     let probe_path = file_path.clone();
     let probe_hint = hint.clone();
     let probe_content_type = content_type.clone();
-    let requested = tokio::task::spawn_blocking(move || {
-        if !matches!(
-            classify_for_local_path(&probe_path, probe_content_type.as_deref()),
-            Some(MediaFormat::Image | MediaFormat::ModernImage) | None
-        ) {
-            return Ok(None);
-        }
-        image_generic::generic_decode_reservation_bytes_from_path(&probe_path, &probe_hint)
+    let budget_cap = budget.cap_bytes();
+    let plan = tokio::task::spawn_blocking(move || {
+        plan_file_memory(
+            &probe_path,
+            &probe_hint,
+            probe_content_type.as_deref(),
+            budget_cap,
+        )
     })
     .await
     .map_err(|error| BackendError::Internal(Box::new(io::Error::other(error.to_string()))))?
     .map_err(|_| BackendError::Unsupported {
         operation: "thumbnail decoded pixel allocation exceeds memory budget",
     })?;
-    let reservation = match requested {
-        Some(bytes) => Some(
-            acquire_generic_decode_reservation(bytes, Arc::clone(&budget), &cancel_token).await?,
+    ensure_not_cancelled(&cancel_token)?;
+    let (reservation, input_permit) = match plan {
+        FileMemoryPlan::EmbeddedJpeg(thumbnail) => return Ok(thumbnail),
+        FileMemoryPlan::BufferedInput(bytes) => {
+            match acquire_budget_permit(
+                bytes,
+                Arc::clone(&budget),
+                &cancel_token,
+                "thumbnail media input exceeds memory budget",
+                "thumbnail media input memory unavailable",
+            )
+            .await
+            {
+                Ok(permit) => (None, Some(permit)),
+                Err(_) if bytes > budget.cap_bytes() && !cancel_token.is_cancelled() => {
+                    (None, None)
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        FileMemoryPlan::DecodedPixels(bytes) => (
+            Some(
+                acquire_generic_decode_reservation(bytes, Arc::clone(&budget), &cancel_token)
+                    .await?,
+            ),
+            None,
         ),
-        None => None,
+        FileMemoryPlan::Streaming => (None, None),
     };
     ensure_not_cancelled(&cancel_token)?;
 
@@ -1024,20 +1103,24 @@ async fn generate_file_with_budget(
             &cancel_token,
             input,
             reservation,
+            input_permit,
+            &budget,
         )
     })
     .await
     .map_err(|error| BackendError::Internal(Box::new(io::Error::other(error.to_string()))))?
 }
 
-async fn acquire_generic_decode_reservation(
+async fn acquire_budget_permit(
     bytes: usize,
     budget: Arc<MemoryBudget>,
     cancel_token: &CancellationToken,
-) -> Result<image_generic::GenericDecodeReservation, BackendError> {
+    oversized_operation: &'static str,
+    unavailable_operation: &'static str,
+) -> Result<MemoryBudgetPermit, BackendError> {
     if bytes > budget.cap_bytes() {
         return Err(BackendError::Unsupported {
-            operation: "thumbnail decoded pixel allocation exceeds memory budget",
+            operation: oversized_operation,
         });
     }
     let permit = tokio::select! {
@@ -1046,8 +1129,24 @@ async fn acquire_generic_decode_reservation(
         permit = budget.acquire(bytes) => permit,
     }
     .ok_or(BackendError::Unsupported {
-        operation: "thumbnail decoded pixel memory unavailable",
+        operation: unavailable_operation,
     })?;
+    Ok(permit)
+}
+
+async fn acquire_generic_decode_reservation(
+    bytes: usize,
+    budget: Arc<MemoryBudget>,
+    cancel_token: &CancellationToken,
+) -> Result<image_generic::GenericDecodeReservation, BackendError> {
+    let permit = acquire_budget_permit(
+        bytes,
+        budget,
+        cancel_token,
+        "thumbnail decoded pixel allocation exceeds memory budget",
+        "thumbnail decoded pixel memory unavailable",
+    )
+    .await?;
     Ok(image_generic::GenericDecodeReservation::new(bytes, permit))
 }
 

@@ -128,6 +128,13 @@ pub struct MemoryBudgetPermit {
     bytes: usize,
 }
 
+impl MemoryBudgetPermit {
+    /// Bytes reserved by this permit.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 impl Drop for MemoryBudgetPermit {
     fn drop(&mut self) {
         self.budget

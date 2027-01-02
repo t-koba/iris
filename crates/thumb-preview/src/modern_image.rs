@@ -4,9 +4,12 @@
 //! name or Content-Type is missing or incorrect.
 
 use image::DynamicImage;
+use iris_core_domain::media::MediaFormat;
+use iris_core_domain::memory_budget::{MemoryBudget, MemoryBudgetPermit};
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 mod jpeg2000;
 
@@ -21,9 +24,39 @@ enum ModernFormat {
     Heic,
 }
 
-pub(crate) fn decode_path(path: &Path, max_dimension: u32) -> Option<DynamicImage> {
-    let data = crate::io::read_media(path).ok()?;
-    decode_bytes(&data, max_dimension)
+pub(crate) fn decode_path_with_budget(
+    path: &Path,
+    max_dimension: u32,
+    input_permit: Option<MemoryBudgetPermit>,
+    budget: &Arc<MemoryBudget>,
+) -> Option<DynamicImage> {
+    if !path_requires_full_input(path) {
+        return None;
+    }
+    match input_permit {
+        Some(permit) => {
+            let data = crate::io::read_media_with_permit(path, &permit).ok()?;
+            decode_bytes(&data, max_dimension)
+        }
+        None => {
+            let data = crate::io::read_media_with_budget(path, budget).ok()?;
+            decode_bytes(&data, max_dimension)
+        }
+    }
+}
+
+pub(crate) fn path_requires_full_input(path: &Path) -> bool {
+    if MediaFormat::from_path(path) == Some(MediaFormat::ModernImage) {
+        return true;
+    }
+    let Ok(mut file) = crate::io::open_media(path) else {
+        return false;
+    };
+    let mut header = [0u8; 64 * 1024];
+    let Ok(length) = file.read(&mut header) else {
+        return false;
+    };
+    detect(&header[..length]).is_some()
 }
 
 pub(crate) fn decode_bytes(data: &[u8], max_dimension: u32) -> Option<DynamicImage> {

@@ -174,9 +174,10 @@ pub(crate) fn load_verified_in(base: &Path, source: &Path, max_dimension: u32) -
     let mtime_secs = source_mtime_secs(&metadata)?;
     let size = metadata.len();
     let expected_uri = source_uri(source)?;
-    let bytes =
+    let input =
         iris_thumb_preview::io::read_media(&shared_thumbnail_path_in(base, source, max_dimension)?)
             .ok()?;
+    let (bytes, _permit) = input.into_parts();
     // An entry smaller than the request must not satisfy it: another
     // application (or an earlier small Iris request) may have stored an
     // undersized rendition in this class directory.
@@ -331,14 +332,19 @@ pub(crate) fn store_generated_in(
     // Never downgrade a *valid* existing entry: a larger entry that is
     // invalid for the current source revision (stale URI/mtime/size, or
     // corrupt) is replaceable and must not block refresh forever.
-    if let Ok(existing) = iris_thumb_preview::io::read_media(&cache_path) {
-        if let Some((ew, eh)) = png_dimensions(&existing) {
-            if ew.max(eh) > fitted_max
-                && existing_entry_valid(&existing, &uri, mtime_secs, metadata.len())
-            {
-                return false;
+    match iris_thumb_preview::io::read_media(&cache_path) {
+        Ok(existing) => {
+            if let Some((ew, eh)) = png_dimensions(&existing) {
+                if ew.max(eh) > fitted_max
+                    && existing_entry_valid(&existing, &uri, mtime_secs, metadata.len())
+                {
+                    return false;
+                }
             }
         }
+        // Capacity pressure is not evidence that a valid entry is stale or small.
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return false,
+        Err(_) => {}
     }
     let mut png_bytes = Vec::new();
     {

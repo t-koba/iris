@@ -31,6 +31,13 @@ pub(crate) struct GenericDecodeReservation {
     permit: MemoryBudgetPermit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImagePathMemoryPlan {
+    BufferedInput(usize),
+    DecodedPixels(usize),
+    Streaming,
+}
+
 impl GenericDecodeReservation {
     pub(crate) fn new(bytes: usize, permit: MemoryBudgetPermit) -> Self {
         Self { bytes, permit }
@@ -64,8 +71,36 @@ pub(crate) fn image_path_with_reservation(
     input: MediaInput<'_>,
     reservation: Option<GenericDecodeReservation>,
 ) -> Option<ThumbnailResult> {
+    image_path_with_memory_reservations(
+        file_path,
+        hint,
+        cancel,
+        input,
+        reservation,
+        None,
+        &MemoryBudget::global(),
+    )
+}
+
+pub(crate) fn image_path_with_memory_reservations(
+    file_path: &Path,
+    hint: &ThumbnailHint,
+    cancel: &CancellationToken,
+    input: MediaInput<'_>,
+    reservation: Option<GenericDecodeReservation>,
+    input_permit: Option<MemoryBudgetPermit>,
+    budget: &Arc<MemoryBudget>,
+) -> Option<ThumbnailResult> {
     contain_decoder_panic(|| {
-        extract_image_thumbnail_inner(file_path, hint, cancel, input, reservation)
+        extract_image_thumbnail_inner(
+            file_path,
+            hint,
+            cancel,
+            input,
+            reservation,
+            input_permit,
+            budget,
+        )
     })
 }
 
@@ -75,21 +110,33 @@ fn extract_image_thumbnail_inner(
     cancel: &CancellationToken,
     input: MediaInput<'_>,
     reservation: Option<GenericDecodeReservation>,
+    input_permit: Option<MemoryBudgetPermit>,
+    budget: &Arc<MemoryBudget>,
 ) -> Option<ThumbnailResult> {
+    let mut input_permit = input_permit;
     if let Some(info) = probe_encoded_image_path(file_path) {
         if can_passthrough_encoded_image(&info, hint.max_dimension, &hint.preferred_formats) {
-            if let Ok(bytes) = crate::io::read_media(file_path) {
-                return Some(passthrough_encoded_image(
-                    bytes,
-                    info,
-                    ThumbnailSource::OriginalEncoded,
-                ));
+            let bytes = match input_permit.take() {
+                Some(permit) => crate::io::read_media_with_permit(file_path, &permit)
+                    .ok()
+                    .map(|bytes| (bytes, Some(permit))),
+                None => crate::io::read_media_with_budget(file_path, budget)
+                    .ok()
+                    .map(|input| {
+                        let (bytes, permit) = input.into_parts();
+                        (bytes, Some(permit))
+                    }),
+            };
+            if let Some((bytes, permit)) = bytes {
+                let thumbnail =
+                    passthrough_encoded_image(bytes, info, ThumbnailSource::OriginalEncoded);
+                drop(permit);
+                return Some(thumbnail);
             }
         }
     }
 
-    let budget = reservation.is_none().then(MemoryBudget::global);
-    match decode_generic_image_path_with_reservation(file_path, budget.as_ref(), reservation) {
+    match decode_generic_image_path_with_reservation(file_path, Some(budget), reservation) {
         Ok(Some(decoded)) => {
             let DecodedGenericImage {
                 image,
@@ -111,7 +158,12 @@ fn extract_image_thumbnail_inner(
         file_path
     );
 
-    if let Some(img) = crate::modern_image::decode_path(file_path, hint.max_dimension) {
+    if let Some(img) = crate::modern_image::decode_path_with_budget(
+        file_path,
+        hint.max_dimension,
+        input_permit,
+        budget,
+    ) {
         return encode_resized_image(img, None, hint.max_dimension, Some(file_path));
     }
 
@@ -416,15 +468,49 @@ fn transform_rgb_profile_to_srgb(rgb: &mut image::RgbImage, source: &moxcms::Col
 }
 
 /// Computes the exact generic decoder output reservation without allocating pixels.
-pub(crate) fn generic_decode_reservation_bytes_from_path(
+pub(crate) fn path_memory_plan(
     file_path: &Path,
     hint: &ThumbnailHint,
-) -> Result<Option<usize>, DecodeBudgetRefusal> {
-    if probe_encoded_image_path(file_path).is_some_and(|info| {
-        can_passthrough_encoded_image(&info, hint.max_dimension, &hint.preferred_formats)
-    }) {
-        return Ok(None);
+    budget_cap: usize,
+) -> Result<ImagePathMemoryPlan, DecodeBudgetRefusal> {
+    if let Some(info) = probe_encoded_image_path(file_path) {
+        if can_passthrough_encoded_image(&info, hint.max_dimension, &hint.preferred_formats) {
+            if let Ok(bytes) = crate::io::media_size(file_path) {
+                if bytes <= budget_cap {
+                    return Ok(ImagePathMemoryPlan::BufferedInput(bytes));
+                }
+                if let Some(bytes) =
+                    generic_decode_reservation_bytes_for_decode_from_path(file_path)?
+                {
+                    return Ok(ImagePathMemoryPlan::DecodedPixels(bytes));
+                }
+                return Ok(ImagePathMemoryPlan::Streaming);
+            }
+        }
     }
+
+    if let Some(bytes) = generic_decode_reservation_bytes_for_decode_from_path(file_path)? {
+        return Ok(ImagePathMemoryPlan::DecodedPixels(bytes));
+    }
+    if crate::modern_image::path_requires_full_input(file_path) {
+        return Ok(buffered_input_or_streaming(file_path, budget_cap));
+    }
+    Ok(ImagePathMemoryPlan::Streaming)
+}
+
+fn buffered_input_or_streaming(file_path: &Path, budget_cap: usize) -> ImagePathMemoryPlan {
+    crate::io::media_size(file_path)
+        .ok()
+        .filter(|bytes| *bytes <= budget_cap)
+        .map_or(
+            ImagePathMemoryPlan::Streaming,
+            ImagePathMemoryPlan::BufferedInput,
+        )
+}
+
+fn generic_decode_reservation_bytes_for_decode_from_path(
+    file_path: &Path,
+) -> Result<Option<usize>, DecodeBudgetRefusal> {
     let Some(header_reader) = crate::io::image_reader(file_path) else {
         return Ok(None);
     };
