@@ -75,6 +75,49 @@ async fn canonical_root_required_to_be_a_directory() {
 }
 
 #[tokio::test]
+async fn first_listing_page_returns_before_probing_the_rest_of_a_large_unknown_page() {
+    let (client, mut wire) = connect(None).await;
+    let adapter = new_adapter("/root/many-unknown").unwrap();
+    adapter.connect_with(async { Ok(client) }).await.unwrap();
+    assert_eq!(
+        wire.next().await,
+        Request::OpenDir("/root/many-unknown".into())
+    );
+    wire.closed(1).await;
+
+    let root = adapter.root_ref().unwrap();
+    let first = adapter.list_names(&root, None).await.unwrap();
+    assert_eq!(first.entries.len(), 100);
+    let first_lstats = drain_lstats(&mut wire);
+    assert_eq!(first_lstats, 100);
+    let cursor = first.next_cursor.expect("the directory has more entries");
+
+    let rest = adapter.list_names(&root, Some(cursor)).await.unwrap();
+    assert_eq!(rest.entries.len(), 156);
+    let rest_lstats = drain_lstats(&mut wire);
+    assert_eq!(rest_lstats, 156);
+    let end = adapter
+        .list_names(
+            &root,
+            Some(rest.next_cursor.expect("EOF is returned separately")),
+        )
+        .await
+        .unwrap();
+    assert!(end.entries.is_empty());
+    assert!(end.next_cursor.is_none());
+}
+
+fn drain_lstats(wire: &mut Wire) -> usize {
+    let mut count = 0;
+    while let Ok(request) = wire.requests.try_recv() {
+        if matches!(request, Request::Lstat(_)) {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[tokio::test]
 async fn omitted_modes_are_probed_without_assuming_file_type() {
     let (client, mut wire) = connect(None).await;
     let adapter = new_adapter("/root/sparse").unwrap();

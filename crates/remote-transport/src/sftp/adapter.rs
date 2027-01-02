@@ -43,6 +43,8 @@ fn join_remote_path(base: &str, segment: &str) -> String {
     format!("{}/{segment}", base.trim_end_matches('/'))
 }
 
+// Let the UI head batch finish without probing the rest of a transport page.
+const FIRST_PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 const MAX_LISTING_PROBES: usize = 4;
 const MAX_IDLE_CURSORS: usize = 16;
@@ -352,6 +354,11 @@ impl BackendAdapter for SftpAdapter {
     {
         Box::pin(async move {
             let (connected, path, relative) = self.resolve(dir)?;
+            let page_size = if cursor.is_none() {
+                FIRST_PAGE_SIZE
+            } else {
+                PAGE_SIZE
+            };
             let mut cursor = match cursor {
                 Some(token) => self.cursors.take(token, path)?,
                 None => connected
@@ -361,7 +368,7 @@ impl BackendAdapter for SftpAdapter {
                     .map_err(|error| protocol_error(error, dir, "open directory"))?,
             };
             let Some(entries) = cursor
-                .next_page(PAGE_SIZE)
+                .next_page(page_size)
                 .await
                 .map_err(|error| protocol_error(error, dir, "read directory"))?
             else {

@@ -28,6 +28,7 @@ const CLOSE_FAILURE_PAGE: usize = 30;
 const OFFLINE_PAGE: usize = 40;
 const OFFLINE_DIR_PAGE: usize = 41;
 const BADMSG_PAGE: usize = 42;
+const MANY_UNKNOWN_PAGE: usize = 43;
 
 pub(in crate::sftp) fn opaque(id: usize) -> HandleId {
     let mut bytes = vec![0xff];
@@ -126,7 +127,8 @@ impl russh_sftp::server::Handler for ReadServer {
             | "/root/sparse/bad-close"
             | "/root/offline"
             | "/root/offline-dir"
-            | "/root/bad-protocol" => &path,
+            | "/root/bad-protocol"
+            | "/root/many-unknown" => &path,
             _ => return Err(StatusCode::NoSuchFile.into()),
         };
         Ok(Name {
@@ -189,6 +191,9 @@ impl russh_sftp::server::Handler for ReadServer {
             "/root/offline/offline" => return Err(StatusCode::ConnectionLost.into()),
             "/root/offline-dir/probed-offline" => FileAttributes::empty(),
             "/root/bad-protocol/badmsg" => return Err(StatusCode::BadMessage.into()),
+            _ if path.starts_with("/root/many-unknown/") => {
+                return Err(StatusCode::OpUnsupported.into())
+            }
             _ => return Err(StatusCode::NoSuchFile.into()),
         };
         Ok(Attrs { id, attrs })
@@ -208,6 +213,7 @@ impl russh_sftp::server::Handler for ReadServer {
             "/root/offline-dir" => Ok(OFFLINE_DIR_PAGE),
             "/root/offline-dir/probed-offline" => Err(StatusCode::ConnectionLost),
             "/root/bad-protocol" => Ok(BADMSG_PAGE),
+            "/root/many-unknown" => Ok(MANY_UNKNOWN_PAGE),
             _ => Err(StatusCode::NoSuchFile),
         };
         self.record(Request::OpenDir(path)).await;
@@ -236,8 +242,18 @@ impl russh_sftp::server::Handler for ReadServer {
             OFFLINE_PAGE => &["offline"],
             OFFLINE_DIR_PAGE => &["probed-offline"],
             BADMSG_PAGE => &["badmsg"],
+            MANY_UNKNOWN_PAGE => &[],
             _ => return Err(StatusCode::Eof.into()),
         };
+        if *page == MANY_UNKNOWN_PAGE {
+            *page += 1;
+            return Ok(Name {
+                id,
+                files: (0..256)
+                    .map(|index| File::new(format!("entry-{index:03}"), FileAttributes::empty()))
+                    .collect(),
+            });
+        }
         let sparse = matches!(
             *page,
             SPARSE_PAGE | OFFLINE_PAGE | OFFLINE_DIR_PAGE | BADMSG_PAGE
