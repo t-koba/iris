@@ -309,6 +309,7 @@ fn drive_item_ids_are_opaque_but_remain_single_safe_path_segments() {
 #[tokio::test]
 async fn discovers_root_and_pages_with_unmodified_next_link() {
     let mock = Mock::bind().await;
+    let origin = mock.origin();
     let tokens = Tokens::default();
     let adapter = mock.adapter(&tokens, 4096);
     // The opaque query contains repeated keys, literal '+' and different percent escape cases.
@@ -358,7 +359,10 @@ async fn discovers_root_and_pages_with_unmodified_next_link() {
     );
     let requests = server.await.unwrap();
     assert!(target(&requests[0]).starts_with("/v1.0/me/drive/root?"));
-    assert!(target(&requests[2]).starts_with("/v1.0/me/drive/items/disk!root/children?"));
+    let first_page = Url::parse(&format!("{}{}", origin, target(&requests[2]))).unwrap();
+    assert!(first_page
+        .query_pairs()
+        .any(|(key, value)| key == "$top" && value == "1000"));
     assert_eq!(target(&requests[3]), path);
     assert!(target(&requests[4]).starts_with("/v1.0/me/drive/items/disk!file?"));
     assert!(requests

@@ -20,6 +20,9 @@ use upload::{FRAGMENT_ALIGNMENT, FRAGMENT_LIMIT};
 const GRAPH_URL: &str = "https://graph.microsoft.com/v1.0/";
 const LIST_FIELDS: &str = "id,name,folder,file";
 const STAT_FIELDS: &str = "id,name,folder,file,size,lastModifiedDateTime,createdDateTime,eTag";
+// Graph defaults children listings to 200; a larger requested page reduces round trips on large folders.
+// The service's opaque nextLink remains authoritative if it returns fewer items.
+const CHILDREN_PAGE_SIZE: &str = "1000";
 
 /// Graph transport and JSON buffering limits. Timeouts do not bound token provider calls.
 #[derive(Clone, Copy)]
@@ -256,7 +259,7 @@ impl GraphClient {
         self.collection(
             &["sites"],
             cursor,
-            Some(("search", search)),
+            &[("search", search)],
             |site: &SharePointSite| {
                 validate_site_id(&site.id)?;
                 if !valid_display_name(&site.name) || !valid_site_web_url(&site.web_url) {
@@ -279,7 +282,7 @@ impl GraphClient {
         self.collection(
             &["sites", site_id, "drives"],
             cursor,
-            None,
+            &[],
             |library: &DocumentLibrary| {
                 validate_drive_id(&library.id)?;
                 if !valid_display_name(&library.name) {
@@ -303,7 +306,7 @@ impl GraphClient {
         self.collection(
             &[scope, drive, "items", id, "children"],
             cursor,
-            Some(("$select", STAT_FIELDS)),
+            &[("$select", STAT_FIELDS), ("$top", CHILDREN_PAGE_SIZE)],
             DriveItem::validate,
         )
         .await
@@ -313,15 +316,18 @@ impl GraphClient {
         &self,
         route: &[&str],
         cursor: Option<&str>,
-        query: Option<(&str, &str)>,
+        query: &[(&str, &str)],
         validate: impl Fn(&T) -> Result<(), GraphError>,
     ) -> Result<GraphPage<T>, GraphError> {
         let url = if let Some(link) = cursor {
             self.next_link(link, route)?
         } else {
             let mut url = self.endpoint(route);
-            if let Some((key, value)) = query {
-                url.query_pairs_mut().append_pair(key, value);
+            if !query.is_empty() {
+                let mut pairs = url.query_pairs_mut();
+                for &(key, value) in query {
+                    pairs.append_pair(key, value);
+                }
             }
             url
         };
