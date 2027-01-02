@@ -651,15 +651,24 @@ async fn decode_in_memory_with_budget(
         })?;
     let reservation = match requested {
         Some(bytes) => {
-            if data.data.len().saturating_add(bytes) > budget.cap_bytes() {
+            if bytes > budget.cap_bytes() {
                 return Err(BackendError::Unsupported {
-                    operation: "thumbnail input and decoded pixels exceed memory budget",
+                    operation: "thumbnail decoded pixel allocation exceeds memory budget",
                 });
             }
-            Some(
-                acquire_generic_decode_reservation(bytes, Arc::clone(&budget), cancel_token)
-                    .await?,
-            )
+            // Never wait while holding buffered input: concurrent decodes could
+            // otherwise hold each other's headroom.
+            let Some(permit) = budget.try_acquire(bytes) else {
+                return decode_buffered_input_from_temp_file(
+                    data,
+                    hint,
+                    bytes,
+                    cancel_token,
+                    budget,
+                )
+                .await;
+            };
+            Some(image_generic::GenericDecodeReservation::new(bytes, permit))
         }
         None => None,
     };
@@ -683,6 +692,63 @@ async fn decode_in_memory_with_budget(
     })
     .await
     .map_err(|e| BackendError::Internal(Box::new(io::Error::other(e.to_string()))))?
+}
+
+async fn decode_buffered_input_from_temp_file(
+    data: BufferedInput,
+    hint: ThumbnailHint,
+    reservation_bytes: usize,
+    cancel_token: &CancellationToken,
+    budget: Arc<MemoryBudget>,
+) -> Result<ThumbnailResult, BackendError> {
+    ensure_not_cancelled(cancel_token)?;
+    let extension = image::guess_format(&data.data)
+        .ok()
+        .and_then(|format| format.extensions_str().first().copied())
+        .ok_or(BackendError::Unsupported {
+            operation: "thumbnail image format unavailable for temporary input",
+        })?;
+    let owner = tempfile::Builder::new()
+        .prefix("iris-thumb-")
+        .suffix(&format!(".{extension}"))
+        .tempfile()
+        .map_err(|error| BackendError::Internal(Box::new(error)))?;
+    let path = owner.path().to_path_buf();
+    let mut writer = tokio::fs::File::from_std(
+        owner
+            .as_file()
+            .try_clone()
+            .map_err(|error| BackendError::Internal(Box::new(error)))?,
+    );
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => return Err(cancellation_error()),
+        result = async {
+            writer.write_all(&data.data).await?;
+            writer.flush().await
+        } => result.map_err(|error| BackendError::Internal(Box::new(error)))?,
+    }
+    drop(data);
+    ensure_not_cancelled(cancel_token)?;
+    let reservation =
+        acquire_generic_decode_reservation(reservation_bytes, budget, cancel_token).await?;
+    let token = cancel_token.clone();
+    tokio::task::spawn_blocking(move || {
+        let _owner = owner;
+        let result = image_generic::image_path_with_reservation(
+            &path,
+            &hint,
+            &token,
+            MediaInput::Temporary,
+            Some(reservation),
+        );
+        ensure_not_cancelled(&token)?;
+        result.ok_or(BackendError::Unsupported {
+            operation: "thumbnail generation from in-memory data",
+        })
+    })
+    .await
+    .map_err(|error| BackendError::Internal(Box::new(io::Error::other(error.to_string()))))?
 }
 
 fn temp_file_for_object(object: &ObjectRef) -> Result<NamedTempFile, BackendError> {

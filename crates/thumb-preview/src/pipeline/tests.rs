@@ -1077,8 +1077,15 @@ fn generic_png_for_budget_tests() -> (Vec<u8>, ThumbnailHint, usize) {
 #[tokio::test]
 async fn generic_remote_decode_waits_for_budget_capacity_and_then_succeeds() {
     let (bytes, hint, required) = generic_png_for_budget_tests();
-    let budget = Arc::new(MemoryBudget::new(bytes.len() + required + 7));
-    let unrelated = budget.try_acquire(8).expect("temporary contention");
+    let unrelated_bytes = bytes.len() + 1;
+    assert!(
+        required >= unrelated_bytes,
+        "test needs output headroom larger than input"
+    );
+    let budget = Arc::new(MemoryBudget::new(bytes.len() + required));
+    let unrelated = budget
+        .try_acquire(unrelated_bytes)
+        .expect("temporary contention");
     let backend = MemoryBackend {
         content_length: Some(Some(bytes.len() as u64)),
         bytes,
@@ -1112,8 +1119,15 @@ async fn generic_remote_decode_waits_for_budget_capacity_and_then_succeeds() {
 #[tokio::test]
 async fn generic_decode_wait_is_canceled_without_leaking_input_reservation() {
     let (bytes, hint, required) = generic_png_for_budget_tests();
-    let budget = Arc::new(MemoryBudget::new(bytes.len() + required + 7));
-    let unrelated = budget.try_acquire(8).expect("temporary contention");
+    let unrelated_bytes = bytes.len() + 1;
+    assert!(
+        required >= unrelated_bytes,
+        "test needs output headroom larger than input"
+    );
+    let budget = Arc::new(MemoryBudget::new(bytes.len() + required));
+    let unrelated = budget
+        .try_acquire(unrelated_bytes)
+        .expect("temporary contention");
     let backend = MemoryBackend {
         content_length: Some(Some(bytes.len() as u64)),
         bytes,
@@ -1139,8 +1153,75 @@ async fn generic_decode_wait_is_canceled_without_leaking_input_reservation() {
         .expect("canceled decode should stop waiting")
         .expect("decode task")
         .is_err());
-    assert_eq!(budget.allocated_bytes(), 8);
+    assert_eq!(budget.allocated_bytes(), unrelated_bytes);
     drop(unrelated);
+    assert_eq!(budget.allocated_bytes(), 0);
+}
+
+#[tokio::test]
+async fn generic_remote_decodes_stage_inputs_before_waiting_on_pixel_capacity() {
+    let (bytes, hint, required) = generic_png_for_budget_tests();
+    let input_len = bytes.len();
+    // Both inputs and either input plus pixels fit, but both inputs plus pixels do not.
+    let cap = (2 * input_len).max(input_len + required);
+    let budget = Arc::new(MemoryBudget::new(cap));
+    let make_input = |bytes: Vec<u8>| MemoryBackend {
+        content_length: Some(Some(bytes.len() as u64)),
+        bytes,
+        ..Default::default()
+    };
+    let first_backend = make_input(bytes.clone());
+    let second_backend = make_input(bytes);
+    let first_input = read_full_with_budget(&first_backend, &object("first.png"), "test", &budget)
+        .await
+        .expect("first buffered input");
+    let second_input =
+        read_full_with_budget(&second_backend, &object("second.png"), "test", &budget)
+            .await
+            .expect("second buffered input");
+    assert!(budget.allocated_bytes() >= 2 * input_len);
+
+    let first_token = CancellationToken::new();
+    let second_token = CancellationToken::new();
+    let first_budget = Arc::clone(&budget);
+    let second_budget = Arc::clone(&budget);
+    let first_task_token = first_token.clone();
+    let second_task_token = second_token.clone();
+    let first_hint = hint.clone();
+    let mut first_task = tokio::spawn(async move {
+        decode_in_memory_with_budget(first_input, first_hint, &first_task_token, first_budget).await
+    });
+    let mut second_task = tokio::spawn(async move {
+        decode_in_memory_with_budget(second_input, hint, &second_task_token, second_budget).await
+    });
+    let both = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(&mut first_task, &mut second_task)
+    })
+    .await;
+    let (first, second) = match both {
+        Ok(results) => results,
+        Err(_) => {
+            first_token.cancel();
+            second_token.cancel();
+            let _ = first_task.await;
+            let _ = second_task.await;
+            panic!("concurrent remote image decodes did not make progress");
+        }
+    };
+    assert_eq!(
+        first
+            .expect("first decode task")
+            .expect("first thumbnail")
+            .format,
+        ImageFormat::Jpeg
+    );
+    assert_eq!(
+        second
+            .expect("second decode task")
+            .expect("second thumbnail")
+            .format,
+        ImageFormat::Jpeg
+    );
     assert_eq!(budget.allocated_bytes(), 0);
 }
 
