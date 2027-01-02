@@ -1,6 +1,6 @@
 use crate::error::PlatformError;
 use keyring_core::{Entry, Error};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 fn map_keyring_error(error: Error) -> PlatformError {
     let message = error.to_string();
@@ -18,7 +18,7 @@ fn map_keyring_error(error: Error) -> PlatformError {
     }
 }
 
-static DEFAULT_STORE: OnceLock<Result<(), String>> = OnceLock::new();
+static DEFAULT_STORE: OnceLock<Mutex<bool>> = OnceLock::new();
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn create_default_store() -> Result<Arc<keyring_core::CredentialStore>, String> {
@@ -37,18 +37,29 @@ fn create_default_store() -> Result<Arc<keyring_core::CredentialStore>, String> 
     Err("No native credential store is configured for this platform.".into())
 }
 
+fn ensure_store_initialized(
+    initialized: &Mutex<bool>,
+    initialize: impl FnOnce() -> Result<(), PlatformError>,
+) -> Result<(), PlatformError> {
+    let mut initialized = initialized
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *initialized {
+        return Ok(());
+    }
+
+    initialize()?;
+    *initialized = true;
+    Ok(())
+}
+
 fn ensure_default_store() -> Result<(), PlatformError> {
-    DEFAULT_STORE
-        .get_or_init(|| {
-            let store = create_default_store()?;
-            keyring_core::set_default_store(store);
-            Ok(())
-        })
-        .as_ref()
-        .map_err(|message| PlatformError::CredentialStoreUnavailable {
-            message: message.clone(),
-        })
-        .map(|_| ())
+    ensure_store_initialized(DEFAULT_STORE.get_or_init(|| Mutex::new(false)), || {
+        let store = create_default_store()
+            .map_err(|message| PlatformError::CredentialStoreUnavailable { message })?;
+        keyring_core::set_default_store(store);
+        Ok(())
+    })
 }
 
 /// OS credential store (macOS Keychain / Windows Credential Manager / Linux Secret Service).
@@ -77,6 +88,37 @@ impl OsCredentialStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_store_initialization_can_be_retried_and_success_is_reused() {
+        use std::cell::Cell;
+
+        let initialized = Mutex::new(false);
+        let attempts = Cell::new(0);
+        let first = ensure_store_initialized(&initialized, || {
+            attempts.set(attempts.get() + 1);
+            Err(PlatformError::CredentialStoreUnavailable {
+                message: "temporarily unavailable".into(),
+            })
+        });
+        assert!(matches!(
+            first,
+            Err(PlatformError::CredentialStoreUnavailable { .. })
+        ));
+
+        ensure_store_initialized(&initialized, || {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        ensure_store_initialized(&initialized, || {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(attempts.get(), 2);
+    }
 
     #[test]
     fn missing_entry_maps_to_not_found() {
