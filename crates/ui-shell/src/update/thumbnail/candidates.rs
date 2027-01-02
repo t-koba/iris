@@ -29,7 +29,7 @@ pub(super) fn request_priority_for(distance: usize, path: &str) -> RequestPriori
     }
 }
 
-fn pane_is_scrolling_fast(state: &AppState, pane_idx: usize) -> bool {
+pub(super) fn pane_is_scrolling_fast(state: &AppState, pane_idx: usize) -> bool {
     let pane = state.pane(pane_idx);
     pane.scroll_velocity_y >= FAST_SCROLL_VELOCITY_PX_PER_SEC
         && pane

@@ -1,5 +1,7 @@
 use super::cache::touch_thumbnail_cache_entry;
-use super::candidates::{collect_desired_paths, collect_missing_candidates};
+use super::candidates::{
+    collect_desired_paths, collect_missing_candidates, pane_is_scrolling_fast,
+};
 use super::support::{
     backend_type_from_backend_id, generate_one_thumbnail, is_remote_backend_type,
     preview_throttled_thumbnail_backend,
@@ -76,10 +78,12 @@ pub fn seed_thumbnail_generation_queue(state: &mut AppState) {
 
 pub fn sync_thumbnail_generation_queue(state: &mut AppState) {
     let desired = collect_desired_paths(state);
-    // Keep in-flight remote downloads to avoid wasting bandwidth.
-    state
-        .thumbnail_inflight
-        .retain(|key, job| desired.contains_key(key) || is_remote_backend_type(&job.backend));
+    let fast_scrolling = (0..2).any(|pane| pane_is_scrolling_fast(state, pane));
+    // Finish remote requests across ordinary scroll changes to populate cache,
+    // but free their slots for the new viewport during a fast scroll.
+    state.thumbnail_inflight.retain(|key, job| {
+        desired.contains_key(key) || (!fast_scrolling && is_remote_backend_type(&job.backend))
+    });
     seed_thumbnail_generation_queue(state);
 }
 
@@ -113,6 +117,12 @@ mod tests {
                 false,
             )
         }
+    }
+
+    fn remote_image_entry(path: &str) -> ListEntry {
+        let mut entry = image_entry(path);
+        entry.object_ref.key.backend_id = BackendId("smb".to_string());
+        entry
     }
 
     #[test]
@@ -185,6 +195,69 @@ mod tests {
 
         assert!(state.thumbnail_inflight.contains_key(&shown_key));
         assert!(!state.thumbnail_inflight.contains_key(&hidden_key));
+    }
+
+    #[test]
+    fn fast_scroll_cancels_stale_remote_jobs_and_releases_visible_slots() {
+        let mut state = AppState::default();
+        state.window_width = 800.0;
+        state.window_height = 400.0;
+        let entries = (0..100)
+            .map(|index| remote_image_entry(&format!("/share/photo-{index:03}.jpg")))
+            .collect::<Vec<_>>();
+        {
+            let pane = state.pane_mut(0);
+            pane.view_mode = ViewMode::Grid;
+            pane.entries = entries.clone();
+            pane.rebuild_visible_indices();
+            pane.focused_index = Some(80);
+        }
+        prepare_grid_view(&mut state, 0);
+
+        let stale_keys = entries
+            .iter()
+            .take(16)
+            .map(ThumbnailCacheKey::from_entry)
+            .collect::<Vec<_>>();
+        let desired = collect_desired_paths(&state);
+        assert!(stale_keys.iter().all(|key| !desired.contains_key(key)));
+
+        let mut stale_tokens = Vec::new();
+        for key in &stale_keys {
+            let job = crate::state::ThumbnailJob::new("smb".into());
+            stale_tokens.push(job.token.clone());
+            state.thumbnail_inflight.insert(key.clone(), job);
+        }
+        let local_entry = image_entry("/share/local-stale.jpg");
+        let local_key = ThumbnailCacheKey::from_entry(&local_entry);
+        let local_job = crate::state::ThumbnailJob::new("local".into());
+        let local_token = local_job.token.clone();
+        state.thumbnail_inflight.insert(local_key, local_job);
+
+        // Ordinary scrolling preserves remote work for reuse, while the
+        // existing policy already cancels stale local jobs.
+        sync_thumbnail_generation_queue(&mut state);
+        assert!(stale_tokens.iter().all(|token| !token.is_cancelled()));
+        assert!(local_token.is_cancelled());
+
+        {
+            let pane = state.pane_mut(0);
+            pane.scroll_velocity_y = 3_000.0;
+            pane.last_scroll_at = Some(std::time::Instant::now());
+        }
+        sync_thumbnail_generation_queue(&mut state);
+        assert!(stale_tokens.iter().all(|token| token.is_cancelled()));
+        assert!(stale_keys
+            .iter()
+            .all(|key| !state.thumbnail_inflight.contains_key(key)));
+
+        let desired = collect_desired_paths(&state);
+        assert!(!desired.is_empty(), "fast viewport has no image candidates");
+        let _tasks = generate_thumbnails(&mut state);
+        assert!(state
+            .thumbnail_inflight
+            .keys()
+            .any(|key| desired.contains_key(key)));
     }
 
     #[test]
