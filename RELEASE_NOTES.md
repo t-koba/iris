@@ -7,7 +7,7 @@ Iris is a cross-platform file manager for local disks, mounted SMB/NFS shares, r
 - View two folders side by side, switch between list and grid layouts, and use tabs to keep locations open.
 - Grid navigation and incremental listings stay responsive as folders grow.
 - OneDrive folder listings request larger Graph pages to reduce sequential network requests on large folders; continuation links still control pagination.
-- Large SFTP folders show their first entries sooner even when a server omits entry types; remaining entries continue in larger pages.
+- Large SFTP folders show their first entries sooner even when a server omits entry types; later pages use a small ordered request window on high-latency connections.
 - S3 folders show their first 100 rows sooner on slow connections, then continue in larger pages.
 - Rapid grid scrolling prioritizes visible previews by cancelling thumbnail work for items scrolled past on remote locations.
 - Search folders by name, file details, GPS area, or PDF text. PDF search does not perform OCR.
@@ -44,7 +44,7 @@ Iris は、ローカルディスク、マウントした SMB/NFS 共有、読み
 - 2 つのフォルダーを並べて表示し、リスト／グリッド表示やタブを使って場所を切り替えられます。
 - フォルダーが大きくなっても、グリッド操作と一覧の段階的な更新の応答性を保ちます。
 - OneDrive のフォルダー一覧では Microsoft Graph に大きなページを要求し、大きなフォルダーでの逐次ネットワーク要求を減らします。続きの取得はサービスが返すリンクに従います。
-- SFTP サーバーが一覧項目の種類を省略する場合でも、大きなフォルダーの先頭項目を先に表示し、残りは大きなページ単位で続けて確認します。
+- SFTP サーバーが一覧項目の種類を省略する場合でも、大きなフォルダーの先頭項目を先に表示し、遅延の大きい接続では続きの一覧を順序を保った少数の要求で並行取得します。
 - S3 の一覧では、低速な接続でも最初の 100 件を早く表示し、その後は大きなページ単位で続けて確認します。
 - リモートの場所でグリッドをすばやくスクロールすると、画面外になった項目のサムネイル処理を取り消し、表示中のプレビューを優先します。
 - 名前、ファイル情報、GPS の範囲、PDF 本文でフォルダーを検索できます。PDF の OCR は行いません。

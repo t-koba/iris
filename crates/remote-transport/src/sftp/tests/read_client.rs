@@ -29,6 +29,8 @@ const OFFLINE_PAGE: usize = 40;
 const OFFLINE_DIR_PAGE: usize = 41;
 const BADMSG_PAGE: usize = 42;
 const MANY_UNKNOWN_PAGE: usize = 43;
+const PIPELINED_PAGE: usize = 60;
+const PIPELINED_PAGE_COUNT: usize = 10;
 
 pub(in crate::sftp) fn opaque(id: usize) -> HandleId {
     let mut bytes = vec![0xff];
@@ -128,7 +130,8 @@ impl russh_sftp::server::Handler for ReadServer {
             | "/root/offline"
             | "/root/offline-dir"
             | "/root/bad-protocol"
-            | "/root/many-unknown" => &path,
+            | "/root/many-unknown"
+            | "/root/pipeline" => &path,
             _ => return Err(StatusCode::NoSuchFile.into()),
         };
         Ok(Name {
@@ -214,6 +217,7 @@ impl russh_sftp::server::Handler for ReadServer {
             "/root/offline-dir/probed-offline" => Err(StatusCode::ConnectionLost),
             "/root/bad-protocol" => Ok(BADMSG_PAGE),
             "/root/many-unknown" => Ok(MANY_UNKNOWN_PAGE),
+            "/root/pipeline" => Ok(PIPELINED_PAGE),
             _ => Err(StatusCode::NoSuchFile),
         };
         self.record(Request::OpenDir(path)).await;
@@ -223,6 +227,21 @@ impl russh_sftp::server::Handler for ReadServer {
     async fn readdir(&mut self, id: u32, handle: HandleId) -> Result<Name, Self::Error> {
         self.record(Request::ReadDir).await;
         let page = self.handles.get_mut(&handle).unwrap().as_mut().unwrap();
+        if (PIPELINED_PAGE..PIPELINED_PAGE + PIPELINED_PAGE_COUNT).contains(page) {
+            let batch = *page - PIPELINED_PAGE;
+            *page += 1;
+            return Ok(Name {
+                id,
+                files: (0..100)
+                    .map(|index| {
+                        File::new(
+                            format!("entry-{batch:02}-{index:03}"),
+                            FileAttributes::empty(),
+                        )
+                    })
+                    .collect(),
+            });
+        }
         let names: &[&str] = match *page {
             0 => &[".", ".."],
             1 => &["a", "link", ".hidden", "folder"],
@@ -544,6 +563,59 @@ async fn ambiguous_paths_are_rejected_by_the_low_level_client() {
         Err(SftpError::UnexpectedBehavior(message)) if message.contains("unsupported NUL or U+FFFD")
     ));
     assert!(wire.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn large_directory_continuations_pipeline_readdir_in_server_order() {
+    let (client, mut wire) = connect(None).await;
+    let mut dir = client.open_dir("/root/pipeline").await.unwrap();
+    assert_eq!(wire.next().await, Request::OpenDir("/root/pipeline".into()));
+
+    let head = dir
+        .next_page(NonZeroUsize::new(100).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.len(), 100);
+    assert_eq!(head[0].name, "entry-00-000");
+    assert_eq!(head[99].name, "entry-00-099");
+    assert_eq!(wire.next().await, Request::ReadDir);
+    assert!(wire.requests.try_recv().is_err());
+
+    for batch in 1..=4 {
+        let page = dir
+            .next_page(NonZeroUsize::new(256).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.len(), 100);
+        assert_eq!(page[0].name, format!("entry-{batch:02}-000"));
+        assert_eq!(page[99].name, format!("entry-{batch:02}-099"));
+        if batch == 1 {
+            let requests: Vec<_> = std::iter::from_fn(|| wire.requests.try_recv().ok()).collect();
+            assert_eq!(requests.len(), 4);
+            assert!(requests
+                .iter()
+                .all(|request| matches!(request, Request::ReadDir)));
+        } else {
+            assert!(wire.requests.try_recv().is_err());
+        }
+    }
+
+    let page = dir
+        .next_page(NonZeroUsize::new(256).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(page[0].name, "entry-05-000");
+    let requests: Vec<_> = std::iter::from_fn(|| wire.requests.try_recv().ok()).collect();
+    assert_eq!(requests.len(), 4);
+    assert!(requests
+        .iter()
+        .all(|request| matches!(request, Request::ReadDir)));
+    drop(dir);
+    wire.closed(1).await;
+    assert!(!client.is_retired());
 }
 
 #[tokio::test]

@@ -28,6 +28,8 @@ pub use russh_sftp::protocol::{FileAttributes as SftpMetadata, StatusCode as Sft
 
 // SFTP v3 recommends support for packets carrying 32 KiB reads/writes.
 const SFTP_READ_CHUNK_BYTES: usize = 32 * 1024;
+const SFTP_READDIR_WINDOW: usize = 4;
+const SFTP_LISTING_HEAD_SIZE: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 
 // Bound both request count and in-flight payload for negotiated sizes. A
 // 256 KiB peer is limited to 64 requests by the 16 MiB budget; a 32 KiB peer
@@ -301,8 +303,9 @@ impl SftpClient {
     pub async fn open_dir(&self, path: &str) -> Result<SftpDirCursor, SftpError> {
         Ok(SftpDirCursor {
             handle: self.open_handle(path, None).await?,
-            pending: None,
+            pending: stream::FuturesOrdered::new(),
             entries: Default::default(),
+            pipeline_enabled: false,
         })
     }
 
@@ -409,23 +412,42 @@ pub struct SftpDirEntry {
     pub metadata: SftpMetadata,
 }
 
-/// Owns one server directory handle and at most one bounded SFTP reply.
+/// Owns one server directory handle and a bounded ordered window of SFTP replies.
 /// Dropping the cursor schedules a best-effort CLOSE.
 pub struct SftpDirCursor {
     handle: SftpHandle,
-    pending: Option<BoxFuture<'static, Result<Name, SftpError>>>,
+    pending: stream::FuturesOrdered<BoxFuture<'static, Result<Name, SftpError>>>,
     entries: std::vec::IntoIter<russh_sftp::protocol::File>,
+    pipeline_enabled: bool,
 }
 
 impl SftpDirCursor {
+    fn queue_readdir_window(&mut self) {
+        let Some(id) = self.handle.id.as_ref().cloned() else {
+            return;
+        };
+        let count = if self.pipeline_enabled {
+            SFTP_READDIR_WINDOW
+        } else {
+            1
+        };
+        for _ in 0..count {
+            let session = Arc::clone(&self.handle.session);
+            let id = id.clone();
+            self.pending.push_back(Box::pin(async move {
+                session.reply(session.raw.readdir(id).await)
+            }));
+        }
+    }
+
     /// Return up to `limit` children (possibly fewer), in server order, excluding `.` and `..`.
-    /// `None` indicates EOF. A canceled call can be resumed on this cursor
-    /// without losing the in-flight READDIR reply.
+    /// `None` indicates EOF. The first READDIR stays lazy; later pages use a bounded ordered
+    /// request window. A canceled call can be resumed on this cursor without losing replies.
     pub async fn next_page(
         &mut self,
         limit: NonZeroUsize,
     ) -> Result<Option<Vec<SftpDirEntry>>, SftpError> {
-        while let Some(id) = &self.handle.id {
+        loop {
             let page: Vec<_> = self
                 .entries
                 .by_ref()
@@ -440,35 +462,53 @@ impl SftpDirCursor {
                 return Ok(Some(page));
             }
 
-            self.entries = Default::default(); // Release the drained reply before fetching another.
-            let request = self.pending.get_or_insert_with(|| {
-                let session = Arc::clone(&self.handle.session);
-                let id = id.clone();
-                Box::pin(async move { session.reply(session.raw.readdir(id).await) })
-            });
-            let reply = request.await;
-            self.pending = None;
+            self.entries = Default::default();
+            if self.handle.id.is_none() {
+                return Ok(None);
+            }
+            if self.pending.is_empty() {
+                self.queue_readdir_window();
+            }
+            let Some(reply) = self.pending.next().await else {
+                return Ok(None);
+            };
             match reply {
-                Ok(reply) if !reply.files.is_empty() => self.entries = reply.files.into_iter(),
-                result => {
+                Ok(reply) if !reply.files.is_empty() => {
+                    // Avoid speculative requests for small folders; a full head indicates more work.
+                    self.pipeline_enabled |= reply.files.len() >= SFTP_LISTING_HEAD_SIZE.get();
+                    self.entries = reply.files.into_iter();
+                }
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                    self.pending = stream::FuturesOrdered::new();
+                    self.handle.close().await?;
+                    return Ok(None);
+                }
+                Err(error) => {
                     // Also close on error: a failed READDIR may have already advanced the cursor.
-                    let close = self.handle.close().await;
-                    return match result {
-                        Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
-                            close.map(|()| None)
-                        }
-                        Err(error) => Err(error),
-                        Ok(_) => Err(SftpError::UnexpectedPacket),
-                    };
+                    self.pending = stream::FuturesOrdered::new();
+                    let _ = self.handle.close().await;
+                    return Err(error);
+                }
+                Ok(_) => {
+                    self.pending = stream::FuturesOrdered::new();
+                    let _ = self.handle.close().await;
+                    return Err(SftpError::UnexpectedPacket);
                 }
             }
         }
-        Ok(None)
     }
 
     /// Close immediately without reading remaining pages; report the server's close result.
     pub async fn close(mut self) -> Result<(), SftpError> {
+        self.pending = stream::FuturesOrdered::new();
         self.handle.close().await
+    }
+}
+
+impl Drop for SftpDirCursor {
+    fn drop(&mut self) {
+        // Cancel outstanding READDIRs before SftpHandle schedules CLOSE.
+        self.pending = stream::FuturesOrdered::new();
     }
 }
 

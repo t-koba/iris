@@ -29,6 +29,7 @@ use tokio::time::{sleep_until, Instant};
 
 use super::{
     SftpClient, SftpConnectionOptions, SftpDirCursor, SftpError, SftpMetadata, SftpStatusCode,
+    SFTP_LISTING_HEAD_SIZE,
 };
 
 fn remote_parent(path: &str) -> Option<String> {
@@ -44,7 +45,6 @@ fn join_remote_path(base: &str, segment: &str) -> String {
 }
 
 // Let the UI head batch finish without probing the rest of a transport page.
-const FIRST_PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 const MAX_LISTING_PROBES: usize = 4;
 const MAX_IDLE_CURSORS: usize = 16;
@@ -355,7 +355,7 @@ impl BackendAdapter for SftpAdapter {
         Box::pin(async move {
             let (connected, path, relative) = self.resolve(dir)?;
             let page_size = if cursor.is_none() {
-                FIRST_PAGE_SIZE
+                SFTP_LISTING_HEAD_SIZE
             } else {
                 PAGE_SIZE
             };
