@@ -130,6 +130,35 @@ impl Fixture {
         .await;
         (result, request, payload)
     }
+
+    async fn respond_propfind(&self, expected: &str, status: u16, body: &[u8]) {
+        let (mut socket, request) = self.accept(expected).await;
+        assert_eq!(request.header("depth"), Some("0"));
+        request.body(&mut socket).await;
+        response(&mut socket, status, "", body).await;
+    }
+
+    async fn round_overwrite_existing_file<T>(
+        &self,
+        call: impl Future<Output = T>,
+        destination: &str,
+        expected: &str,
+        status: u16,
+        headers: &str,
+        body: &[u8],
+    ) -> (T, Request, Vec<u8>) {
+        let document = xml(&resource(destination, FILE_PROPS));
+        let (result, (request, payload)) = bounded(call, async {
+            self.respond_propfind(&format!("PROPFIND {destination}"), 207, document.as_bytes())
+                .await;
+            let (mut socket, request) = self.accept(expected).await;
+            let payload = request.body(&mut socket).await;
+            response(&mut socket, status, headers, body).await;
+            (request, payload)
+        })
+        .await;
+        (result, request, payload)
+    }
 }
 
 #[tokio::test]
@@ -598,13 +627,14 @@ async fn rejects_invalid_input_and_maps_auth_permission_and_quota_errors() {
         })
     ));
     assert!(matches!(
-        f.round(
+        f.round_overwrite_existing_file(
             f.dav
                 .write_object(&object, vec![], ConflictResolution::Overwrite),
+            "/dav%20root/file",
             "PUT /dav%20root/file",
             507,
             "",
-            b""
+            b"",
         )
         .await
         .0,

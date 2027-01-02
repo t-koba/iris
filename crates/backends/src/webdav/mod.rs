@@ -364,21 +364,59 @@ impl WebDavAdapter {
             .header(header::ACCEPT_ENCODING, "identity")
     }
 
+    // Check the requested spelling first, then its slash variant if missing. If neither
+    // exists, callers use create-only semantics; a resource can still change type before mutation.
+    async fn existing_destination_type(
+        &self,
+        target: &DavPath,
+    ) -> Result<Option<bool>, BackendError> {
+        for collection in [target.collection, !target.collection] {
+            let mut variant = target.clone();
+            variant.collection = collection;
+            let object = self.make_object(&variant);
+            let response = self.propfind_response(&variant, false).await?;
+            match response.status() {
+                StatusCode::MULTI_STATUS => {
+                    stream::ensure_identity(&response)?;
+                    let body =
+                        stream::bounded_body(response, self.limits.max_multistatus_bytes).await?;
+                    let (metadata, _) = multistatus::parse(self, &object, &variant, false, &body)?;
+                    if metadata.etag.is_some() {
+                        self.observed.fetch_or(ETAG, Relaxed);
+                    }
+                    return Ok(Some(metadata.is_dir));
+                }
+                StatusCode::NOT_FOUND | StatusCode::GONE => {}
+                status if status.is_redirection() => {}
+                status => return Err(status_error(status, &object, "PROPFIND")),
+            }
+        }
+        Ok(None)
+    }
+
+    async fn propfind_response(
+        &self,
+        path: &DavPath,
+        listing: bool,
+    ) -> Result<Response, BackendError> {
+        self.request("PROPFIND", path)
+            .await?
+            .header("Depth", if listing { "1" } else { "0" })
+            .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+            .timeout(self.limits.propfind_timeout)
+            .body(multistatus::PROPERTIES)
+            .send()
+            .await
+            .map_err(transport_error)
+    }
+
     async fn propfind(&self, object: &ObjectRef, listing: bool) -> Result<Propfind, BackendError> {
         let mut path = self.object_path(object)?;
         path.collection |= listing || path.segments.is_empty();
-        let response = send(
-            self.request("PROPFIND", &path)
-                .await?
-                .header("Depth", if listing { "1" } else { "0" })
-                .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
-                .timeout(self.limits.propfind_timeout)
-                .body(multistatus::PROPERTIES),
-            object,
-            "PROPFIND",
-            &[StatusCode::MULTI_STATUS],
-        )
-        .await?;
+        let response = self.propfind_response(&path, listing).await?;
+        if response.status() != StatusCode::MULTI_STATUS {
+            return Err(status_error(response.status(), object, "PROPFIND"));
+        }
         stream::ensure_identity(&response)?;
         let body = stream::bounded_body(response, self.limits.max_multistatus_bytes).await?;
         let (own, children) = multistatus::parse(self, object, &path, listing, &body)?;
@@ -458,11 +496,22 @@ impl WebDavAdapter {
         dst: &ObjectRef,
         conflict: ConflictResolution,
     ) -> Result<(RequestBuilder, &'static [StatusCode]), BackendError> {
-        let overwrite = overwrite(conflict)?;
+        let requested_overwrite = overwrite(conflict)?;
         let path = self.mutable_path(dst)?;
         if path.collection {
             return Err(invalid_input("cannot PUT to a WebDAV collection URL"));
         }
+        let overwrite = if requested_overwrite {
+            match self.existing_destination_type(&path).await? {
+                Some(true) => {
+                    return Err(invalid_input("cannot PUT to a WebDAV collection URL"));
+                }
+                Some(false) => true,
+                None => false,
+            }
+        } else {
+            false
+        };
         let request = self.request("PUT", &path).await?;
         Ok(if overwrite {
             (
@@ -485,9 +534,9 @@ impl WebDavAdapter {
         conflict: ConflictResolution,
         kind: OperationKind,
     ) -> Result<OperationTicket, BackendError> {
-        let overwrite = overwrite(conflict)?;
+        let mut overwrite = overwrite(conflict)?;
         let source = self.mutable_path(src)?;
-        let target = self.mutable_path(dst)?;
+        let mut target = self.mutable_path(dst)?;
         // Overwriting an ancestor could delete the source. Compare decoded names because
         // some servers treat raw and escaped reserved pchars as aliases.
         if source
@@ -497,6 +546,20 @@ impl WebDavAdapter {
             .all(|(a, b)| a.name == b.name)
         {
             return Err(invalid_input("WebDAV source and destination paths overlap"));
+        }
+        if overwrite || source.collection != target.collection {
+            match self.existing_destination_type(&target).await? {
+                Some(is_collection) if is_collection != source.collection => {
+                    return Err(invalid_input(
+                        "WebDAV source and destination types do not match",
+                    ));
+                }
+                Some(is_collection) => target.collection = is_collection,
+                None => {
+                    target.collection = source.collection;
+                    overwrite = false;
+                }
+            }
         }
         let (method, capability) = if matches!(kind, OperationKind::Move) {
             ("MOVE", MOVE)

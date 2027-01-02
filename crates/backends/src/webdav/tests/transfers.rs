@@ -250,13 +250,14 @@ async fn put_streams_before_eof_and_handles_unknown_and_incorrect_lengths() {
     .await;
     assert!(put.is_ok());
     let (put, req, payload) = f
-        .round(
+        .round_overwrite_existing_file(
             f.dav.write_from_reader(
                 &dst,
                 Box::pin(&b"unknown"[..]),
                 None,
                 ConflictResolution::Overwrite,
             ),
+            "/dav%20root/upload.bin",
             line,
             204,
             "",
@@ -445,7 +446,7 @@ async fn mutations_bind_conflict_policy_to_the_request_and_report_method_errors(
     assert!(matches!(moved, Err(BackendError::Conflict { object }) if object.key == dst.key));
     assert_eq!(req.header("overwrite"), Some("F"));
     let (moved, req, _) = f
-        .round(
+        .round_overwrite_existing_file(
             f.dav.move_object(
                 &src,
                 &dst,
@@ -453,6 +454,7 @@ async fn mutations_bind_conflict_policy_to_the_request_and_report_method_errors(
                     on_conflict: ConflictResolution::Overwrite,
                 },
             ),
+            "/dav%20root/new%20%23",
             "MOVE /dav%20root/file",
             204,
             "",
@@ -463,7 +465,7 @@ async fn mutations_bind_conflict_policy_to_the_request_and_report_method_errors(
     assert_eq!(req.header("overwrite"), Some("T"));
     assert!(f.dav.capabilities().can_rename);
     assert!(matches!(
-        f.round(
+        f.round_overwrite_existing_file(
             f.dav.copy(
                 &src,
                 &dst,
@@ -471,10 +473,11 @@ async fn mutations_bind_conflict_policy_to_the_request_and_report_method_errors(
                     on_conflict: ConflictResolution::Overwrite
                 }
             ),
+            "/dav%20root/new%20%23",
             "COPY /dav%20root/file",
             501,
             "",
-            b""
+            b"",
         )
         .await
         .0,
@@ -531,5 +534,259 @@ async fn mutations_bind_conflict_policy_to_the_request_and_report_method_errors(
         .await
         .is_err());
     assert!(f.dav.mkdir(&root, "../other").await.is_err());
+    f.server.assert_idle().await;
+}
+
+async fn reject_after_probes<T>(
+    f: &Fixture,
+    operation: impl std::future::Future<Output = Result<T, BackendError>>,
+    probes: Vec<(&str, u16, Vec<u8>)>,
+    mutation_line: &str,
+) {
+    let (probes_finished, after_probes) = tokio::sync::oneshot::channel();
+    let (result, ()) = bounded(
+        async {
+            tokio::pin!(operation);
+            tokio::select! {
+                result = &mut operation => result,
+                _ = after_probes => tokio::select! {
+                    result = &mut operation => result,
+                    _ = f.accept(mutation_line) => panic!("type-mismatched mutation was sent"),
+                },
+            }
+        },
+        async {
+            for (line, status, body) in probes {
+                f.respond_propfind(line, status, &body).await;
+            }
+            let _ = probes_finished.send(());
+        },
+    )
+    .await;
+    assert!(result.is_err(), "type-mismatched mutation was accepted");
+}
+
+async fn allow_new_destination<T>(
+    f: &Fixture,
+    operation: impl std::future::Future<Output = Result<T, BackendError>>,
+    target_wire: &str,
+    first_probe_status: u16,
+    destination_url: &str,
+    mutation_line: &str,
+) -> T {
+    let alternate = format!("{target_wire}/");
+    let (result, ()) = bounded(operation, async {
+        f.respond_propfind(&format!("PROPFIND {target_wire}"), first_probe_status, b"")
+            .await;
+        f.respond_propfind(&format!("PROPFIND {alternate}"), 404, b"")
+            .await;
+        let (mut socket, request) = f.accept(mutation_line).await;
+        assert_eq!(request.header("overwrite"), Some("F"));
+        assert_eq!(request.header("destination"), Some(destination_url));
+        request.body(&mut socket).await;
+        response(&mut socket, 201, "", b"").await;
+    })
+    .await;
+    result.expect("new destination should be created without overwriting a raced-in resource")
+}
+
+#[tokio::test]
+async fn relocation_checks_actual_destination_types_and_allows_new_targets() {
+    let f = Fixture::new(WebDavLimits::default(), false).await;
+    let file = f.dav.object("file").unwrap();
+    let collection = f.dav.object("folder/").unwrap();
+    let root = f.dav.object("").unwrap();
+    let synthetic_collection = f.dav.child(&root, "folder").unwrap();
+    let collection_body = xml(&resource("/dav%20root/folder/", COLLECTION));
+    let existing_collection = || {
+        vec![
+            ("PROPFIND /dav%20root/folder", 404, Vec::new()),
+            (
+                "PROPFIND /dav%20root/folder/",
+                207,
+                collection_body.clone().into_bytes(),
+            ),
+        ]
+    };
+
+    reject_after_probes(
+        &f,
+        f.dav.copy(
+            &file,
+            &synthetic_collection,
+            CopyOptions {
+                on_conflict: ConflictResolution::Overwrite,
+            },
+        ),
+        existing_collection(),
+        "COPY /dav%20root/file",
+    )
+    .await;
+    reject_after_probes(
+        &f,
+        f.dav.move_object(
+            &file,
+            &synthetic_collection,
+            MoveOptions {
+                on_conflict: ConflictResolution::Overwrite,
+            },
+        ),
+        existing_collection(),
+        "MOVE /dav%20root/file",
+    )
+    .await;
+
+    let target_file = f.dav.child(&root, "target").unwrap();
+    let file_body = xml(&resource("/dav%20root/target", FILE_PROPS));
+    let existing_file = || {
+        vec![(
+            "PROPFIND /dav%20root/target",
+            207,
+            file_body.clone().into_bytes(),
+        )]
+    };
+    reject_after_probes(
+        &f,
+        f.dav.copy(
+            &collection,
+            &target_file,
+            CopyOptions {
+                on_conflict: ConflictResolution::Overwrite,
+            },
+        ),
+        existing_file(),
+        "COPY /dav%20root/folder/",
+    )
+    .await;
+    reject_after_probes(
+        &f,
+        f.dav.move_object(
+            &collection,
+            &target_file,
+            MoveOptions {
+                on_conflict: ConflictResolution::Overwrite,
+            },
+        ),
+        existing_file(),
+        "MOVE /dav%20root/folder/",
+    )
+    .await;
+    reject_after_probes(
+        &f,
+        f.dav.write_from_reader(
+            &synthetic_collection,
+            Box::pin(&b"x"[..]),
+            Some(1),
+            ConflictResolution::Overwrite,
+        ),
+        existing_collection(),
+        "PUT /dav%20root/folder",
+    )
+    .await;
+
+    let existing_collection_target = f.dav.child(&root, "existing-folder").unwrap();
+    let existing_collection_url = format!("{}/dav%20root/existing-folder/", f.server.origin);
+    let existing_collection_body = xml(&resource("/dav%20root/existing-folder/", COLLECTION));
+    let (copied, ()) = bounded(
+        f.dav.copy(
+            &collection,
+            &existing_collection_target,
+            CopyOptions {
+                on_conflict: ConflictResolution::Overwrite,
+            },
+        ),
+        async {
+            f.respond_propfind("PROPFIND /dav%20root/existing-folder", 404, b"")
+                .await;
+            f.respond_propfind(
+                "PROPFIND /dav%20root/existing-folder/",
+                207,
+                existing_collection_body.as_bytes(),
+            )
+            .await;
+            let (mut socket, request) = f.accept("COPY /dav%20root/folder/").await;
+            assert_eq!(request.header("overwrite"), Some("T"));
+            assert_eq!(
+                request.header("destination"),
+                Some(existing_collection_url.as_str())
+            );
+            request.body(&mut socket).await;
+            response(&mut socket, 204, "", b"").await;
+        },
+    )
+    .await;
+    assert!(copied.is_ok());
+
+    let new_file = f.dav.child(&root, "new-file").unwrap();
+    allow_new_destination(
+        &f,
+        f.dav.copy(
+            &file,
+            &new_file,
+            CopyOptions {
+                on_conflict: ConflictResolution::Overwrite,
+            },
+        ),
+        "/dav%20root/new-file",
+        404,
+        &format!("{}/dav%20root/new-file", f.server.origin),
+        "COPY /dav%20root/file",
+    )
+    .await;
+    let new_collection = f.dav.child(&root, "new-folder").unwrap();
+    allow_new_destination(
+        &f,
+        f.dav.move_object(
+            &collection,
+            &new_collection,
+            MoveOptions {
+                on_conflict: ConflictResolution::Overwrite,
+            },
+        ),
+        "/dav%20root/new-folder",
+        301,
+        &format!("{}/dav%20root/new-folder/", f.server.origin),
+        "MOVE /dav%20root/folder/",
+    )
+    .await;
+
+    let new_upload = f.dav.child(&root, "new-upload").unwrap();
+    let payload = b"new upload";
+    let (put, ()) = bounded(
+        f.dav.write_from_reader(
+            &new_upload,
+            Box::pin(&payload[..]),
+            Some(payload.len() as u64),
+            ConflictResolution::Overwrite,
+        ),
+        async {
+            f.respond_propfind("PROPFIND /dav%20root/new-upload", 404, b"")
+                .await;
+            f.respond_propfind("PROPFIND /dav%20root/new-upload/", 404, b"")
+                .await;
+            let (mut socket, request) = f.accept("PUT /dav%20root/new-upload").await;
+            assert_eq!(request.header("if-none-match"), Some("*"));
+            assert_eq!(request.body(&mut socket).await, payload);
+            response(&mut socket, 201, "", b"").await;
+        },
+    )
+    .await;
+    assert!(put.is_ok());
+
+    assert!(f
+        .dav
+        .write_object(&collection, vec![1], ConflictResolution::Overwrite)
+        .await
+        .is_err());
+    assert!(f
+        .dav
+        .write_from_reader(
+            &collection,
+            Box::pin(&b"x"[..]),
+            Some(1),
+            ConflictResolution::Overwrite,
+        )
+        .await
+        .is_err());
     f.server.assert_idle().await;
 }
