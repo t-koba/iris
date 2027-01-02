@@ -66,7 +66,7 @@ fn extract_image_thumbnail_inner(
         file_path
     );
 
-    if let Some(img) = crate::modern_image::decode_path(file_path) {
+    if let Some(img) = crate::modern_image::decode_path(file_path, hint.max_dimension) {
         return encode_resized_image(img, None, hint.max_dimension, Some(file_path));
     }
 
@@ -148,9 +148,9 @@ fn extract_image_thumbnail_from_bytes_inner(
         ));
     }
 
-    if let Some((img, icc_profile)) = decode_generic_image_bytes(data)
-        .or_else(|| crate::modern_image::decode_bytes(data).map(|img| (img, None)))
-    {
+    if let Some((img, icc_profile)) = decode_generic_image_bytes(data).or_else(|| {
+        crate::modern_image::decode_bytes(data, hint.max_dimension).map(|img| (img, None))
+    }) {
         return encode_resized_image(img, icc_profile.as_deref(), hint.max_dimension, None);
     }
 

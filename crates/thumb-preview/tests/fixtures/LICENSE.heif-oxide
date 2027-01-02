@@ -1,4 +1,5 @@
 flat_red_64.heic is copied from heif-oxide 0.2.0 testdata.
+blue_primary_red_thumbnail.heic was generated with the heif-oxide 0.2.1 test builder from flat_blue_64.h265 and flat_red_64.h265 in its testdata; the red item is referenced as the blue primary image's thumbnail.
 Source: https://crates.io/crates/heif-oxide
 Copyright (c) 2026 Daniel Phillips
 

@@ -1,5 +1,9 @@
 use super::*;
 
+fn decode_modern(data: &[u8]) -> Option<DynamicImage> {
+    decode_bytes(data, PREVIEW_MAX_DIMENSION)
+}
+
 fn fixture_j2k() -> &'static [u8] {
     &include_bytes!("../../tests/fixtures/gray-1x1.jp2")[85..]
 }
@@ -151,13 +155,32 @@ fn decodes_heic_through_iris_entry_point() {
     // This 64x64 flat-red HEIC is the upstream 0.2.0 fixture: a limited-range
     // BT.709 sample with a `colr` box. It exercises Iris's whole HEIC path,
     // not just a direct call into heif-oxide.
-    let image = decode_bytes(include_bytes!("../../tests/fixtures/flat_red_64.heic"))
+    let image = decode_modern(include_bytes!("../../tests/fixtures/flat_red_64.heic"))
         .expect("HEIC fixture should decode through Iris");
     let rgba = image.to_rgba8();
     assert_eq!(rgba.dimensions(), (64, 64));
     for (x, y, pixel) in rgba.enumerate_pixels() {
         assert_eq!(pixel.0, [254, 0, 0, 255], "pixel at ({x}, {y})");
     }
+}
+
+#[test]
+fn heic_uses_sufficient_embedded_thumbnail_and_falls_back_for_larger_hint() {
+    let bytes = include_bytes!("../../tests/fixtures/blue_primary_red_thumbnail.heic");
+
+    let thumbnail = decode_bytes(bytes, 64)
+        .expect("embedded HEIC thumbnail")
+        .to_rgb8();
+    assert_eq!(thumbnail.get_pixel(32, 32).0, [254, 0, 0]);
+
+    let primary = decode_bytes(bytes, 65)
+        .expect("full HEIC fallback")
+        .to_rgb8();
+    let pixel = primary.get_pixel(32, 32).0;
+    assert!(
+        pixel[2] > 200 && pixel[0] < 20,
+        "expected blue primary, got {pixel:?}"
+    );
 }
 
 #[test]
@@ -198,7 +221,7 @@ fn paired_jpeg2000_fixture_decodes_to_the_pinned_pixels() {
             .collect::<String>(),
         "e44d3480025d87433287c64775c0486cc2e6f7369c6df5b8a249d89f6d2a2caa"
     );
-    let decoded = decode_bytes(&bytes).expect("decode fixture").to_rgba8();
+    let decoded = decode_modern(&bytes).expect("decode fixture").to_rgba8();
     assert_eq!(
         Sha256::digest(decoded.as_raw())
             .iter()
@@ -214,7 +237,7 @@ fn decodes_jpeg2000_preview() {
     let jp2 = include_bytes!("../../tests/fixtures/gray-1x1.jp2");
     let j2k = &jp2[85..]; // Payload of the fixture's jp2c box.
     for bytes in [jp2.as_slice(), j2k] {
-        let decoded = decode_bytes(bytes).expect("JPEG 2000 preview").to_luma8();
+        let decoded = decode_modern(bytes).expect("JPEG 2000 preview").to_luma8();
         assert_eq!(decoded.dimensions(), (1, 1));
         assert_eq!(decoded.as_raw(), &[128]);
     }
@@ -234,13 +257,13 @@ fn declared_jpeg2000_geometry_is_bounded_before_decode() {
     oversized[siz + 22..siz + 26].copy_from_slice(&width);
     let info = openjp2::Decoder::inspect(&oversized, openjp2::Format::J2k).expect("header");
     assert_eq!(info.width, PREVIEW_MAX_DIMENSION + 1);
-    assert!(decode_bytes(&oversized).is_none());
+    assert!(decode_modern(&oversized).is_none());
 }
 
 #[test]
 fn rejects_truncated_jpeg2000_codestream() {
     // Recognizable SOC and SIZ markers, but the SIZ segment is missing.
-    assert!(decode_bytes(&[0xff, 0x4f, 0xff, 0x51]).is_none());
+    assert!(decode_modern(&[0xff, 0x4f, 0xff, 0x51]).is_none());
 }
 
 #[test]
@@ -248,7 +271,7 @@ fn tlm_sot_inconsistency_is_rejected_before_decode() {
     // TLM lists one tile-part for tile 0, but SOT claims TPsot=1.
     let jp2 = fixture_with_tlm(1);
     assert!(!j2k_tlm_sot_consistent(&jp2));
-    assert!(decode_bytes(&jp2).is_none());
+    assert!(decode_modern(&jp2).is_none());
     // The same fixture with TPsot=0 differs only in that byte.
     assert!(j2k_tlm_sot_consistent(&fixture_with_tlm(0)));
 }
@@ -257,7 +280,7 @@ fn tlm_sot_inconsistency_is_rejected_before_decode() {
 fn tlm_sot_consistent_pair_is_accepted() {
     let jp2 = fixture_with_tlm(0);
     assert!(j2k_tlm_sot_consistent(&jp2));
-    let decoded = decode_bytes(&jp2).expect("TLM fixture decodes").to_luma8();
+    let decoded = decode_modern(&jp2).expect("TLM fixture decodes").to_luma8();
     assert_eq!(decoded.dimensions(), (1, 1));
     assert_eq!(decoded.as_raw(), &[128]);
 }
@@ -345,7 +368,7 @@ fn tlm_synthetic_multi_tile_and_multi_tile_part_headers_are_accepted() {
     // from that single tile. Isot=1 and repeated parts therefore disagree
     // with the declared tile grid, so jpeg2k rejects them. Only the
     // byte-level guard is under test here.
-    assert!(decode_bytes(&raw).is_none());
+    assert!(decode_modern(&raw).is_none());
 }
 
 #[test]
@@ -375,7 +398,7 @@ fn tlm_malformed_marker_is_rejected_without_waiving_comparison() {
         main_extra.extend_from_slice(&tlm_st1(0, 15)); // a later valid TLM
         let codestream = synthetic_codestream(&main_extra, &[tile_part(0, 1, 1, &[0x80])], None);
         assert!(!j2k_tlm_sot_consistent(&codestream));
-        assert!(decode_bytes(&codestream).is_none());
+        assert!(decode_modern(&codestream).is_none());
     }
 }
 
@@ -518,7 +541,7 @@ fn heic_with_ispe(width: u32, height: u32) -> Vec<u8> {
 fn heic_ispe_above_preview_ceiling_is_rejected_before_hevc_decode() {
     let bytes = heic_with_ispe(20_000, 20_000);
     assert_eq!(detect(&bytes), Some(ModernFormat::Heic));
-    assert!(decode_heic(&bytes).is_none());
+    assert!(decode_heic(&bytes, PREVIEW_MAX_DIMENSION).is_none());
     // The declaration itself is the rejection reason; the dummy hvc1
     // payload cannot reach the HEVC decoder.
     assert!(matches!(
@@ -567,7 +590,7 @@ fn jxr_sample_fixture_decodes_to_pinned_thumbnails() {
         hex(sample),
         "ea358a1d7d69ae1119bb6c99aa51717bc0995ae3dfdcf94fec3ca8bc85ed0b85"
     );
-    let decoded = decode_bytes(sample)
+    let decoded = decode_modern(sample)
         .expect("JPEG XR fixture preview")
         .to_rgba8();
     assert_eq!(decoded.dimensions(), (3440, 1440));
@@ -811,7 +834,7 @@ fn bounded_jpeg2000_parity_matrix_pins_decoder_outputs() {
             "{name} fixture is not a JP2 file"
         );
         let decoded =
-            decode_bytes(&bytes).unwrap_or_else(|| panic!("{name} fixture failed to decode"));
+            decode_modern(&bytes).unwrap_or_else(|| panic!("{name} fixture failed to decode"));
         assert_eq!((decoded.width(), decoded.height()), (4, 3), "{name} dims");
         let variant = match &decoded {
             DynamicImage::ImageLuma8(_) => "Luma8",
@@ -859,5 +882,5 @@ fn avif_declared_geometry_is_bounded_before_decode() {
     // the bounded parse rejects it before the decoder can allocate for it.
     let patched = with_ispe_dimensions(&bytes, PREVIEW_MAX_DIMENSION + 1, 12);
     assert!(avif_rust::parse_native_info(&patched, &avif_limits(patched.len())).is_err());
-    assert!(decode_bytes(&patched).is_none());
+    assert!(decode_modern(&patched).is_none());
 }

@@ -21,18 +21,18 @@ enum ModernFormat {
     Heic,
 }
 
-pub(crate) fn decode_path(path: &Path) -> Option<DynamicImage> {
+pub(crate) fn decode_path(path: &Path, max_dimension: u32) -> Option<DynamicImage> {
     let data = crate::io::read_media(path).ok()?;
-    decode_bytes(&data)
+    decode_bytes(&data, max_dimension)
 }
 
-pub(crate) fn decode_bytes(data: &[u8]) -> Option<DynamicImage> {
+pub(crate) fn decode_bytes(data: &[u8], max_dimension: u32) -> Option<DynamicImage> {
     match detect(data)? {
         ModernFormat::Avif => decode_avif(data),
         ModernFormat::Jpeg2000 => decode_jpeg2000(data),
         ModernFormat::JpegXr => decode_jpeg_xr(data),
         ModernFormat::JpegXl => decode_jpeg_xl(data),
-        ModernFormat::Heic => decode_heic(data),
+        ModernFormat::Heic => decode_heic(data, max_dimension),
     }
 }
 
@@ -168,8 +168,21 @@ fn heic_limits() -> heif_oxide::Limits {
 
 #[cold]
 #[inline(never)]
-fn decode_heic(data: &[u8]) -> Option<DynamicImage> {
-    let decoded = heif_oxide::decode_bytes_with(data, &heic_limits()).ok()?;
+fn decode_heic(data: &[u8], max_dimension: u32) -> Option<DynamicImage> {
+    let limits = heic_limits();
+    if let Ok(Some(thumbnail)) =
+        heif_oxide::decode_thumbnail_with(data, max_dimension.max(1), &limits)
+    {
+        if let Some(image) = heic_to_dynamic(thumbnail) {
+            return Some(image);
+        }
+    }
+
+    let decoded = heif_oxide::decode_bytes_with(data, &limits).ok()?;
+    heic_to_dynamic(decoded)
+}
+
+fn heic_to_dynamic(decoded: heif_oxide::DecodedImage) -> Option<DynamicImage> {
     let rgba = image::RgbaImage::from_raw(decoded.width, decoded.height, decoded.to_rgba8())?;
     Some(DynamicImage::ImageRgba8(rgba))
 }
