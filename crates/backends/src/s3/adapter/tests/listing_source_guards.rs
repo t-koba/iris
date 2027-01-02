@@ -290,6 +290,19 @@ async fn listing_decodes_url_keys_and_prefixes_once_and_preserves_pagination_tok
         .unwrap();
     let requests = http.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
+    for (uri, expected) in [
+        (&requests[0].1, "max-keys=100"),
+        (&requests[1].1, "max-keys=1000"),
+    ] {
+        assert!(
+            uri.split_once('?')
+                .unwrap()
+                .1
+                .split('&')
+                .any(|parameter| parameter == expected),
+            "{uri}"
+        );
+    }
     // The mock client and adapter both have a custom endpoint configured.
     for (method, uri) in requests.iter() {
         assert_eq!(method, "GET");

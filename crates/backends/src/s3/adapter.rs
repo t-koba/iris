@@ -43,6 +43,7 @@ use std::sync::Arc;
 use tokio::io::AsyncRead;
 use tokio::sync::OnceCell;
 
+const LIST_OBJECTS_INITIAL_PAGE_SIZE: i32 = 100;
 const LIST_OBJECTS_PAGE_SIZE: i32 = 1_000;
 // Application retries, in addition to the SDK transport retry policy.
 const CONDITIONAL_WRITE_RETRIES: usize = 3;

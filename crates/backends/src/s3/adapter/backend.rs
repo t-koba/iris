@@ -41,6 +41,11 @@ impl BackendAdapter for S3Adapter {
             }
         };
 
+        let page_size = if cursor.is_none() {
+            LIST_OBJECTS_INITIAL_PAGE_SIZE
+        } else {
+            LIST_OBJECTS_PAGE_SIZE
+        };
         let mut request = self
             .client()
             .await?
@@ -49,7 +54,7 @@ impl BackendAdapter for S3Adapter {
             .prefix(&prefix)
             .delimiter("/")
             .encoding_type(EncodingType::Url)
-            .max_keys(LIST_OBJECTS_PAGE_SIZE);
+            .max_keys(page_size);
 
         if let Some(c) = cursor {
             request = request.continuation_token(c.0);
