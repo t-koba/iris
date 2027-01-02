@@ -303,6 +303,7 @@ impl AppRuntime {
         });
         let local_generated = if resolved.kind == VolumeKind::Local {
             let path = path.to_path_buf();
+            #[cfg(target_os = "linux")]
             let shared_hint = hint.clone();
             #[cfg(target_os = "linux")]
             let shared_base = shared_base.cloned();
